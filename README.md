@@ -9,7 +9,7 @@ One shared container format produces lean, hardware-aligned weight packs for **e
 
 - **Full Wire Format & Arithmetic Specification:** [SPEC.md](SPEC.md) *(wire magic `"SIOQ0001"`, `.sioq` shards)*
 - **Hardware & Live Serving Receipts:** [BENCHMARKS.md](BENCHMARKS.md)
-- **Serving Engine (TensorFold `sioq` branch):** https://github.com/gilby/TensorFold/tree/sioq
+- **Serving Engine ([`gilby/TensorFold` fork](https://github.com/gilby/TensorFold/tree/sioq), `sioq` branch):** forked from `ashhart/TensorFold` with native SiOQ support
 - **Pre-Converted Models on Hugging Face:**
   - `DeepSeek-V4.1-Flash` **Lossless (`L0`, 512 GiB class):** https://huggingface.co/unigilby/DeepSeek-V4.1-Flash-SiOQ-L0-nax
   - `DeepSeek-V4.1-Flash` **Mixed-Tier (`2.9bpw`, 256 GiB class):** https://huggingface.co/unigilby/DeepSeek-V4.1-Flash-SiOQ-2.9bpw-nax
@@ -98,7 +98,7 @@ Frontier Mixture-of-Experts (MoE) models (DeepSeek-V4.1-Flash, GLM-5.3-Flash) an
 
 ## Pre-Converted Models & Serving Quick Start
 
-Ready-to-run Apple Silicon packs (`nax` for M5+, also natively supported on M1–M4 via Metal 3.2 SIMD) are published on Hugging Face and served directly by the [TensorFold `sioq` branch](https://github.com/gilby/TensorFold/tree/sioq):
+Ready-to-run Apple Silicon packs (`nax` for M5+, also natively supported on M1–M4 via Metal 3.2 SIMD) are published on Hugging Face and served directly by the [`gilby/TensorFold` fork (`sioq` branch)](https://github.com/gilby/TensorFold/tree/sioq):
 
 | Model Pack | Target Memory | Precision Scheme | Wired GPU RAM | Download |
 |---|---:|---|---:|---|
@@ -110,9 +110,9 @@ Ready-to-run Apple Silicon packs (`nax` for M5+, also natively supported on M1�
 hf download unigilby/DeepSeek-V4.1-Flash-SiOQ-2.9bpw-nax \
     --local-dir ./DeepSeek-V4.1-Flash-SiOQ-2.9bpw-nax
 
-# 2. Build the TensorFold SiOQ serving engine
-git clone -b sioq https://github.com/gilby/TensorFold.git
-cd TensorFold && zig build -Doptimize=ReleaseFast
+# 2. Clone and build the gilby/TensorFold fork (sioq branch)
+git clone -b sioq https://github.com/gilby/TensorFold.git TensorFold-sioq
+cd TensorFold-sioq && zig build dsv41-metal-serve -Doptimize=ReleaseFast
 
 # 3. Serve (point TF_DSV41_ENGRAM_DIR at the upstream DeepSeek-V4.1-Flash Engram files)
 TF_DSV41_ENGRAM_DIR=/path/to/DeepSeek-V4.1-Flash-engram \
