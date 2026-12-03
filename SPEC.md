@@ -1,7 +1,7 @@
 # SiOQ Binary Format & Arithmetic Specification
 
-**Version:** `0.6.3` (wire magic `"SIOQ0001"`)  
-**Status:** Hardware-Verified on Apple M5 Pro (`20c`), M5 Max (`40c`), M5 Ultra (`80c`, `256 GiB` & `512 GiB`), and Apple M3 Ultra (`512 GiB`, Metal 3.2 SIMD)  
+**Version:** `0.6.3-beta` (wire magic `"SIOQ0001"`)  
+**Status:** Beta (pre-1.0, subject to change based on community feedback) — Hardware-Verified on Apple M5 Pro (`20c`), M5 Max (`40c`), M5 Ultra (`80c`, `256 GiB` & `512 GiB`), and Apple M3 Ultra (`512 GiB`, Metal 3.2 SIMD)  
 **Design Principle:** Engine-independent, clean-room, concurrency-first (`c = 2..16`) weight format with page-aligned zero-copy multi-buffer shards, generation-level silicon tile ABIs (`layout_abi`), histogram-guided heterogeneous per-expert tiers, formal `Class A` (`0-ULP`) / `Class B` / `Class C` precision contracts, and native `EP-in-TP` (`TP=2/4/8`) sharding.
 
 ---

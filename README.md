@@ -1,5 +1,8 @@
 # SiOQ — Silicon-Optimized Quantization Format for Large MoE & Dense Models
 
+> [!NOTE]
+> **Beta (Pre-1.0):** SiOQ is currently in beta. The binary container specification, header fields, tier definitions, and reference tooling are subject to change as we gather community and cross-hardware feedback prior to `1.0`.
+
 **SiOQ** *(pronounced "sigh-ock" — **Si**licon-**O**ptimized **Q**uantization)* is an open, engine-independent binary weight container, mixed-tier quantization specification, and hardware-aligned tile architecture.
 
 One shared container format produces lean, hardware-aligned weight packs for **each silicon generation**—starting with **Apple M5+ Metal 4.1 NAX (`nax`)** and **Apple M1–M4 Metal 3.2 SIMD (`msimd`)** today, with native generation-level tile ABIs designed for **NVIDIA Blackwell Workstation/Edge (`sm12x`: DGX Spark GB10, RTX Pro 6000, RTX 5090)**, **AMD RDNA 3.5 (`gfx115x`: Strix Halo)**, **NVIDIA Ampere (`sm8x`: A40, A100)**, and **NVIDIA Volta (`sm70`: V100)**.
