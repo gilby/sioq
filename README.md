@@ -9,6 +9,10 @@ One shared container format produces lean, hardware-aligned weight packs for **e
 
 - **Full Wire Format & Arithmetic Specification:** [SPEC.md](SPEC.md) *(wire magic `"SIOQ0001"`, `.sioq` shards)*
 - **Hardware & Live Serving Receipts:** [BENCHMARKS.md](BENCHMARKS.md)
+- **Serving Engine (TensorFold `sioq` branch):** https://github.com/gilby/TensorFold/tree/sioq
+- **Pre-Converted Models on Hugging Face:**
+  - `DeepSeek-V4.1-Flash` **Lossless (`L0`, 512 GiB class):** https://huggingface.co/unigilby/DeepSeek-V4.1-Flash-SiOQ-L0-nax
+  - `DeepSeek-V4.1-Flash` **Mixed-Tier (`2.9bpw`, 256 GiB class):** https://huggingface.co/unigilby/DeepSeek-V4.1-Flash-SiOQ-2.9bpw-nax
 
 ---
 
@@ -89,6 +93,33 @@ Frontier Mixture-of-Experts (MoE) models (DeepSeek-V4.1-Flash, GLM-5.3-Flash) an
 
 - **Precision `<Tier>`:** `L0` (lossless release weights), `2.9bpw` / `2.5bpw` (histogram-guided mixed-tier MoE), `4.0bpw` / `3.0bpw` (uniform trellis), `4b8b` (mixed 4b/8b).
 - **Hardware `<ISA>`:** `nax` (Apple M5+), `msimd` (Apple M1–M4), `sm12x` (DGX Spark / RTX Pro 6000 / RTX 50), `gfx115x` (AMD Strix Halo), `sm8x` (A40 / A100), `sm70` (V100), `sm100` (B200).
+
+---
+
+## Pre-Converted Models & Serving Quick Start
+
+Ready-to-run Apple Silicon packs (`nax` for M5+, also natively supported on M1–M4 via Metal 3.2 SIMD) are published on Hugging Face and served directly by the [TensorFold `sioq` branch](https://github.com/gilby/TensorFold/tree/sioq):
+
+| Model Pack | Target Memory | Precision Scheme | Wired GPU RAM | Download |
+|---|---:|---|---:|---|
+| **`DeepSeek-V4.1-Flash-SiOQ-L0-nax`** | 512 GiB | Lossless release MXFP4 + FP8 (`0` bits lost) | `282.1 GiB` | [unigilby/DeepSeek-V4.1-Flash-SiOQ-L0-nax](https://huggingface.co/unigilby/DeepSeek-V4.1-Flash-SiOQ-L0-nax) |
+| **`DeepSeek-V4.1-Flash-SiOQ-2.9bpw-nax`** | 256 GiB | Mixed 15% MXFP4 / 25% 3b / 60% 2.5b (`2.86 bpw`) | `210.1 GiB` | [unigilby/DeepSeek-V4.1-Flash-SiOQ-2.9bpw-nax](https://huggingface.co/unigilby/DeepSeek-V4.1-Flash-SiOQ-2.9bpw-nax) |
+
+```bash
+# 1. Download a SiOQ pack from Hugging Face (choose L0-nax for 512 GiB or 2.9bpw-nax for 256 GiB)
+hf download unigilby/DeepSeek-V4.1-Flash-SiOQ-2.9bpw-nax \
+    --local-dir ./DeepSeek-V4.1-Flash-SiOQ-2.9bpw-nax
+
+# 2. Build the TensorFold SiOQ serving engine
+git clone -b sioq https://github.com/gilby/TensorFold.git
+cd TensorFold && zig build -Doptimize=ReleaseFast
+
+# 3. Serve (point TF_DSV41_ENGRAM_DIR at the upstream DeepSeek-V4.1-Flash Engram files)
+TF_DSV41_ENGRAM_DIR=/path/to/DeepSeek-V4.1-Flash-engram \
+    ./zig-out/bin/tensorfold-dsv41 serve \
+    ../DeepSeek-V4.1-Flash-SiOQ-2.9bpw-nax \
+    --host 127.0.0.1 --port 8080 --context 65536 --parallel 8
+```
 
 ---
 
