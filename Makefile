@@ -1,0 +1,111 @@
+CC       := clang
+CFLAGS   := -O3 -std=c11 -Wall -Wextra -Werror -Iinclude -fPIC
+CFLAGS_TEST := -O2 -g -std=c11 -Wall -Wextra -Werror -Iinclude -fsanitize=address,undefined -fno-omit-frame-pointer
+LDFLAGS  := -lm -framework Accelerate
+LDFLAGS_TEST := -fsanitize=address,undefined -lm -framework Accelerate
+OBJCFLAGS := -O2 -fobjc-arc -Wall -Wextra -Iinclude
+METAL_LD := -framework Metal -framework Foundation
+
+BUILD    := build
+CORE_SRC := src/core/sioq_format.c \
+            src/core/sioq_math.c \
+            src/core/sioq_tp.c \
+            src/encoder/sioq_trellis.c \
+            src/encoder/sioq_hessian.c \
+            src/packers/sioq_ue8m0.c \
+            src/packers/sioq_tans.c \
+            src/runtime/sioq_scheduler.c
+
+CORE_OBJ := $(patsubst src/%.c,$(BUILD)/%.o,$(CORE_SRC))
+CORE_OBJ_ASAN := $(patsubst src/%.c,$(BUILD)/asan/%.o,$(CORE_SRC))
+LIBA     := $(BUILD)/libsioq.a
+LIBA_ASAN := $(BUILD)/asan/libsioq_asan.a
+LIBDYLIB := $(BUILD)/libsioq.dylib
+GPUDYLIB := $(BUILD)/libsioq_gpu.dylib
+TESTGPU  := $(BUILD)/test_gpu_enc
+MAKE_V6  := $(BUILD)/make_dsv41_l0_v6
+
+TESTS    := $(BUILD)/test_format_and_math \
+            $(BUILD)/test_trellis_and_hessian \
+            $(BUILD)/test_packers \
+            $(BUILD)/test_scheduler \
+            $(BUILD)/test_tp2_parity
+
+BENCH    := $(BUILD)/bench_cpu_suite
+GPUBENCH := $(BUILD)/sioq_gpu_bench
+
+.PHONY: all lib test check-privacy bench gpu-host gpu-enc make_dsv41_l0_v6 clean
+
+all: lib $(TESTS) $(BENCH) gpu-host gpu-enc $(MAKE_V6)
+
+$(BUILD)/%.o: src/%.c include/*.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/asan/%.o: src/%.c include/*.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS_TEST) -c $< -o $@
+
+lib: $(LIBA) $(LIBDYLIB)
+
+$(LIBA): $(CORE_OBJ)
+	ar rcs $@ $^
+
+$(LIBA_ASAN): $(CORE_OBJ_ASAN)
+	@mkdir -p $(dir $@)
+	ar rcs $@ $^
+
+$(LIBDYLIB): $(CORE_OBJ)
+	$(CC) -shared -o $@ $^ $(LDFLAGS)
+
+$(BUILD)/test_%: tests/test_%.c $(LIBA_ASAN)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS_TEST) $< $(LIBA_ASAN) -o $@ $(LDFLAGS_TEST)
+
+make_dsv41_l0_v6: $(MAKE_V6)
+
+$(MAKE_V6): tools/make_dsv41_l0_v6.c $(LIBA)
+	@mkdir -p $(BUILD)
+	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -ffp-contract=off -Iinclude $< $(LIBA) -o $@ -lpthread $(LDFLAGS)
+
+$(BENCH): bench/bench_cpu_suite.c $(LIBA)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $< $(LIBA) -o $@ $(LDFLAGS)
+
+gpu-host: $(GPUBENCH)
+
+$(GPUBENCH): metal/host/sioq_gpu_bench.m $(LIBA)
+	@mkdir -p $(BUILD)
+	$(CC) $(OBJCFLAGS) $< $(LIBA) -o $@ $(METAL_LD) $(LDFLAGS)
+
+gpu-enc: $(GPUDYLIB) $(TESTGPU)
+
+$(GPUDYLIB): metal/host/sioq_gpu_enc.m include/sioq_gpu_enc.h $(LIBA)
+	@mkdir -p $(BUILD)
+	$(CC) $(OBJCFLAGS) -fPIC -shared -Wl,-install_name,@rpath/libsioq_gpu.dylib $< $(LIBA) -o $@ $(METAL_LD) $(LDFLAGS)
+
+$(TESTGPU): tests/test_gpu_enc.c include/sioq_gpu_enc.h $(GPUDYLIB) $(LIBA)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $< $(LIBA) $(GPUDYLIB) -Wl,-rpath,@executable_path -o $@ $(LDFLAGS)
+
+test: $(TESTS) $(LIBDYLIB)
+	@echo "=== Running SIOQ C Test Suite ==="
+	$(BUILD)/test_format_and_math
+	$(BUILD)/test_trellis_and_hessian
+	$(BUILD)/test_packers
+	$(BUILD)/test_scheduler
+	$(BUILD)/test_tp2_parity
+	@echo "=== Running SIOQ Python Planner & Converter Test Suite ==="
+	python3 tests/test_planner_and_convert.py
+	@echo "=== Running SIOQ Privacy & Publication Check ==="
+	python3 tools/privacy_check.py
+	@echo "=== ALL SIOQ TESTS PASSED ==="
+
+check-privacy:
+	python3 tools/privacy_check.py
+
+bench: $(BENCH)
+	$(BENCH)
+
+clean:
+	rm -rf $(BUILD)

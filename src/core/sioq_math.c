@@ -1,0 +1,790 @@
+#include "sioq_math.h"
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* SplitMix64 deterministic PRNG for reproducible 2D FWHT diagonal signs */
+static inline uint64_t splitmix64_next(uint64_t *state) {
+    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+void sioq_gen_signs(uint64_t seed, size_t len, float *out_signs) {
+    uint64_t st = seed;
+    uint64_t bits = 0;
+    for (size_t i = 0; i < len; i++) {
+        if ((i & 63u) == 0u) {
+            bits = splitmix64_next(&st);
+        }
+        out_signs[i] = ((bits >> (i & 63u)) & 1ULL) ? 1.0f : -1.0f;
+    }
+}
+
+/* Orthonormal 1D Fast Walsh-Hadamard Transform of length 128 (7 butterfly stages).
+ * Normalization factor = 1 / sqrt(128) = 0.088388347648318443f. */
+void sioq_fwht128_1d(float *x) {
+    const float inv_sqrt128 = 0.088388347648318443f;
+    for (uint32_t h = 1; h < 128; h <<= 1) {
+        const uint32_t step = h << 1;
+        for (uint32_t i = 0; i < 128; i += step) {
+            for (uint32_t j = 0; j < h; j++) {
+                float u = x[i + j];
+                float v = x[i + j + h];
+                x[i + j]     = u + v;
+                x[i + j + h] = u - v;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < 128; i++) {
+        x[i] *= inv_sqrt128;
+    }
+}
+
+void sioq_fwht128_1d_signed(const float *in, const float *signs, float *out) {
+    for (uint32_t i = 0; i < 128; i++) {
+        out[i] = in[i] * signs[i];
+    }
+    sioq_fwht128_1d(out);
+}
+
+/* Forward: W_rot = H_128 * diag(D_L) * W * diag(D_R) * H_128 */
+void sioq_fwht128_2d_forward(float *tile,
+                             const float *signs_left,
+                             const float *signs_right) {
+    /* Step 1: Multiply columns by D_R and apply H_128 across each row */
+    for (uint32_t r = 0; r < 128; r++) {
+        float *row = tile + (size_t)r * 128u;
+        for (uint32_t c = 0; c < 128; c++) {
+            row[c] *= signs_right[c];
+        }
+        sioq_fwht128_1d(row);
+    }
+    /* Step 2: Multiply rows by D_L and apply H_128 across each column */
+    float col[128];
+    for (uint32_t c = 0; c < 128; c++) {
+        for (uint32_t r = 0; r < 128; r++) {
+            col[r] = tile[(size_t)r * 128u + c] * signs_left[r];
+        }
+        sioq_fwht128_1d(col);
+        for (uint32_t r = 0; r < 128; r++) {
+            tile[(size_t)r * 128u + c] = col[r];
+        }
+    }
+}
+
+/* Inverse: W = diag(D_L) * H_128 * W_rot * H_128 * diag(D_R)
+ * Since H_128 is symmetric and orthonormal (H_128^2 = I) and D^2 = I. */
+void sioq_fwht128_2d_inverse(float *tile,
+                             const float *signs_left,
+                             const float *signs_right) {
+    /* Step 1: Apply H_128 across each column and multiply by D_L */
+    float col[128];
+    for (uint32_t c = 0; c < 128; c++) {
+        for (uint32_t r = 0; r < 128; r++) {
+            col[r] = tile[(size_t)r * 128u + c];
+        }
+        sioq_fwht128_1d(col);
+        for (uint32_t r = 0; r < 128; r++) {
+            tile[(size_t)r * 128u + c] = col[r] * signs_left[r];
+        }
+    }
+    /* Step 2: Apply H_128 across each row and multiply by D_R */
+    for (uint32_t r = 0; r < 128; r++) {
+        float *row = tile + (size_t)r * 128u;
+        sioq_fwht128_1d(row);
+        for (uint32_t c = 0; c < 128; c++) {
+            row[c] *= signs_right[c];
+        }
+    }
+}
+
+double sioq_excess_kurtosis(const float *x, size_t n) {
+    if (n < 2) return 0.0;
+    double mean = 0.0;
+    for (size_t i = 0; i < n; i++) mean += (double)x[i];
+    mean /= (double)n;
+    double m2 = 0.0, m4 = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double d = (double)x[i] - mean;
+        double d2 = d * d;
+        m2 += d2;
+        m4 += d2 * d2;
+    }
+    m2 /= (double)n;
+    m4 /= (double)n;
+    if (m2 <= 1e-30) return 0.0;
+    return (m4 / (m2 * m2)) - 3.0;
+}
+
+/* Round float to E4M3FN representable value (for EXLR8-E4M3 codebook mode) */
+static float round_to_e4m3(float v) {
+    float av = fabsf(v);
+    if (av == 0.0f) return 0.0f;
+    if (av > 448.0f) return copysignf(448.0f, v);
+    int exp;
+    float mant = frexpf(av, &exp); /* av = mant * 2^exp, mant in [0.5, 1.0) */
+    int e = exp - 1;               /* unbiased exponent: av = (2*mant) * 2^e */
+    if (e < -6) {
+        /* Subnormal E4M3: step = 2^-9 */
+        float q = roundf(av * 512.0f) * (1.0f / 512.0f);
+        return copysignf(q, v);
+    }
+    /* Normal E4M3: 3 mantissa bits (8 steps between 1.0 and 2.0) */
+    float m = mant * 2.0f; /* in [1.0, 2.0) */
+    float mq = roundf((m - 1.0f) * 8.0f) * 0.125f + 1.0f;
+    return copysignf(ldexpf(mq, e), v);
+}
+
+uint16_t sioq_f32_to_f16(float x) {
+    __fp16 h = (__fp16)x;
+    uint16_t bits;
+    memcpy(&bits, &h, sizeof(bits));
+    return bits;
+}
+
+float sioq_f16_to_f32(uint16_t bits) {
+    __fp16 h;
+    memcpy(&h, &bits, sizeof(h));
+    return (float)h;
+}
+
+/* Clean-room 1-multiply half2 sum procedural 16-bit codebook (mean ~= 0, RMS = 1.24411, max/rms = 3.174).
+ * Exact same 4-instruction arithmetic as metal/sioq_common.h:sioq_hash16_to_half().
+ * SIOQ v6 also supports:
+ *   - SIOQ_CB_TFQ5_WEYL16       : Weyl Golden-Angle (mul = 0x61C88647, seed = 0x5A5A) Gaussian mix -> fp16
+ *   - SIOQ_CB_STQ_SUBNORMAL4096 : Subnormal 1/4096 scaled fp16 codebook (exact *4096.0f epilogue fold) */
+float sioq_codebook_eval(uint16_t state16, sioq_codebook_t cb) {
+    if (cb == SIOQ_CB_TFQ5_WEYL16) {
+        uint32_t x = ((uint32_t)(state16 ^ 0x5A5Au) * 0x61C88647u) + 0x9E3779B9u;
+        x = (x & 0x8FFF8FFFu) ^ 0x3B603B60u;
+        float h0 = sioq_f16_to_f32((uint16_t)(x & 0xFFFFu));
+        float h1 = sioq_f16_to_f32((uint16_t)(x >> 16));
+        return sioq_f16_to_f32(sioq_f32_to_f16(h0 + h1));
+    }
+    if (cb == SIOQ_CB_STQ_SUBNORMAL4096) {
+        /* Exact bit-identical subnormal binary16 formula matching
+         * metal/sioq_common.h:sioq_stq_subnormal4096_to_half2() * 4096.0f.
+         * Each lane is (-1)^s * mant * 2^-24; sum is exact in binary16;
+         * post-4096 value is in [-0.49951171875, +0.49951171875] (RMS ~= 0.2041). */
+        uint32_t x = ((uint32_t)state16 * 0xCBAC1FEDu) & 0x83FF83FFu;
+        float h0 = sioq_f16_to_f32((uint16_t)(x & 0xFFFFu));
+        float h1 = sioq_f16_to_f32((uint16_t)(x >> 16));
+        float sub_sum = sioq_f16_to_f32(sioq_f32_to_f16(h0 + h1));
+        return sub_sum * 4096.0f;
+    }
+    uint32_t x = (uint32_t)state16 * 0xCBAC1FEDu;
+    x = (x & 0x8FFF8FFFu) ^ 0x3B603B60u;
+    float h0 = sioq_f16_to_f32((uint16_t)(x & 0xFFFFu));
+    float h1 = sioq_f16_to_f32((uint16_t)(x >> 16));
+    float val = sioq_f16_to_f32(sioq_f32_to_f16(h0 + h1));
+    if (cb == SIOQ_CB_EXLR8_E4M3_HASH16) {
+        val = sioq_f16_to_f32(sioq_f32_to_f16(round_to_e4m3(val)));
+    }
+    return val;
+}
+
+void sioq_codebook_fill_lut16(sioq_codebook_t cb, float *lut_65536) {
+    for (uint32_t s = 0; s < 65536u; s++) {
+        lut_65536[s] = sioq_codebook_eval((uint16_t)s, cb);
+    }
+}
+
+void sioq_codebook_fill_lut12(sioq_codebook_t cb, float *lut_4096) {
+    for (uint32_t s = 0; s < 4096u; s++) {
+        lut_4096[s] = sioq_codebook_eval((uint16_t)(s << 4), cb);
+    }
+}
+
+/* Coalesced 32-lane uint4 / uint2 / uint stripe packing for 32x128 super-groups */
+void sioq_stripe_pack_32x128(const uint32_t *lane_words,
+                             sioq_rate_q4_t rate_q4,
+                             uint32_t *striped_out) {
+    const uint32_t nw = (uint32_t)rate_q4; /* 8..16 words per lane */
+    uint32_t w_off = 0;
+    uint32_t out_off = 0;
+
+    /* 1. Full uint4 stripes (4 words per lane = 512 bytes per stripe) */
+    while (w_off + 4u <= nw) {
+        for (uint32_t lane = 0; lane < 32u; lane++) {
+            const uint32_t *src = lane_words + lane * nw + w_off;
+            striped_out[out_off + lane * 4u + 0u] = src[0];
+            striped_out[out_off + lane * 4u + 1u] = src[1];
+            striped_out[out_off + lane * 4u + 2u] = src[2];
+            striped_out[out_off + lane * 4u + 3u] = src[3];
+        }
+        w_off += 4u;
+        out_off += 128u;
+    }
+    /* 2. Optional uint2 stripe (2 words per lane = 256 bytes) */
+    if (w_off + 2u <= nw) {
+        for (uint32_t lane = 0; lane < 32u; lane++) {
+            const uint32_t *src = lane_words + lane * nw + w_off;
+            striped_out[out_off + lane * 2u + 0u] = src[0];
+            striped_out[out_off + lane * 2u + 1u] = src[1];
+        }
+        w_off += 2u;
+        out_off += 64u;
+    }
+    /* 3. Optional uint stripe (1 word per lane = 128 bytes) */
+    if (w_off + 1u <= nw) {
+        for (uint32_t lane = 0; lane < 32u; lane++) {
+            striped_out[out_off + lane] = lane_words[lane * nw + w_off];
+        }
+    }
+}
+
+void sioq_stripe_unpack_32x128(const uint32_t *striped_in,
+                               sioq_rate_q4_t rate_q4,
+                               uint32_t *lane_words_out) {
+    const uint32_t nw = (uint32_t)rate_q4;
+    uint32_t w_off = 0;
+    uint32_t in_off = 0;
+
+    while (w_off + 4u <= nw) {
+        for (uint32_t lane = 0; lane < 32u; lane++) {
+            uint32_t *dst = lane_words_out + lane * nw + w_off;
+            dst[0] = striped_in[in_off + lane * 4u + 0u];
+            dst[1] = striped_in[in_off + lane * 4u + 1u];
+            dst[2] = striped_in[in_off + lane * 4u + 2u];
+            dst[3] = striped_in[in_off + lane * 4u + 3u];
+        }
+        w_off += 4u;
+        in_off += 128u;
+    }
+    if (w_off + 2u <= nw) {
+        for (uint32_t lane = 0; lane < 32u; lane++) {
+            uint32_t *dst = lane_words_out + lane * nw + w_off;
+            dst[0] = striped_in[in_off + lane * 2u + 0u];
+            dst[1] = striped_in[in_off + lane * 2u + 1u];
+        }
+        w_off += 2u;
+        in_off += 64u;
+    }
+    if (w_off + 1u <= nw) {
+        for (uint32_t lane = 0; lane < 32u; lane++) {
+            lane_words_out[lane * nw + w_off] = striped_in[in_off + lane];
+        }
+    }
+}
+
+sioq_status_t sioq_quantize_p3_uniform4(const float *W, uint32_t rows, uint32_t cols,
+                                        uint8_t *out_packed_u4, float *out_row_scales) {
+    if (!W || !out_packed_u4 || !out_row_scales || (cols & 1u) != 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (cols > SIOQ_INT8_K_MAX) {
+        return SIOQ_ERR_OVERFLOW;
+    }
+    const size_t row_bytes = cols / 2u;
+    for (uint32_t r = 0; r < rows; r++) {
+        const float *row = W + (size_t)r * cols;
+        float amax = 0.0f;
+        for (uint32_t c = 0; c < cols; c++) {
+            if (!isfinite(row[c])) continue;
+            float av = fabsf(row[c]);
+            if (av > amax) amax = av;
+        }
+        float scale = (amax > 0.0f) ? (amax / 7.0f) : 1.0f;
+        float inv_scale = 1.0f / scale;
+        out_row_scales[r] = scale;
+        uint8_t *dst = out_packed_u4 + (size_t)r * row_bytes;
+        for (uint32_t c = 0; c < cols; c += 2u) {
+            float v0 = isfinite(row[c]) ? (row[c] * inv_scale) : 0.0f;
+            float v1 = isfinite(row[c + 1u]) ? (row[c + 1u] * inv_scale) : 0.0f;
+            if (!isfinite(v0)) v0 = 0.0f;
+            if (!isfinite(v1)) v1 = 0.0f;
+            if (v0 < -8.0f) v0 = -8.0f; else if (v0 > 7.0f) v0 = 7.0f;
+            if (v1 < -8.0f) v1 = -8.0f; else if (v1 > 7.0f) v1 = 7.0f;
+            int q0 = (int)lrintf(v0);
+            int q1 = (int)lrintf(v1);
+            if (q0 < -8) q0 = -8; else if (q0 > 7) q0 = 7;
+            if (q1 < -8) q1 = -8; else if (q1 > 7) q1 = 7;
+            uint8_t n0 = (uint8_t)(q0 + 8);
+            uint8_t n1 = (uint8_t)(q1 + 8);
+            dst[c >> 1] = (uint8_t)((n0 & 0x0Fu) | ((n1 & 0x0Fu) << 4));
+        }
+    }
+    return SIOQ_OK;
+}
+
+void sioq_dequantize_p3_uniform4(const uint8_t *packed_u4, const float *row_scales,
+                                 uint32_t rows, uint32_t cols, float *out_W) {
+    const size_t row_bytes = cols / 2u;
+    for (uint32_t r = 0; r < rows; r++) {
+        const uint8_t *src = packed_u4 + (size_t)r * row_bytes;
+        float *dst = out_W + (size_t)r * cols;
+        const float sc = row_scales[r];
+        uint32_t c = 0;
+        /* Process 8 weights (4 bytes) at a time using verified 2-op SWAR unpack */
+        for (; c + 8u <= cols; c += 8u) {
+            uint32_t word;
+            memcpy(&word, src + (c >> 1), 4);
+            uint32_t lo_nib = word & 0x0F0F0F0Fu;
+            uint32_t hi_nib = (word >> 4) & 0x0F0F0F0Fu;
+            uint32_t lo_i8 = sioq_swar_u4_to_i8x4(lo_nib);
+            uint32_t hi_i8 = sioq_swar_u4_to_i8x4(hi_nib);
+            for (uint32_t k = 0; k < 4u; k++) {
+                int8_t v0 = (int8_t)((lo_i8 >> (8u * k)) & 0xFFu);
+                int8_t v1 = (int8_t)((hi_i8 >> (8u * k)) & 0xFFu);
+                dst[c + 2u * k]      = (float)v0 * sc;
+                dst[c + 2u * k + 1u] = (float)v1 * sc;
+            }
+        }
+        for (; c < cols; c += 2u) {
+            uint8_t byte = src[c >> 1];
+            int8_t v0 = (int8_t)((byte & 0x0Fu) - 8);
+            int8_t v1 = (int8_t)(((byte >> 4) & 0x0Fu) - 8);
+            dst[c]      = (float)v0 * sc;
+            dst[c + 1u] = (float)v1 * sc;
+        }
+    }
+}
+
+sioq_status_t sioq_quantize_p3_uniform4_rot(const float *W, uint32_t rows, uint32_t cols,
+                                            uint64_t seed_left, uint64_t seed_right,
+                                            uint8_t *out_packed_u4, float *out_row_scales) {
+    if (!W || !out_packed_u4 || !out_row_scales ||
+        (rows & 127u) != 0u || (cols & 127u) != 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (cols > SIOQ_INT8_K_MAX) {
+        return SIOQ_ERR_OVERFLOW;
+    }
+    float *rot   = (float *)malloc((size_t)rows * (size_t)cols * sizeof(float));
+    float *sgn_l = (float *)malloc((size_t)rows * sizeof(float));
+    float *sgn_r = (float *)malloc((size_t)cols * sizeof(float));
+    if (!rot || !sgn_l || !sgn_r) {
+        free(rot);
+        free(sgn_l);
+        free(sgn_r);
+        return SIOQ_ERR_OOM;
+    }
+    float tile[128 * 128];
+    sioq_gen_signs(seed_left,  rows, sgn_l);
+    sioq_gen_signs(seed_right, cols, sgn_r);
+    for (uint32_t br = 0; br < rows; br += 128u) {
+        for (uint32_t bc = 0; bc < cols; bc += 128u) {
+            for (uint32_t r = 0; r < 128u; r++) {
+                memcpy(tile + r * 128u, W + (size_t)(br + r) * cols + bc, 128u * sizeof(float));
+            }
+            sioq_fwht128_2d_forward(tile, sgn_l + br, sgn_r + bc);
+            for (uint32_t r = 0; r < 128u; r++) {
+                memcpy(rot + (size_t)(br + r) * cols + bc, tile + r * 128u, 128u * sizeof(float));
+            }
+        }
+    }
+    sioq_status_t st = sioq_quantize_p3_uniform4(rot, rows, cols, out_packed_u4, out_row_scales);
+    free(rot);
+    free(sgn_l);
+    free(sgn_r);
+    return st;
+}
+
+void sioq_dequantize_p3_uniform4_rot(const uint8_t *packed_u4, const float *row_scales,
+                                     uint32_t rows, uint32_t cols,
+                                     uint64_t seed_left, uint64_t seed_right,
+                                     float *out_W) {
+    if (!packed_u4 || !row_scales || !out_W ||
+        (rows & 127u) != 0u || (cols & 127u) != 0u ||
+        rows == 0u || cols == 0u) {
+        return;
+    }
+    float *sgn_l = (float *)malloc((size_t)rows * sizeof(float));
+    float *sgn_r = (float *)malloc((size_t)cols * sizeof(float));
+    if (!sgn_l || !sgn_r) {
+        free(sgn_l);
+        free(sgn_r);
+        return;
+    }
+    sioq_dequantize_p3_uniform4(packed_u4, row_scales, rows, cols, out_W);
+    float tile[128 * 128];
+    sioq_gen_signs(seed_left,  rows, sgn_l);
+    sioq_gen_signs(seed_right, cols, sgn_r);
+    for (uint32_t br = 0; br < rows; br += 128u) {
+        for (uint32_t bc = 0; bc < cols; bc += 128u) {
+            for (uint32_t r = 0; r < 128u; r++) {
+                memcpy(tile + r * 128u, out_W + (size_t)(br + r) * cols + bc, 128u * sizeof(float));
+            }
+            sioq_fwht128_2d_inverse(tile, sgn_l + br, sgn_r + bc);
+            for (uint32_t r = 0; r < 128u; r++) {
+                memcpy(out_W + (size_t)(br + r) * cols + bc, tile + r * 128u, 128u * sizeof(float));
+            }
+        }
+    }
+    free(sgn_l);
+    free(sgn_r);
+}
+
+sioq_status_t sioq_tile_to_pair_major(const uint16_t *src_it_ot_n,
+                                      uint32_t it, uint32_t ot, uint32_t n_words,
+                                      uint16_t *dst_pair_major) {
+    if (!src_it_ot_n || !dst_pair_major || it == 0u || ot == 0u || (ot & 1u) != 0u || n_words == 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    const uint32_t pairs = ot >> 1u;
+    for (uint32_t p = 0u; p < pairs; p++) {
+        for (uint32_t i = 0u; i < it; i++) {
+            for (uint32_t j = 0u; j < 2u; j++) {
+                const uint32_t o = (p << 1u) + j;
+                const size_t src_off = ((size_t)i * ot + o) * n_words;
+                const size_t dst_off = (((size_t)p * it + i) * 2u + j) * n_words;
+                memcpy(dst_pair_major + dst_off, src_it_ot_n + src_off, (size_t)n_words * sizeof(uint16_t));
+            }
+        }
+    }
+    return SIOQ_OK;
+}
+
+sioq_status_t sioq_tile_from_pair_major(const uint16_t *src_pair_major,
+                                        uint32_t it, uint32_t ot, uint32_t n_words,
+                                        uint16_t *dst_it_ot_n) {
+    if (!src_pair_major || !dst_it_ot_n || it == 0u || ot == 0u || (ot & 1u) != 0u || n_words == 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    const uint32_t pairs = ot >> 1u;
+    for (uint32_t p = 0u; p < pairs; p++) {
+        for (uint32_t i = 0u; i < it; i++) {
+            for (uint32_t j = 0u; j < 2u; j++) {
+                const uint32_t o = (p << 1u) + j;
+                const size_t src_off = (((size_t)p * it + i) * 2u + j) * n_words;
+                const size_t dst_off = ((size_t)i * ot + o) * n_words;
+                memcpy(dst_it_ot_n + dst_off, src_pair_major + src_off, (size_t)n_words * sizeof(uint16_t));
+            }
+        }
+    }
+    return SIOQ_OK;
+}
+
+/* =========================================================================
+ * SIOQ v6.3: Direct-INT8 Trellis (SyAv t2..t3 + Split-Trellis Q2/Q3 t3p5..t6),
+ *            Row-Wise Trellis Tables (packedrow), & Wide 2-Sided FWHT (<=4096)
+ * ========================================================================= */
+
+static const sioq_u8_trellis_spec_t g_u8_trellis_specs[7] = {
+    { SIOQ_U8_CODE_T2,   "t2",   SIOQ_RATE_200, SIOQ_CB_SYAV_U8,     32u,  8u, 16u, 32347, 0u, 0u, 0u, 0u, 0u, 0.01878814958035946f },
+    { SIOQ_U8_CODE_T2P5, "t2p5", SIOQ_RATE_250, SIOQ_CB_SYAV_U8,     32u, 10u, 20u, 32347, 0u, 0u, 0u, 0u, 0u, 0.020539404824376106f },
+    { SIOQ_U8_CODE_T3,   "t3",   SIOQ_RATE_300, SIOQ_CB_SYAV_U8,     32u, 12u, 24u, 32347, 0u, 0u, 0u, 0u, 0u, 0.02089974470436573f },
+    { SIOQ_U8_CODE_T3P5, "t3p5", SIOQ_RATE_350, SIOQ_CB_SPLIT_Q2_U8, 24u, 14u, 28u,  5376, 6u, 2u, 1u, 1u, 4u, 0.14546477794647217f },
+    { SIOQ_U8_CODE_T4,   "t4",   SIOQ_RATE_400, SIOQ_CB_SPLIT_Q3_U8, 32u, 16u, 32u,  7296, 8u, 2u, 0u, 1u, 4u, 0.12019883841276169f },
+    { SIOQ_U8_CODE_T5,   "t5",   SIOQ_RATE_500, SIOQ_CB_SPLIT_Q3_U8, 32u, 20u, 40u, 29312, 8u, 3u, 0u, 4u, 7u, 0.033017490059137344f },
+    { SIOQ_U8_CODE_T6,   "t6",   SIOQ_RATE_600, SIOQ_CB_SPLIT_Q3_U8, 32u, 24u, 48u, 28800, 8u, 4u, 0u, 4u, 3u, 0.036778420209884644f },
+};
+
+const sioq_u8_trellis_spec_t *sioq_u8_trellis_spec(sioq_u8_code_id_t code_id) {
+    if ((uint32_t)code_id < 1u || (uint32_t)code_id > 7u) return NULL;
+    return &g_u8_trellis_specs[(uint32_t)code_id - 1u];
+}
+
+static inline uint32_t u8_stream_bit(const uint32_t *w, int64_t B, int64_t x) {
+    x %= B;
+    if (x < 0) x += B;
+    return (w[x >> 5] >> (31u - (uint32_t)(x & 31))) & 1u;
+}
+
+static inline uint32_t u8_stream_window(const uint32_t *w, int64_t B, int64_t e, uint32_t L) {
+    uint32_t s = 0u;
+    for (uint32_t i = 0u; i < L; ++i) {
+        s = (s << 1u) | u8_stream_bit(w, B, e - (int64_t)L + (int64_t)i);
+    }
+    return s;
+}
+
+static inline uint32_t u8_fine_word(const uint32_t *wf, uint32_t t, uint32_t f_bits) {
+    if (f_bits == 2u) {
+        return (wf[t >> 2u] >> (2u * (t & 3u))) & 0x03030303u;
+    }
+    if (f_bits == 3u) {
+        const uint32_t g = t >> 3u;
+        const uint32_t s = t & 7u;
+        switch (s) {
+            case 0u: return wf[3u * g + 0u] & 0x07070707u;
+            case 1u: return (wf[3u * g + 0u] >> 3u) & 0x07070707u;
+            case 2u: return wf[3u * g + 1u] & 0x07070707u;
+            case 3u: return (wf[3u * g + 1u] >> 3u) & 0x07070707u;
+            case 4u: return wf[3u * g + 2u] & 0x07070707u;
+            case 5u: return (wf[3u * g + 2u] >> 3u) & 0x07070707u;
+            case 6u: return ((wf[3u * g + 0u] >> 6u) & 0x03030303u) |
+                            ((wf[3u * g + 1u] >> 4u) & 0x04040404u);
+            default: return ((wf[3u * g + 1u] >> 7u) & 0x01010101u) |
+                            ((wf[3u * g + 2u] >> 5u) & 0x06060606u);
+        }
+    }
+    if (f_bits == 4u) {
+        const uint32_t u = wf[t >> 1u];
+        return (t & 1u) ? ((u >> 4u) & 0x0F0F0F0Fu) : (u & 0x0F0F0F0Fu);
+    }
+    return 0u;
+}
+
+bool sioq_u8_trellis_check_pad_bits(sioq_u8_code_id_t code_id,
+                                    const uint32_t *words,
+                                    uint32_t nvals) {
+    const sioq_u8_trellis_spec_t *sp = sioq_u8_trellis_spec(code_id);
+    if (!sp || !words || nvals == 0u || (nvals & 31u) != 0u) return false;
+    const uint32_t n_steps = nvals >> 2u;
+    if (sp->f_bits > 0u) {
+        const uint64_t B_c = (uint64_t)n_steps * (uint64_t)sp->kS_c;
+        const uint32_t W_c = (uint32_t)((B_c + 31ULL) >> 5u);
+        const uint32_t cpad = (uint32_t)(32ULL * (uint64_t)W_c - B_c);
+        return !(cpad > 0u && (words[W_c - 1u] & ((1u << cpad) - 1u)) != 0u);
+    }
+    const uint64_t B = (uint64_t)n_steps * (uint64_t)sp->kS;
+    const uint32_t nw = (uint32_t)((B + 31ULL) >> 5u);
+    const uint32_t pad = (uint32_t)(32ULL * (uint64_t)nw - B);
+    return !(pad > 0u && (words[nw - 1u] & ((1u << pad) - 1u)) != 0u);
+}
+
+sioq_status_t sioq_u8_trellis_decode_ring(sioq_u8_code_id_t code_id,
+                                          const uint32_t *words,
+                                          uint32_t nvals,
+                                          uint8_t *out_q) {
+    const sioq_u8_trellis_spec_t *sp = sioq_u8_trellis_spec(code_id);
+    if (!sp || !words || !out_q || nvals == 0u || (nvals & 31u) != 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    const uint32_t n_steps = nvals >> 2u;
+    if (sp->f_bits > 0u) {
+        const int64_t B_c = (int64_t)n_steps * (int64_t)sp->kS_c;
+        const uint32_t W_c = (uint32_t)((B_c + 31) >> 5);
+        const uint32_t *wf = words + W_c;
+        for (uint32_t t = 0u; t < n_steps; ++t) {
+            const uint32_t x = u8_stream_window(words, B_c, (int64_t)(t + 1u) * (int64_t)sp->kS_c, sp->L);
+            const uint32_t cv = sp->is_q2 ? sioq_split_q2_coarse(x, t) : sioq_split_q3_coarse(x, t);
+            const uint32_t fv = u8_fine_word(wf, t, sp->f_bits);
+            const uint32_t r = sp->sc * cv + sp->delta * fv;
+            out_q[4u * t + 0u] = (uint8_t)(r & 0xFFu);
+            out_q[4u * t + 1u] = (uint8_t)((r >> 8u) & 0xFFu);
+            out_q[4u * t + 2u] = (uint8_t)((r >> 16u) & 0xFFu);
+            out_q[4u * t + 3u] = (uint8_t)((r >> 24u) & 0xFFu);
+        }
+        return SIOQ_OK;
+    }
+    const int64_t B = (int64_t)n_steps * (int64_t)sp->kS;
+    for (uint32_t t = 0u; t < n_steps; ++t) {
+        const uint32_t x = u8_stream_window(words, B, (int64_t)(t + 1u) * (int64_t)sp->kS, sp->L);
+        const uint32_t r = sioq_syav_word(x, t);
+        out_q[4u * t + 0u] = (uint8_t)(r & 0xFFu);
+        out_q[4u * t + 1u] = (uint8_t)((r >> 8u) & 0xFFu);
+        out_q[4u * t + 2u] = (uint8_t)((r >> 16u) & 0xFFu);
+        out_q[4u * t + 3u] = (uint8_t)((r >> 24u) & 0xFFu);
+    }
+    return SIOQ_OK;
+}
+
+uint32_t sioq_u8_trellis_row_words(sioq_u8_code_id_t code_id, uint32_t d) {
+    const sioq_u8_trellis_spec_t *sp = sioq_u8_trellis_spec(code_id);
+    if (!sp || d == 0u || (d & 31u) != 0u) return 0u;
+    const uint32_t nfull = d / 256u;
+    const uint32_t rem = d % 256u;
+    const uint32_t tail_w = rem ? (((rem >> 2u) * sp->kS + 31u) >> 5u) : 0u;
+    return nfull * sp->W + tail_w;
+}
+
+sioq_status_t sioq_u8_trellis_decode_packed_rows(sioq_u8_code_id_t code_id,
+                                                 const uint32_t *row_streams,
+                                                 const uint16_t *row_scales_f16,
+                                                 float unit,
+                                                 uint32_t rows,
+                                                 uint32_t d,
+                                                 float *out_f32) {
+    const sioq_u8_trellis_spec_t *sp = sioq_u8_trellis_spec(code_id);
+    if (!sp || !row_streams || !row_scales_f16 || !out_f32 || rows == 0u || d == 0u || (d & 31u) != 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    const uint32_t nfull = d / 256u;
+    const uint32_t rem = d % 256u;
+    const uint32_t stride_w = sioq_u8_trellis_row_words(code_id, d);
+    const float centre = (float)sp->centre256 / 256.0f;
+    uint8_t qbuf[256];
+
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const uint32_t *rw = row_streams + (size_t)r * stride_w;
+        const float srow = sioq_f16_to_f32(row_scales_f16[r]);
+        float *dst = out_f32 + (size_t)r * d;
+        for (uint32_t p = 0u; p < nfull; ++p) {
+            sioq_status_t st = sioq_u8_trellis_decode_ring(code_id, rw + (size_t)p * sp->W, 256u, qbuf);
+            if (st != SIOQ_OK) return st;
+            for (uint32_t i = 0u; i < 256u; ++i) {
+                dst[(size_t)p * 256u + i] = (((float)qbuf[i] - centre) * unit) * srow;
+            }
+        }
+        if (rem > 0u) {
+            const uint32_t *tw = rw + (size_t)nfull * sp->W;
+            if (!sioq_u8_trellis_check_pad_bits(code_id, tw, rem)) {
+                return SIOQ_ERR_INVALID_ARG;
+            }
+            sioq_status_t st = sioq_u8_trellis_decode_ring(code_id, tw, rem, qbuf);
+            if (st != SIOQ_OK) return st;
+            for (uint32_t i = 0u; i < rem; ++i) {
+                dst[(size_t)nfull * 256u + i] = (((float)qbuf[i] - centre) * unit) * srow;
+            }
+        }
+    }
+    return SIOQ_OK;
+}
+
+sioq_status_t sioq_u8_trellis_gemm_a8_ref(sioq_u8_code_id_t code_id,
+                                          const int8_t *A_i8,
+                                          const float *act_row_scales,
+                                          const int32_t *act_row_sums,
+                                          const uint32_t *W_tiles,
+                                          const uint16_t *w_row_scales_f16,
+                                          float unit,
+                                          uint32_t M, uint32_t N, uint32_t K,
+                                          float *out_C) {
+    const sioq_u8_trellis_spec_t *sp = sioq_u8_trellis_spec(code_id);
+    if (!sp || !A_i8 || !act_row_scales || !act_row_sums || !W_tiles || !w_row_scales_f16 || !out_C) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (M == 0u || N == 0u || K == 0u || (N & 15u) != 0u || (K & 15u) != 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (K > SIOQ_INT8_K_MAX) return SIOQ_ERR_OVERFLOW;
+
+    int8_t *Ws = (int8_t *)malloc((size_t)N * (size_t)K);
+    if (!Ws) return SIOQ_ERR_OOM;
+
+    const uint32_t n_tiles_n = N >> 4u;
+    const uint32_t n_tiles_k = K >> 4u;
+    uint8_t qbuf[256];
+    for (uint32_t ti = 0u; ti < n_tiles_n; ++ti) {
+        for (uint32_t tj = 0u; tj < n_tiles_k; ++tj) {
+            const uint32_t *tw = W_tiles + ((size_t)ti * n_tiles_k + tj) * sp->W;
+            sioq_status_t st = sioq_u8_trellis_decode_ring(code_id, tw, 256u, qbuf);
+            if (st != SIOQ_OK) {
+                free(Ws);
+                return st;
+            }
+            for (uint32_t rr = 0u; rr < 16u; ++rr) {
+                int8_t *dst = Ws + ((size_t)(ti * 16u + rr) * K + (size_t)(tj * 16u));
+                for (uint32_t cc = 0u; cc < 16u; ++cc) {
+                    dst[cc] = (int8_t)(qbuf[rr * 16u + cc] ^ 0x80u);
+                }
+            }
+        }
+    }
+
+    const float c_shift = (float)(32768 - sp->centre256) * (1.0f / 256.0f);
+    for (uint32_t r = 0u; r < M; ++r) {
+        const int8_t *arow = A_i8 + (size_t)r * K;
+        const float a_sc = act_row_scales[r];
+        const float sum_a = (float)act_row_sums[r];
+        for (uint32_t n = 0u; n < N; ++n) {
+            const int8_t *wrow = Ws + (size_t)n * K;
+            int32_t acc_s = 0;
+            for (uint32_t k = 0u; k < K; ++k) {
+                acc_s += (int32_t)arow[k] * (int32_t)wrow[k];
+            }
+            const float centered = (float)acc_s + c_shift * sum_a;
+            const float w_sc = sioq_f16_to_f32(w_row_scales_f16[n]);
+            out_C[(size_t)r * N + n] = ((centered * a_sc) * unit) * w_sc;
+        }
+    }
+    free(Ws);
+    return SIOQ_OK;
+}
+
+static bool is_pow2_size(size_t n) {
+    return n >= 1u && (n & (n - 1u)) == 0u;
+}
+
+sioq_status_t sioq_fwht_1d(float *x, size_t b) {
+    if (!x || !is_pow2_size(b) || b > 4096u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (b == 1u) return SIOQ_OK;
+    for (size_t len = 1u; len < b; len <<= 1u) {
+        const size_t step = len << 1u;
+        for (size_t i = 0u; i < b; i += step) {
+            for (size_t j = 0u; j < len; ++j) {
+                const float u = x[i + j];
+                const float v = x[i + j + len];
+                x[i + j]       = u + v;
+                x[i + j + len] = u - v;
+            }
+        }
+    }
+    const float inv_sqrt = 1.0f / sqrtf((float)b);
+    for (size_t i = 0u; i < b; ++i) {
+        x[i] *= inv_sqrt;
+    }
+    return SIOQ_OK;
+}
+
+sioq_status_t sioq_fwht_2d_wide_forward(float *W, uint32_t rows, uint32_t cols,
+                                        uint32_t rot_in, uint32_t rot_out,
+                                        const float *signs_in, const float *signs_out) {
+    if (!W || rows == 0u || cols == 0u ||
+        !is_pow2_size(rot_in) || rot_in > 4096u || (cols % rot_in) != 0u ||
+        !is_pow2_size(rot_out) || rot_out > 128u || (rows % rot_out) != 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (rot_in > 1u) {
+        if (!signs_in) return SIOQ_ERR_INVALID_ARG;
+        for (uint32_t r = 0u; r < rows; ++r) {
+            float *row = W + (size_t)r * cols;
+            for (uint32_t c = 0u; c < cols; ++c) row[c] *= signs_in[c];
+            for (uint32_t c = 0u; c < cols; c += rot_in) {
+                sioq_status_t st = sioq_fwht_1d(row + c, rot_in);
+                if (st != SIOQ_OK) return st;
+            }
+        }
+    }
+    if (rot_out > 1u) {
+        if (!signs_out) return SIOQ_ERR_INVALID_ARG;
+        float col_buf[128];
+        for (uint32_t c = 0u; c < cols; ++c) {
+            for (uint32_t rb = 0u; rb < rows; rb += rot_out) {
+                for (uint32_t i = 0u; i < rot_out; ++i) {
+                    col_buf[i] = W[(size_t)(rb + i) * cols + c] * signs_out[rb + i];
+                }
+                sioq_status_t st = sioq_fwht_1d(col_buf, rot_out);
+                if (st != SIOQ_OK) return st;
+                for (uint32_t i = 0u; i < rot_out; ++i) {
+                    W[(size_t)(rb + i) * cols + c] = col_buf[i];
+                }
+            }
+        }
+    }
+    return SIOQ_OK;
+}
+
+sioq_status_t sioq_fwht_2d_wide_inverse(float *W, uint32_t rows, uint32_t cols,
+                                        uint32_t rot_in, uint32_t rot_out,
+                                        const float *signs_in, const float *signs_out) {
+    if (!W || rows == 0u || cols == 0u ||
+        !is_pow2_size(rot_in) || rot_in > 4096u || (cols % rot_in) != 0u ||
+        !is_pow2_size(rot_out) || rot_out > 128u || (rows % rot_out) != 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (rot_out > 1u) {
+        if (!signs_out) return SIOQ_ERR_INVALID_ARG;
+        float col_buf[128];
+        for (uint32_t c = 0u; c < cols; ++c) {
+            for (uint32_t rb = 0u; rb < rows; rb += rot_out) {
+                for (uint32_t i = 0u; i < rot_out; ++i) {
+                    col_buf[i] = W[(size_t)(rb + i) * cols + c];
+                }
+                sioq_status_t st = sioq_fwht_1d(col_buf, rot_out);
+                if (st != SIOQ_OK) return st;
+                for (uint32_t i = 0u; i < rot_out; ++i) {
+                    W[(size_t)(rb + i) * cols + c] = col_buf[i] * signs_out[rb + i];
+                }
+            }
+        }
+    }
+    if (rot_in > 1u) {
+        if (!signs_in) return SIOQ_ERR_INVALID_ARG;
+        for (uint32_t r = 0u; r < rows; ++r) {
+            float *row = W + (size_t)r * cols;
+            for (uint32_t c = 0u; c < cols; c += rot_in) {
+                sioq_status_t st = sioq_fwht_1d(row + c, rot_in);
+                if (st != SIOQ_OK) return st;
+            }
+            for (uint32_t c = 0u; c < cols; ++c) row[c] *= signs_in[c];
+        }
+    }
+    return SIOQ_OK;
+}

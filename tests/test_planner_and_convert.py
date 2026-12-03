@@ -1,0 +1,713 @@
+#!/usr/bin/env python3
+"""
+Unit & Integration Tests for SIOQ v5 Planner (`tools/sioq_planner.py`)
+and Streaming Converter (`tools/sioq_convert.py`).
+
+Pure Python 3 standard library (`unittest`).
+- Planner & safetensors streaming tests always execute.
+- End-to-end `ctypes` conversion/decode tests execute automatically when
+  `build/libsioq.dylib` is present.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+TOOLS_DIR = REPO_ROOT / "tools"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import sioq_convert as conv
+import sioq_planner as planner
+
+
+class TestSioqPlanner(unittest.TestCase):
+    def test_sku_database_and_metal_limits(self) -> None:
+        self.assertEqual(planner.SKUS["M5_PRO_64"].gpu_cores, 20)
+        self.assertAlmostEqual(planner.SKUS["M5_PRO_64"].bandwidth_gbs, 307.2, places=1)
+        self.assertAlmostEqual(planner.SKUS["M5_PRO_64"].wired_limit_gib, 56.0, places=1)
+
+        self.assertEqual(planner.SKUS["M5_MAX_128"].gpu_cores, 40)
+        self.assertAlmostEqual(planner.SKUS["M5_MAX_128"].bandwidth_gbs, 614.4, places=1)
+        self.assertAlmostEqual(planner.SKUS["M5_MAX_128"].wired_limit_gib, 116.0, places=1)
+
+        self.assertEqual(planner.SKUS["M5_ULTRA_256"].gpu_cores, 80)
+        self.assertAlmostEqual(planner.SKUS["M5_ULTRA_256"].bandwidth_gbs, 1229.0, places=1)
+        self.assertAlmostEqual(planner.SKUS["M5_ULTRA_256"].wired_limit_gib, 243.2, places=1)
+
+        self.assertEqual(planner.SKUS["M5_ULTRA_512"].wired_limit_gib, 480.0)
+
+        for sku in planner.SKUS.values():
+            self.assertAlmostEqual(sku.max_buffer_gib, 0.75 * sku.wired_limit_gib, places=3)
+            self.assertLessEqual(sku.recommended_shard_cap_gib, 16.0)
+            self.assertLessEqual(sku.recommended_shard_cap_gib, sku.max_buffer_gib)
+
+    def test_glm53_residency_exact(self) -> None:
+        glm = planner.MODELS["GLM-5.3-Flash"]
+        self.assertEqual(glm.num_moe_layers, 43)
+        self.assertEqual(glm.experts_per_layer, 288)
+
+        # GLM-5.3-Flash Core 3.0 bpw on 256 GiB Ultra -> 119.78 GiB
+        p_core = planner.plan_configuration("GLM-5.3-Flash", "M5_ULTRA_256", "core_300")
+        self.assertAlmostEqual(p_core.experts_gib, 106.35, delta=0.5)
+        self.assertAlmostEqual(p_core.non_expert_gib, 13.43, delta=0.1)
+        self.assertAlmostEqual(p_core.total_resident_gib, 119.78, delta=0.5)
+        self.assertTrue(p_core.fits_wired)
+        self.assertGreater(p_core.wired_headroom_gib, 120.0)
+
+        # GLM-5.3-Flash RAM-Fit on 128 GiB Max (realized post-floor bpw across 43 layers)
+        p_ram = planner.plan_configuration("GLM-5.3-Flash", "M5_MAX_128", "ram_fit")
+        realized_bpw = sum(la.avg_bpw + 0.001 for la in p_ram.layer_allocations) / len(p_ram.layer_allocations)
+        expected_ram_experts_gib = planner.params_b_to_gib(glm.routed_expert_params_b, realized_bpw)
+        self.assertAlmostEqual(p_ram.avg_expert_bpw, realized_bpw, places=3)
+        self.assertAlmostEqual(p_ram.experts_gib, expected_ram_experts_gib, delta=0.05)
+        self.assertAlmostEqual(p_ram.experts_gib, 87.0, delta=1.5)
+        self.assertAlmostEqual(p_ram.total_resident_gib, expected_ram_experts_gib + 13.43, delta=0.1)
+        self.assertTrue(p_ram.fits_wired)
+        self.assertTrue(p_ram.requires_wired_tuning)
+
+        # HeatAlloc safety invariant: never assign <= 2.0b to layer 15 or tail layers 35-42
+        self.assertEqual(len(p_ram.layer_allocations), 43)
+        for la in p_ram.layer_allocations:
+            if la.layer_idx in (15, 35, 36, 37, 38, 39, 40, 41, 42):
+                self.assertTrue(la.protected)
+                self.assertGreater(la.w1_w3_bpw, 2.0)
+                self.assertGreater(la.w2_bpw, 2.0)
+
+    def test_deepseek_v41_512g_l0_and_256g_plans(self) -> None:
+        # Exact CSA2 1M KV formula: 2.5 * 1092 = 2,730 B/tok -> 2.67 GiB
+        self.assertEqual(planner.CSA2_BYTES_PER_TOK, 2730)
+        kv_1m = planner.csa2_kv_gib(1_048_576, num_seats=1, include_overhead=False)
+        self.assertAlmostEqual(kv_1m, 2.67, delta=0.02)
+        kv_1m_1seat_total = planner.csa2_kv_gib(1_048_576, num_seats=1, include_overhead=True)
+        kv_1m_16seat_total = planner.csa2_kv_gib(1_048_576, num_seats=16, include_overhead=True)
+        self.assertGreaterEqual(kv_1m_1seat_total, 4.0)
+        self.assertLessEqual(kv_1m_16seat_total, 7.6)
+
+        # 512 GiB M5 Ultra L0 Lossless (all-in-RAM with row-tANS Engram)
+        p_512 = planner.plan_configuration(
+            "DeepSeek-V4.1-Flash", "M5_ULTRA_512", "L0", use_engram_tans=True, engram_in_ram=True
+        )
+        self.assertAlmostEqual(p_512.gpu_resident_gib, 274.57, delta=0.5)
+        self.assertGreaterEqual(p_512.total_resident_gib, 427.5)
+        self.assertLessEqual(p_512.total_resident_gib, 431.5)
+        self.assertEqual(p_512.engram_nvme_gib, 0.0)
+        self.assertTrue(p_512.fits_wired)
+
+        # 512 GiB M5 Ultra L0 zero-tANS (raw FP8 + packed E8M0) -> ~459.6 GiB
+        p_512_raw = planner.plan_configuration(
+            "DeepSeek-V4.1-Flash", "M5_ULTRA_512", "L0", use_engram_tans=False, engram_in_ram=True
+        )
+        self.assertAlmostEqual(p_512_raw.total_resident_gib, 459.57, delta=0.5)
+
+        # 256 GiB M5 Ultra Core 3.00 bpw -> 206.80 GiB + 2.67 GiB CSA2 1M KV
+        p_256_300 = planner.plan_configuration(
+            "DeepSeek-V4.1-Flash", "M5_ULTRA_256", "core_300", engram_in_ram=False
+        )
+        self.assertAlmostEqual(p_256_300.experts_gib, 189.91, delta=0.5)
+        self.assertAlmostEqual(p_256_300.mtp_gib, 6.44, delta=0.2)
+        self.assertAlmostEqual(p_256_300.total_resident_gib, 206.80, delta=0.5)
+        self.assertAlmostEqual(p_256_300.kv_reference_gib, 2.67, delta=0.05)
+        self.assertTrue(p_256_300.fits_wired)
+
+        # 256 GiB M5 Ultra Max-Quality 3.25 bpw -> 221.32 GiB
+        p_256_325 = planner.plan_configuration(
+            "DeepSeek-V4.1-Flash", "M5_ULTRA_256", "core_325", engram_in_ram=False
+        )
+        self.assertAlmostEqual(p_256_325.total_resident_gib, 221.32, delta=0.5)
+        self.assertTrue(p_256_325.fits_wired)
+
+        # 256 GiB M5 Ultra Max-Cache HeatAlloc 2.47 bpw -> 170.30 GiB
+        p_256_ha = planner.plan_configuration(
+            "DeepSeek-V4.1-Flash", "M5_ULTRA_256", "heatalloc_max_cache", engram_in_ram=False
+        )
+        self.assertAlmostEqual(p_256_ha.experts_gib, 153.41, delta=0.5)
+        self.assertAlmostEqual(p_256_ha.total_resident_gib, 170.30, delta=0.5)
+        self.assertAlmostEqual(p_256_ha.avg_expert_bpw, 2.47, delta=0.05)
+        self.assertTrue(p_256_ha.fits_wired)
+        # Verify HeatAlloc tail & L15 & w2 protection
+        for la in p_256_ha.layer_allocations:
+            if la.layer_idx in (15, 35, 36, 37, 38, 39):
+                self.assertGreater(la.w1_w3_bpw, 2.0)
+                self.assertGreater(la.w2_bpw, 2.0)
+
+    def test_sioq_v6_profiles_and_histogram_allocator(self) -> None:
+        # 1. SIOQ v6 L0 (512 GiB): I8Head + DRAFT_FP4 + exact wo_a MXFP8 + NVMe MADV_WILLNEED
+        p_l0v6 = planner.plan_configuration(
+            "DeepSeek-V4.1-Flash", "M5_ULTRA_512", "l0_v6", engram_in_ram=False
+        )
+        self.assertAlmostEqual(p_l0v6.mtp_gib, 3.22, delta=0.1)
+        self.assertAlmostEqual(p_l0v6.total_resident_gib, 270.75, delta=0.5)
+        self.assertTrue(p_l0v6.fits_wired)
+
+        # 2. SIOQ v6 256 GiB Mixed 3-Tier (15% MXFP4 + 25% 3.00b + 60% 2.50b)
+        p_m3 = planner.plan_configuration(
+            "DeepSeek-V4.1-Flash", "M5_ULTRA_256", "mixed_3tier_v6", engram_in_ram=False
+        )
+        self.assertLess(p_m3.total_resident_gib, 200.0)
+        self.assertGreater(p_m3.wired_headroom_gib, 45.0)
+        self.assertTrue(p_m3.fits_wired)
+
+        # 3. SIOQ v6 256 GiB Mixed 4-Tier (20% MXFP4 + 25% 3.00b + 35% 2.50b + 20% 1.75b)
+        p_m4 = planner.plan_configuration(
+            "DeepSeek-V4.1-Flash", "M5_ULTRA_256", "mixed_4tier_v6", engram_in_ram=False
+        )
+        self.assertLess(p_m4.total_resident_gib, p_m3.total_resident_gib)
+        self.assertTrue(p_m4.fits_wired)
+
+        # 4. SIOQ v6 Class-C Max-TPS (512 GiB): STQ-4b/DEC_FP4 trunk shadow
+        p_c = planner.plan_configuration(
+            "DeepSeek-V4.1-Flash", "M5_ULTRA_512", "max_tps_c_v6", engram_in_ram=False
+        )
+        self.assertGreater(p_c.total_resident_gib, p_l0v6.total_resident_gib)
+        self.assertTrue(p_c.fits_wired)
+
+        # 5. Histogram-guided [40][384] mixed-tier allocator with Zipfian skew (~0.75 Gini, 15% dead)
+        counts = []
+        for l_idx in range(40):
+            row = []
+            for e in range(384):
+                r = (e + l_idx * 7) % 384
+                if r >= 327:
+                    row.append(0)
+                else:
+                    row.append(int(1_000_000 / ((r + 1) ** 1.65)))
+            counts.append(row)
+
+        alloc3 = planner.allocate_histogram_expert_tiers(counts, mode="3tier", dirichlet_alpha=0.01)
+        self.assertAlmostEqual(alloc3["storage_bpw"], 2.86, delta=0.04)
+        self.assertGreater(alloc3["active_bpw"], 3.80)
+
+        alloc4 = planner.allocate_histogram_expert_tiers(counts, mode="4tier", dirichlet_alpha=0.01)
+        self.assertLess(alloc4["storage_bpw"], alloc3["storage_bpw"])
+        self.assertGreater(alloc4["active_bpw"], alloc3["active_bpw"])
+        # Verify HeatAlloc protection: L15 & L35..39 never receive < 2.00 bpw
+        for prot_l in (15, 35, 36, 37, 38, 39):
+            for _, bpw in alloc4["layer_tiers"][prot_l]:
+                self.assertGreaterEqual(bpw, 2.0)
+
+    def test_qwen38_dense_and_drafter_optimizer(self) -> None:
+        p_qwen = planner.plan_configuration("Qwen3.8-27B", "M5_PRO_64", "dense_350_p3")
+        self.assertAlmostEqual(p_qwen.total_resident_gib, 9.72, delta=0.2)
+        self.assertAlmostEqual(p_qwen.kv_reference_gib, 16.0, delta=0.2)
+        self.assertTrue(p_qwen.fits_wired)
+
+        # DFly2-B6 DSV4.1 quantized from 28 GiB -> 5.0-6.5 GiB
+        dfly = planner.optimize_drafter("DFly2_B6_DSV41")
+        self.assertAlmostEqual(dfly.bf16_ram_gib, 28.0, delta=0.5)
+        self.assertGreaterEqual(dfly.quant_ram_low_gib, 5.0)
+        self.assertLessEqual(dfly.quant_ram_high_gib, 6.5)
+        self.assertGreater(dfly.ram_saved_gib, 20.0)
+        # HEAD8 / 4-bit + 65K draft-vocab.txt cuts 1.32 GiB head -> 0.16-0.34 GiB
+        self.assertAlmostEqual(dfly.head_head8_65k_gib, 0.33, delta=0.05)
+        self.assertAlmostEqual(dfly.head_int4_65k_gib, 0.17, delta=0.05)
+
+    def test_t_fleet_and_cache_conditioned_weights(self) -> None:
+        w_dec, w_pre = planner.weight_split_from_cache_hit(0.784)
+        self.assertAlmostEqual(w_dec, 0.570, delta=0.005)
+        self.assertAlmostEqual(w_pre, 0.430, delta=0.005)
+
+        w_dec0, w_pre0 = planner.weight_split_from_cache_hit(0.0)
+        self.assertAlmostEqual(w_dec0, 0.222, delta=0.002)
+        self.assertAlmostEqual(w_pre0, 0.778, delta=0.002)
+
+        t_f, s_f = planner.compute_t_fleet(0.75, 1.5, 0.25, 1.25)
+        self.assertAlmostEqual(t_f, 0.75 / 1.5 + 0.25 / 1.25, places=6)
+        self.assertAlmostEqual(s_f, 1.0 / t_f, places=6)
+
+
+class TestSafetensorsStreaming(unittest.TestCase):
+    def test_mock_safetensors_roundtrip_all_dtypes(self) -> None:
+        rng = random.Random(2026)
+        f32_vals = [rng.gauss(0.0, 0.5) for _ in range(64)]
+        f16_vals = [round(rng.uniform(-2.0, 2.0), 2) for _ in range(64)]
+        bf16_vals = [float(i - 32) * 0.25 for i in range(64)]
+        u8_vals = bytes((i * 7) & 0xFF for i in range(64))
+
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "mock.safetensors"
+            conv.write_mock_safetensors(
+                sf,
+                {
+                    "w_f32": ("F32", [8, 8], f32_vals),
+                    "w_f16": {"dtype": "F16", "shape": [8, 8], "data": f16_vals},
+                    "w_bf16": ("BF16", [8, 8], bf16_vals),
+                    "s_u8": ("U8", [64], u8_vals),
+                },
+                metadata={"format": "sioq_test"},
+            )
+            seen = {}
+            for name, dtype, shape, raw in conv.iter_safetensors(sf):
+                seen[name] = (dtype, shape, raw)
+
+            self.assertEqual(set(seen.keys()), {"w_f32", "w_f16", "w_bf16", "s_u8"})
+            arr_f32 = list(conv.bytes_to_f32_array("F32", seen["w_f32"][2]))
+            for a, b in zip(arr_f32, f32_vals):
+                self.assertAlmostEqual(a, b, places=5)
+            arr_f16 = list(conv.bytes_to_f32_array("F16", seen["w_f16"][2]))
+            for a, b in zip(arr_f16, f16_vals):
+                self.assertAlmostEqual(a, b, delta=1e-2)
+            arr_bf16 = list(conv.bytes_to_f32_array("BF16", seen["w_bf16"][2]))
+            for a, b in zip(arr_bf16, bf16_vals):
+                self.assertAlmostEqual(a, b, delta=1e-3)
+            self.assertEqual(seen["s_u8"][2], u8_vals)
+
+
+@unittest.skipUnless(
+    conv.default_dylib_path().exists(),
+    f"build/libsioq.dylib not built yet ({conv.default_dylib_path()}); run `make lib` to enable ctypes converter tests",
+)
+class TestConverterEndToEndCtypes(unittest.TestCase):
+    def _make_gaussian(self, rows: int, cols: int, seed: int) -> list[float]:
+        rng = random.Random(seed)
+        return [rng.gauss(0.0, 0.04) for _ in range(rows * cols)]
+
+    def test_p1_ring128_300bpw_and_open_chain_snr(self) -> None:
+        rows, cols = 128, 256
+        w_ref = self._make_gaussian(rows, cols, seed=101)
+        w_ref2 = self._make_gaussian(rows, cols, seed=202)
+
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "model.safetensors"
+            conv.write_mock_safetensors(
+                sf,
+                {
+                    "layers.0.mlp.gate_proj.weight": ("F32", [rows, cols], w_ref),
+                    "layers.0.mlp.up_proj.weight": ("BF16", [rows, cols], w_ref2),
+                },
+            )
+            # 1) Closed ring128 @ 3.00 bpw (12-bit fast state)
+            out_ring = Path(td) / "out_p1_ring"
+            res = conv.convert_safetensors_to_sioq(
+                sf, out_ring, profile="P1", rate=3.00, state_bits=12, open_chain=False, verify=True, quiet=True
+            )
+            self.assertTrue(res["verified"])
+            self.assertEqual(res["verified_tensor_count"], 2)
+
+            decoded, meta = conv.decode_sioq_tensor_f32(out_ring, "layers.0.mlp.gate_proj.weight")
+            snr = conv.compute_snr_db(w_ref, decoded)
+            self.assertEqual(meta["rows"], rows)
+            self.assertEqual(meta["cols"], cols)
+            self.assertGreaterEqual(snr, 16.5, f"Expected P1 3.00 bpw ring128 SNR >= 16.5 dB, got {snr:.2f} dB")
+
+            # 2) Open-chain 1-pass @ 3.00 bpw
+            out_open = Path(td) / "out_p1_open"
+            res_open = conv.convert_safetensors_to_sioq(
+                sf, out_open, profile="P1", rate=3.00, state_bits=12, open_chain=True, verify=True, quiet=True
+            )
+            self.assertTrue(res_open["verified"])
+            dec_open, _ = conv.decode_sioq_tensor_f32(out_open, "layers.0.mlp.gate_proj.weight")
+            snr_open = conv.compute_snr_db(w_ref, dec_open)
+            self.assertGreaterEqual(
+                snr_open, 16.5, f"Expected P1 3.00 bpw open-chain SNR >= 16.5 dB, got {snr_open:.2f} dB"
+            )
+
+    def test_p3_uniform4_swar_int8_conversion_and_multishard(self) -> None:
+        rows, cols = 128, 256
+        w0 = self._make_gaussian(rows, cols, seed=303)
+        w1 = self._make_gaussian(rows, cols, seed=404)
+
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "p3.safetensors"
+            conv.write_mock_safetensors(
+                sf,
+                {
+                    "layers.0.self_attn.q_proj.weight": ("F32", [rows, cols], w0),
+                    "layers.0.self_attn.k_proj.weight": ("F16", [rows, cols], w1),
+                },
+            )
+            out_p3 = Path(td) / "out_p3"
+            # Force multi-shard rollover with a tiny 64 KiB shard cap
+            res = conv.convert_safetensors_to_sioq(
+                sf, out_p3, profile="P3", shard_gib=64.0 / (1024.0 ** 2), verify=True, quiet=True
+            )
+            self.assertTrue(res["verified"])
+            self.assertEqual(res["verified_tensor_count"], 2)
+            self.assertGreaterEqual(res["shard_count"], 2, "Expected multi-shard rollover with 64 KiB cap")
+
+            dec0, meta0 = conv.decode_sioq_tensor_f32(out_p3, "layers.0.self_attn.q_proj.weight")
+            self.assertEqual(meta0["tier"], conv.SIOQ_TIER_UNIFORM4_INT8_P3)
+            snr0 = conv.compute_snr_db(w0, dec0)
+            self.assertGreaterEqual(snr0, 17.5, f"Expected P3 uniform-4b SNR >= 17.5 dB, got {snr0:.2f} dB")
+
+    def test_l0_ue8m0_scale_packing_and_engram_tans(self) -> None:
+        rng = random.Random(505)
+        # Skewed UE8M0 scales mimicking real DSV4.1 (99.3% in {120, 121, 122})
+        scales = bytearray()
+        for _ in range(16384):
+            u = rng.random()
+            if u < 0.45:
+                scales.append(120)
+            elif u < 0.80:
+                scales.append(121)
+            elif u < 0.993:
+                scales.append(122)
+            else:
+                scales.append(rng.randint(115, 128))
+
+        # Skewed FP8-like Engram rows (32 rows x 256 B) with ~5-6 bits/B entropy
+        engram = bytearray()
+        for _ in range(32 * 256):
+            # Concentrated around small quantized exponents
+            val = int(max(0, min(255, round(rng.gauss(64, 14)))))
+            engram.append(val)
+
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "l0.safetensors"
+            conv.write_mock_safetensors(
+                sf,
+                {
+                    "layers.0.experts.w1_scale_e8m0": ("U8", [len(scales)], bytes(scales)),
+                    "engram.table.0": ("U8", [32, 256], bytes(engram)),
+                },
+            )
+            out_l0 = Path(td) / "out_l0"
+            res = conv.convert_safetensors_to_sioq(
+                sf, out_l0, profile="L0", verify=True, quiet=True
+            )
+            self.assertTrue(res["verified"])
+            by_name = {t["name"]: t for t in res["tensors"]}
+
+            sc_info = by_name["layers.0.experts.w1_scale_e8m0"]
+            self.assertEqual(sc_info["tier"], "UE8M0_TOP3_PACK")
+            self.assertFalse(sc_info["is_raw_fallback"])
+            self.assertLess(sc_info["packed_bytes"], int(0.40 * len(scales)))
+            self.assertEqual(set(sc_info["dict"]), {120, 121, 122})
+
+            eng_info = by_name["engram.table.0"]
+            self.assertEqual(eng_info["tier"], "ENGRAM_TANS_FP8")
+            self.assertLess(eng_info["tans_total_bytes"], int(0.85 * len(engram)))
+
+    def test_parse_layer_spec_and_gpu_converter(self) -> None:
+        avail = list(range(3, 45))
+        self.assertEqual(conv.parse_layer_spec("3", avail), [3])
+        self.assertEqual(conv.parse_layer_spec("3-5,15,43-44", avail), [3, 4, 5, 15, 43, 44])
+        self.assertEqual(conv.parse_layer_spec(None, avail), avail)
+
+        if conv.default_gpu_dylib_path().exists():
+            gpu_probe = conv.SioqGpuEncoder()
+            gpu_avail = gpu_probe.available
+            gpu_probe.close()
+            rows, cols = 256, 256
+            w_ref = self._make_gaussian(rows, cols, seed=707)
+            with tempfile.TemporaryDirectory() as td:
+                sf = Path(td) / "gpu_test.safetensors"
+                conv.write_mock_safetensors(sf, {"layers.0.mlp.w1": ("F32", [rows, cols], w_ref)})
+                out3 = Path(td) / "out_gpu_300"
+                res3 = conv.convert_safetensors_to_sioq(
+                    sf, out3, profile="P1", rate=3.00, state_bits=12, open_chain=False,
+                    use_gpu=True, verify=True, quiet=True,
+                )
+                self.assertTrue(res3["verified"])
+                if gpu_avail:
+                    self.assertTrue(res3["gpu_used"])
+                dec3, _ = conv.decode_sioq_tensor_f32(out3, "layers.0.mlp.w1")
+                self.assertGreaterEqual(conv.compute_snr_db(w_ref, dec3), 17.0)
+
+                out4 = Path(td) / "out_gpu_400"
+                res4 = conv.convert_safetensors_to_sioq(
+                    sf, out4, profile="P1", rate=4.00, state_bits=12, open_chain=False,
+                    use_gpu=True, verify=True, quiet=True,
+                )
+                self.assertTrue(res4["verified"])
+                dec4, _ = conv.decode_sioq_tensor_f32(out4, "layers.0.mlp.w1")
+                self.assertGreaterEqual(conv.compute_snr_db(w_ref, dec4), 22.0)
+
+    def test_ue8m0_raw_fallback_and_tans_blob_layout(self) -> None:
+        import ctypes
+        import struct
+
+        rng = random.Random(2027)
+        # Uniform random UE8M0 scales -> forces is_raw=1 fallback
+        raw_scales = bytes(rng.randint(0, 255) for _ in range(4096))
+        # Skewed Engram rows (32 x 256)
+        engram = bytes(int(max(0, min(255, round(rng.gauss(64, 14))))) for _ in range(32 * 256))
+
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "raw_fb.safetensors"
+            conv.write_mock_safetensors(
+                sf,
+                {
+                    "layers.0.experts.w1_scale_e8m0": ("U8", [len(raw_scales)], raw_scales),
+                    "engram.table.0": ("U8", [32, 256], engram),
+                },
+            )
+            out_dir = Path(td) / "out"
+            res = conv.convert_safetensors_to_sioq(sf, out_dir, profile="L0", verify=True, quiet=True)
+            self.assertTrue(res["verified"])
+            by_name = {t["name"]: t for t in res["tensors"]}
+            self.assertTrue(by_name["layers.0.experts.w1_scale_e8m0"]["is_raw_fallback"])
+
+            lib = conv.load_libsioq()
+            reader = ctypes.c_void_p()
+            self.assertEqual(lib.sioq_reader_open(str(out_dir).encode(), ctypes.byref(reader)), conv.SIOQ_OK)
+            try:
+                # 1. Verify raw-fallback UE8M0 keeps scale_mode == SIOQ_SCALE_UE8M0_TOP3_PACK with 4B header
+                dp_sc = lib.sioq_reader_find_tensor(reader, b"layers.0.experts.w1_scale_e8m0")
+                self.assertTrue(bool(dp_sc))
+                self.assertEqual(dp_sc.contents.scale_mode, conv.SIOQ_SCALE_UE8M0_TOP3_PACK)
+                p_d, p_s, p_a = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+                self.assertEqual(
+                    lib.sioq_reader_tensor_views(reader, dp_sc, ctypes.byref(p_d), ctypes.byref(p_s), ctypes.byref(p_a)),
+                    conv.SIOQ_OK,
+                )
+                blob = ctypes.string_at(p_d.value, dp_sc.contents.data_bytes)
+                self.assertEqual(len(blob), 4 + len(raw_scales))
+                self.assertEqual(blob[3], 1)  # is_raw flag
+                self.assertEqual(blob[4:], raw_scales)
+
+                # 2. Verify tANS Engram tensor uses self-contained TansBlob layout in data & empty aux
+                dp_eg = lib.sioq_reader_find_tensor(reader, b"engram.table.0")
+                self.assertTrue(bool(dp_eg))
+                self.assertEqual(dp_eg.contents.tier, conv.SIOQ_TIER_ENGRAM_TANS_FP8)
+                self.assertEqual(dp_eg.contents.aux_bytes, 0)
+                self.assertEqual(
+                    lib.sioq_reader_tensor_views(reader, dp_eg, ctypes.byref(p_d), ctypes.byref(p_s), ctypes.byref(p_a)),
+                    conv.SIOQ_OK,
+                )
+                eg_blob = ctypes.string_at(p_d.value, dp_eg.contents.data_bytes)
+                # [512B freq (sum=4096)] [2*4B sb_offsets] [32*2B row_lens] [stream] [8B zero pad]
+                freqs = struct.unpack_from("<256H", eg_blob, 0)
+                self.assertEqual(sum(freqs), 4096)
+                self.assertEqual(eg_blob[-8:], b"\x00" * 8)
+            finally:
+                lib.sioq_reader_close(reader)
+
+    def test_make_dsv41_l0_v6_cli_hardening(self) -> None:
+        import subprocess
+        exe = REPO_ROOT / "build" / "make_dsv41_l0_v6"
+        if not exe.exists():
+            return
+        with tempfile.TemporaryDirectory() as td:
+            # Bad hex in --source-sha256 must fail with non-zero exit
+            r_hex = subprocess.run(
+                [str(exe), "--sioq-dir", td, "--bf16-dir", td, "--source-sha256", "1z" * 32],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r_hex.returncode, 0)
+            # Unknown flag must fail with non-zero exit
+            r_unk = subprocess.run(
+                [str(exe), "--sioq-dir", td, "--bf16-dir", td, "--not-a-real-flag"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r_unk.returncode, 0)
+
+
+@unittest.skipUnless(
+    conv.np is not None and conv.default_dylib_path().exists(),
+    "NumPy and build/libsioq.dylib required for production hybrid converter tests",
+)
+class TestProductionHybridModesNumpy(unittest.TestCase):
+    def test_dequant_mlx_affine_all_bits(self) -> None:
+        np = conv.np
+        assert np is not None
+        rng = np.random.default_rng(42)
+        group_size = 64
+        out_dim, in_dim = 4, 128
+        n_groups = in_dim // group_size
+        for bits in (4, 5, 6, 8):
+            q_ref = rng.integers(0, 1 << bits, size=(2, out_dim, in_dim), dtype=np.uint32)
+            # Pack LSB-first into uint32 words
+            n_words = (in_dim * bits) // 32
+            packed = np.zeros((2, out_dim, n_words), dtype=np.uint32)
+            for i in range(in_dim):
+                bp = i * bits
+                wi = bp // 32
+                bo = bp % 32
+                packed[..., wi] |= (q_ref[..., i] << bo) & np.uint32(0xFFFFFFFF)
+                if bo + bits > 32:
+                    packed[..., wi + 1] |= q_ref[..., i] >> (32 - bo)
+            sc_f32 = rng.uniform(0.01, 0.2, size=(2, out_dim, n_groups)).astype(np.float32)
+            bi_f32 = rng.uniform(-0.1, 0.1, size=(2, out_dim, n_groups)).astype(np.float32)
+            # Round to BF16
+            sc_bf16 = (sc_f32.view(np.uint32) >> 16).astype(np.uint16)
+            bi_bf16 = (bi_f32.view(np.uint32) >> 16).astype(np.uint16)
+            sc_exact = (sc_bf16.astype(np.uint32) << 16).view(np.float32)
+            bi_exact = (bi_bf16.astype(np.uint32) << 16).view(np.float32)
+            expected = (q_ref.reshape(2, out_dim, n_groups, group_size).astype(np.float32)
+                        * sc_exact[..., None] + bi_exact[..., None]).reshape(2, out_dim, in_dim)
+            got = conv.dequant_mlx_affine(
+                packed.tobytes(), list(packed.shape),
+                sc_bf16.tobytes(), list(sc_bf16.shape),
+                bi_bf16.tobytes(), bits=bits, group_size=group_size,
+            )
+            self.assertTrue(np.allclose(got, expected, atol=1e-6), f"MLX {bits}-bit mismatch")
+
+    def test_mock_glm53_hybrid_and_dsv41_modes_and_hessian(self) -> None:
+        import json
+        import collect_hessian as ch
+
+        np = conv.np
+        assert np is not None
+        rng = np.random.default_rng(99)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # --- 1) Mock GLM-5.3-Flash hybrid checkpoint ---
+            glm_in = td_p / "glm_in"
+            glm_in.mkdir()
+            E, OD, ID = 2, 128, 128
+            in_packed = ID // 8  # 4-bit
+            moe_tensors = {}
+            wm_glm = {"model.language_model.embed_tokens.weight": "non_expert.safetensors"}
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                q = rng.integers(0, 16, size=(E, OD, ID), dtype=np.uint32)
+                w = np.zeros((E, OD, in_packed), dtype=np.uint32)
+                for i in range(8):
+                    w |= (q[..., i::8] << (4 * i))
+                sc = (rng.uniform(0.02, 0.05, size=(E, OD, ID // 64)).astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+                bi = (rng.uniform(-0.1, 0.1, size=(E, OD, ID // 64)).astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+                pfx = f"model.language_model.layers.3.mlp.switch_mlp.{proj}"
+                moe_tensors[f"{pfx}.weight"] = ("U32", list(w.shape), w.tobytes())
+                moe_tensors[f"{pfx}.scales"] = ("BF16", list(sc.shape), sc.tobytes())
+                moe_tensors[f"{pfx}.biases"] = ("BF16", list(bi.shape), bi.tobytes())
+                for sfx in ("weight", "scales", "biases"):
+                    wm_glm[f"{pfx}.{sfx}"] = "moe_layer_03.safetensors"
+
+            conv.write_mock_safetensors(glm_in / "moe_layer_03.safetensors", moe_tensors)
+            conv.write_mock_safetensors(glm_in / "non_expert.safetensors", {"model.language_model.embed_tokens.weight": ("BF16", [4, 4], [0.1] * 16)})
+            (glm_in / "tokenizer.json").write_text("{}")
+            (glm_in / "config.json").write_text(json.dumps({
+                "model_type": "glm5_next",
+                "quantization": {"bits": 4, "group_size": 64, "mode": "affine", "lm_head": {"bits": 8, "group_size": 64}},
+            }))
+            (glm_in / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wm_glm}))
+
+            glm_out = td_p / "glm_out"
+            res_glm = conv.convert_glm53_hybrid(glm_in, glm_out, rate=3.00, layers_spec="3", verify=True, quiet=True)
+            self.assertTrue(res_glm["verified"])
+            self.assertEqual(res_glm["verified_tensor_count"], 3)
+            self.assertTrue((glm_out / "non_expert.safetensors").is_symlink())
+            self.assertTrue((glm_out / "tokenizer.json").is_symlink())
+            self.assertFalse((glm_out / "moe_layer_03.safetensors").exists())
+            out_idx = json.loads((glm_out / "model.safetensors.index.json").read_text())
+            self.assertEqual(list(out_idx["weight_map"].keys()), ["model.language_model.embed_tokens.weight"])
+            out_cfg = json.loads((glm_out / "config.json").read_text())
+            self.assertEqual(out_cfg["sioq"]["profile"], "P1")
+            self.assertEqual(out_cfg["quantization"]["lm_head"]["bits"], 8)
+
+            # --- 2) Mock DeepSeek-V4.1-Flash L0 + Engram + P1 ---
+            dsv_in = td_p / "dsv_in"
+            dsv_in.mkdir()
+            eng_in = td_p / "dsv_eng"
+            eng_in.mkdir()
+            dsv_tensors = {"embed.weight": ("BF16", [4, 4], [0.1] * 16)}
+            wm_dsv = {"embed.weight": "model-00001-of-00001.safetensors"}
+            for prefix, ne in (("layers.0", 2), ("mtp.0", 2)):
+                for e in range(ne):
+                    for proj in ("w1", "w3", "w2"):
+                        w_i8 = rng.integers(0, 256, size=(128, 64), dtype=np.uint8)
+                        s_u8 = rng.choice([120, 121, 122], size=(128, 4)).astype(np.uint8)
+                        kw = f"{prefix}.ffn.experts.{e}.{proj}.weight"
+                        ks = f"{prefix}.ffn.experts.{e}.{proj}.scale"
+                        dsv_tensors[kw] = ("I8", [128, 64], w_i8.tobytes())
+                        dsv_tensors[ks] = ("F8_E8M0", [128, 4], s_u8.tobytes())
+                        wm_dsv[kw] = "model-00001-of-00001.safetensors"
+                        wm_dsv[ks] = "model-00001-of-00001.safetensors"
+            conv.write_mock_safetensors(dsv_in / "model-00001-of-00001.safetensors", dsv_tensors)
+            (dsv_in / "config.json").write_text(json.dumps({"model_type": "deepseek_v41"}))
+            (dsv_in / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wm_dsv}))
+            # Mock engram-l1-r0of1.bin (64 rows x 264 B)
+            eng_raw = np.zeros((64, 264), dtype=np.uint8)
+            eng_raw[:, :256] = np.clip(rng.normal(64, 12, size=(64, 256)), 0, 255).astype(np.uint8)
+            eng_raw[:, 256:] = rng.choice([120, 121, 122], size=(64, 8)).astype(np.uint8)
+            (eng_in / "engram-l1-r0of1.bin").write_bytes(eng_raw.tobytes())
+
+            dsv_l0_out = td_p / "dsv_l0_out"
+            res_l0 = conv.convert_dsv41(
+                dsv_in, dsv_l0_out, mode="dsv41-l0", engram_dir=eng_in, include_mtp=True, verify=True, quiet=True
+            )
+            self.assertTrue(res_l0["verified"])
+            self.assertEqual(res_l0["verified_tensor_count"], 7)  # 3 layer0 + 3 mtp0 + 1 engram-l1
+
+            dsv_p1_out = td_p / "dsv_p1_out"
+            res_p1 = conv.convert_dsv41(
+                dsv_in, dsv_p1_out, mode="dsv41-p1", rate=3.00, layers_spec="0", include_mtp=True, verify=True, quiet=True
+            )
+            self.assertTrue(res_p1["verified"])
+            self.assertEqual(res_p1["verified_tensor_count"], 6)  # 3 P1 layer0 + 3 L0 mtp0
+
+            # --- 3) Hessian collector -> --calib-hessian ---
+            act_npz = td_p / "acts.npz"
+            h_npz = td_p / "hessian.npz"
+            np.savez(
+                act_npz,
+                **{
+                    "layers.0.ffn.experts.w1.x": rng.standard_normal((32, 128)).astype(np.float32),
+                    "layers.0.ffn.experts.w1.router_w": rng.uniform(0.1, 1.0, size=(32,)).astype(np.float32),
+                },
+            )
+            ch.collect_hessians(act_npz, h_npz, diag_only=False)
+            self.assertTrue(h_npz.exists())
+            dsv_h_out = td_p / "dsv_h_out"
+            res_h = conv.convert_dsv41(
+                dsv_in, dsv_h_out, mode="dsv41-p1", rate=3.00, layers_spec="0",
+                calib_hessian=h_npz, verify=True, quiet=True,
+            )
+            self.assertTrue(res_h["verified"])
+
+    def test_v62_l0_hot_clustered_bank_0ulp(self):
+        import numpy as np
+        import struct
+        rng = np.random.default_rng(707)
+        e_cnt = 16
+        codes = rng.integers(0, 256, size=(e_cnt, 16, 32), dtype=np.uint8)
+        scales = rng.integers(118, 134, size=(e_cnt, 16, 2), dtype=np.uint8)
+        scores = np.array([1, 50, 2, 90, 3, 4, 80, 5, 6, 70, 7, 8, 9, 10, 11, 12], dtype=np.float64)
+        c_buf, s_buf, aux_buf, hot_n = conv.pack_l0_hot_clustered_bank(codes, scales, scores, hot_frac=0.25)
+        self.assertEqual(hot_n, 4)
+        self.assertEqual(len(aux_buf), e_cnt * 32)
+        import struct
+        max_hot_end = 0
+        min_cold_off = 1 << 60
+        for eid in range(e_cnt):
+            e_id, sub_t, rq4, cb, flg, d_len, d_off, s_off, s_len = struct.unpack_from("<IHHHHIQII", aux_buf, eid * 32)
+            self.assertEqual(e_id, eid)
+            self.assertEqual(sub_t, conv.SIOQ_TIER_NATIVE_MXFP4)
+            self.assertTrue(flg & (1 << 6), "Expected FLAG_ROW_MAJOR_FP4 bit 6")
+            self.assertEqual(d_off & 127, 0)
+            self.assertEqual(s_off & 15, 0)
+            self.assertEqual(c_buf[d_off : d_off + d_len], codes[eid].tobytes())
+            self.assertEqual(s_buf[s_off : s_off + s_len], scales[eid].tobytes())
+            if flg & conv.SIOQ_EXPERT_FLAG_HOT_CONTIG:
+                max_hot_end = max(max_hot_end, d_off + d_len)
+            else:
+                min_cold_off = min(min_cold_off, d_off)
+        self.assertLessEqual(max_hot_end, min_cold_off)
+
+    def test_3d_moe_hessian_per_expert_signs_parity(self) -> None:
+        np = conv.np
+        assert np is not None
+        rng = np.random.default_rng(1234)
+        E, N, K = 4, 256, 256
+        W = rng.normal(0.0, 0.05, size=(E, N, K)).astype(np.float32)
+        H = np.eye(K, dtype=np.float64) * 1.0 + 0.05 * rng.standard_normal((K, K))
+        H = 0.5 * (H + H.T) + np.eye(K) * 2.0
+
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "moe3d.safetensors"
+            h_npz = Path(td) / "h.npz"
+            conv.write_mock_safetensors(sf, {"layers.0.ffn.experts.w1": ("F32", [E, N, K], W.tobytes())})
+            np.savez(h_npz, **{"layers.0.ffn.experts.w1": H})
+            out_dir = Path(td) / "out_moe3d"
+            res = conv.convert_safetensors_to_sioq(
+                sf, out_dir, profile="P1", rate=3.00, state_bits=12,
+                calib_hessian=h_npz, use_gpu=False, verify=True, quiet=True,
+            )
+            self.assertTrue(res["verified"])
+            dec, meta = conv.decode_sioq_tensor_f32(out_dir, "layers.0.ffn.experts.w1")
+            self.assertEqual(meta["num_experts"], E)
+            dec_arr = np.asarray(dec, dtype=np.float32).reshape(E, N, K)
+            for eid in range(E):
+                snr_e = conv.compute_snr_db(W[eid].ravel().tolist(), dec_arr[eid].ravel().tolist())
+                self.assertGreaterEqual(snr_e, 16.0, f"Expert {eid} per-expert signs_left SNR too low: {snr_e:.2f} dB")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

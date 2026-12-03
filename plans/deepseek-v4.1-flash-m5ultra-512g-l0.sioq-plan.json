@@ -1,0 +1,408 @@
+{
+  "plan_id": "DeepSeek-V4.1-Flash:M5_ULTRA_512:L0",
+  "model": "DeepSeek-V4.1-Flash",
+  "sku": "M5_ULTRA_512",
+  "profile": "L0",
+  "wired_limit_gib": 480.0,
+  "requires_wired_tuning": false,
+  "experts_gib": 257.68,
+  "mtp_gib": 6.44,
+  "non_expert_gib": 10.45,
+  "engram_ram_gib": 154.63,
+  "engram_nvme_gib": 0.0,
+  "gpu_resident_gib": 274.57,
+  "total_resident_gib": 429.2,
+  "wired_headroom_gib": 50.8,
+  "ram_headroom_gib": 82.8,
+  "fits_wired": true,
+  "shard_cap_gib": 16.0,
+  "num_shards": 18,
+  "avg_expert_bpw": 4.072,
+  "kv_frontier_note": "1M+ CSA2 KV = 2.67 GiB (4.2-7.3 GiB w/ tails/RoPE)",
+  "kv_reference_gib": 2.67,
+  "est_decode_speedup_r16": 1.138,
+  "est_prefill_speedup": 1.25,
+  "fleet_scores": {
+    "interactive_75_25": {
+      "w_dec": 0.75,
+      "w_pre": 0.25,
+      "t_fleet": 0.8593,
+      "s_fleet": 1.1638
+    },
+    "warm_cache_57_43": {
+      "w_dec": 0.57,
+      "w_pre": 0.43,
+      "t_fleet": 0.845,
+      "s_fleet": 1.1834
+    },
+    "cold_cache_22_78": {
+      "w_dec": 0.222,
+      "w_pre": 0.778,
+      "t_fleet": 0.8175,
+      "s_fleet": 1.2232
+    }
+  },
+  "layer_allocations": [
+    {
+      "layer_idx": 0,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 1,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 2,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 3,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 4,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 5,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 6,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 7,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 8,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 9,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 10,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 11,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 12,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 13,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 14,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 15,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": true,
+      "reason": "protected_L15_post_engram"
+    },
+    {
+      "layer_idx": 16,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 17,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 18,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 19,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 20,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 21,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 22,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 23,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 24,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 25,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 26,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 27,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 28,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 29,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 30,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 31,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 32,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 33,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 34,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 35,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": true,
+      "reason": "protected_tail"
+    },
+    {
+      "layer_idx": 36,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": true,
+      "reason": "protected_tail"
+    },
+    {
+      "layer_idx": 37,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": true,
+      "reason": "protected_tail"
+    },
+    {
+      "layer_idx": 38,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": true,
+      "reason": "protected_tail"
+    },
+    {
+      "layer_idx": 39,
+      "tier": "L0_MXFP4",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": true,
+      "reason": "protected_tail"
+    }
+  ],
+  "warnings": []
+}

@@ -1,0 +1,520 @@
+{
+  "plans": [
+    {
+      "plan_id": "DeepSeek-V4.1-Flash:M5_ULTRA_256:mixed_4tier_v6",
+      "model": "DeepSeek-V4.1-Flash",
+      "sku": "M5_ULTRA_256",
+      "profile": "mixed_4tier_v6",
+      "wired_limit_gib": 243.2,
+      "requires_wired_tuning": true,
+      "experts_gib": 176.57,
+      "mtp_gib": 3.22,
+      "non_expert_gib": 9.85,
+      "engram_ram_gib": 0.0,
+      "engram_nvme_gib": 154.63,
+      "gpu_resident_gib": 189.64,
+      "total_resident_gib": 189.64,
+      "wired_headroom_gib": 53.56,
+      "ram_headroom_gib": 66.36,
+      "fits_wired": true,
+      "shard_cap_gib": 16.0,
+      "num_shards": 12,
+      "avg_expert_bpw": 2.79,
+      "kv_frontier_note": "SIOQ v6 4-tier Dirichlet histogram (20% MXFP4 + 25% 3.00b + 35% 2.50b + 20% 1.75b = ~3.93 active bpw); 1M CSA2 KV=2.67 GiB + 25+ GiB wired headroom",
+      "kv_reference_gib": 2.67,
+      "est_decode_speedup_r16": 1.413,
+      "est_prefill_speedup": 1.4,
+      "fleet_scores": {
+        "interactive_75_25": {
+          "w_dec": 0.75,
+          "w_pre": 0.25,
+          "t_fleet": 0.7092,
+          "s_fleet": 1.4099
+        },
+        "warm_cache_57_43": {
+          "w_dec": 0.57,
+          "w_pre": 0.43,
+          "t_fleet": 0.7105,
+          "s_fleet": 1.4075
+        },
+        "cold_cache_22_78": {
+          "w_dec": 0.222,
+          "w_pre": 0.778,
+          "t_fleet": 0.7128,
+          "s_fleet": 1.4029
+        }
+      },
+      "layer_allocations": [
+        {
+          "layer_idx": 0,
+          "tier": "L0_MXFP4",
+          "w1_w3_bpw": 4.0,
+          "w2_bpw": 4.0,
+          "avg_bpw": 4.0,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 1,
+          "tier": "L0_MXFP4",
+          "w1_w3_bpw": 4.0,
+          "w2_bpw": 4.0,
+          "avg_bpw": 4.0,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 2,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 3.0,
+          "w2_bpw": 3.0,
+          "avg_bpw": 3.0,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 3,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 3.0,
+          "w2_bpw": 3.0,
+          "avg_bpw": 3.0,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 4,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 3.0,
+          "w2_bpw": 3.0,
+          "avg_bpw": 3.0,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 5,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 3.0,
+          "w2_bpw": 3.0,
+          "avg_bpw": 3.0,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 6,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 3.0,
+          "w2_bpw": 3.0,
+          "avg_bpw": 3.0,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 7,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 3.0,
+          "w2_bpw": 3.0,
+          "avg_bpw": 3.0,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 8,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 3.0,
+          "w2_bpw": 3.0,
+          "avg_bpw": 3.0,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 9,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 3.0,
+          "w2_bpw": 3.0,
+          "avg_bpw": 3.0,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 10,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 3.0,
+          "w2_bpw": 3.0,
+          "avg_bpw": 3.0,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 11,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 3.0,
+          "w2_bpw": 3.0,
+          "avg_bpw": 3.0,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 12,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 2.5,
+          "w2_bpw": 2.5,
+          "avg_bpw": 2.5,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 13,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 2.5,
+          "w2_bpw": 2.5,
+          "avg_bpw": 2.5,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 14,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 2.5,
+          "w2_bpw": 2.5,
+          "avg_bpw": 2.5,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 15,
+          "tier": "L0_MXFP4",
+          "w1_w3_bpw": 4.0,
+          "w2_bpw": 4.0,
+          "avg_bpw": 4.0,
+          "protected": true,
+          "reason": "protected_L15_post_engram"
+        },
+        {
+          "layer_idx": 16,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 2.5,
+          "w2_bpw": 2.5,
+          "avg_bpw": 2.5,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 17,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 2.5,
+          "w2_bpw": 2.5,
+          "avg_bpw": 2.5,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 18,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 2.5,
+          "w2_bpw": 2.5,
+          "avg_bpw": 2.5,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 19,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 2.5,
+          "w2_bpw": 2.5,
+          "avg_bpw": 2.5,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 20,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 2.5,
+          "w2_bpw": 2.5,
+          "avg_bpw": 2.5,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 21,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 2.5,
+          "w2_bpw": 2.5,
+          "avg_bpw": 2.5,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 22,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 2.5,
+          "w2_bpw": 2.5,
+          "avg_bpw": 2.5,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 23,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 2.5,
+          "w2_bpw": 2.5,
+          "avg_bpw": 2.5,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 24,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 2.5,
+          "w2_bpw": 2.5,
+          "avg_bpw": 2.5,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 25,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 2.5,
+          "w2_bpw": 2.5,
+          "avg_bpw": 2.5,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 26,
+          "tier": "P1_MIXED_V6",
+          "w1_w3_bpw": 2.5,
+          "w2_bpw": 2.5,
+          "avg_bpw": 2.5,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 27,
+          "tier": "P1_STQ_PAIR",
+          "w1_w3_bpw": 1.75,
+          "w2_bpw": 1.75,
+          "avg_bpw": 1.75,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 28,
+          "tier": "P1_STQ_PAIR",
+          "w1_w3_bpw": 1.75,
+          "w2_bpw": 1.75,
+          "avg_bpw": 1.75,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 29,
+          "tier": "P1_STQ_PAIR",
+          "w1_w3_bpw": 1.75,
+          "w2_bpw": 1.75,
+          "avg_bpw": 1.75,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 30,
+          "tier": "P1_STQ_PAIR",
+          "w1_w3_bpw": 1.75,
+          "w2_bpw": 1.75,
+          "avg_bpw": 1.75,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 31,
+          "tier": "P1_STQ_PAIR",
+          "w1_w3_bpw": 1.75,
+          "w2_bpw": 1.75,
+          "avg_bpw": 1.75,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 32,
+          "tier": "P1_STQ_PAIR",
+          "w1_w3_bpw": 1.75,
+          "w2_bpw": 1.75,
+          "avg_bpw": 1.75,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 33,
+          "tier": "P1_STQ_PAIR",
+          "w1_w3_bpw": 1.75,
+          "w2_bpw": 1.75,
+          "avg_bpw": 1.75,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 34,
+          "tier": "P1_STQ_PAIR",
+          "w1_w3_bpw": 1.75,
+          "w2_bpw": 1.75,
+          "avg_bpw": 1.75,
+          "protected": false,
+          "reason": "standard"
+        },
+        {
+          "layer_idx": 35,
+          "tier": "L0_MXFP4",
+          "w1_w3_bpw": 4.0,
+          "w2_bpw": 4.0,
+          "avg_bpw": 4.0,
+          "protected": true,
+          "reason": "protected_tail"
+        },
+        {
+          "layer_idx": 36,
+          "tier": "L0_MXFP4",
+          "w1_w3_bpw": 4.0,
+          "w2_bpw": 4.0,
+          "avg_bpw": 4.0,
+          "protected": true,
+          "reason": "protected_tail"
+        },
+        {
+          "layer_idx": 37,
+          "tier": "L0_MXFP4",
+          "w1_w3_bpw": 4.0,
+          "w2_bpw": 4.0,
+          "avg_bpw": 4.0,
+          "protected": true,
+          "reason": "protected_tail"
+        },
+        {
+          "layer_idx": 38,
+          "tier": "L0_MXFP4",
+          "w1_w3_bpw": 4.0,
+          "w2_bpw": 4.0,
+          "avg_bpw": 4.0,
+          "protected": true,
+          "reason": "protected_tail"
+        },
+        {
+          "layer_idx": 39,
+          "tier": "L0_MXFP4",
+          "w1_w3_bpw": 4.0,
+          "w2_bpw": 4.0,
+          "avg_bpw": 4.0,
+          "protected": true,
+          "reason": "protected_tail"
+        }
+      ],
+      "warnings": [
+        "M5_ULTRA_256 requires sysctl iogpu.wired_limit_mb tuned to 243.2 GiB",
+        "Engram (154.6 GiB) streamed from NVMe (48x256B rows/tok); gated on Kill Test #3",
+        "4-tier 1.75b ultra-cold bucket gated on full 129,280-vocab KLD (< 0.04) & OOD domain check"
+      ]
+    }
+  ],
+  "drafters": [
+    {
+      "name": "DSpark (DSV4.1)",
+      "target_model": "DeepSeek-V4.1-Flash",
+      "sioq_profile": "P1_ring128_3_4b",
+      "bf16_ram_gib": 26.45,
+      "quant_ram_low_gib": 5.16,
+      "quant_ram_high_gib": 6.81,
+      "ram_saved_gib": 21.29,
+      "weight_bw_reduction_x": 4.57,
+      "head_bf16_gib": 1.32,
+      "head_head8_65k_gib": 0.33,
+      "head_int4_65k_gib": 0.17,
+      "adaptive_r_verify": {
+        "1": 6,
+        "2": 4,
+        "4": 3,
+        "8": 2,
+        "16": 0
+      }
+    },
+    {
+      "name": "DFly2-B6 (DSV4.1)",
+      "target_model": "DeepSeek-V4.1-Flash",
+      "sioq_profile": "P1_ring128_3_4b",
+      "bf16_ram_gib": 28.0,
+      "quant_ram_low_gib": 5.09,
+      "quant_ram_high_gib": 6.5,
+      "ram_saved_gib": 22.91,
+      "weight_bw_reduction_x": 4.57,
+      "head_bf16_gib": 1.32,
+      "head_head8_65k_gib": 0.33,
+      "head_int4_65k_gib": 0.17,
+      "adaptive_r_verify": {
+        "1": 6,
+        "2": 4,
+        "4": 3,
+        "8": 2,
+        "16": 0
+      }
+    },
+    {
+      "name": "DFly2-B6 (GLM-5.3-Flash)",
+      "target_model": "GLM-5.3-Flash",
+      "sioq_profile": "P1_ring128_3_4b",
+      "bf16_ram_gib": 20.0,
+      "quant_ram_low_gib": 3.69,
+      "quant_ram_high_gib": 4.86,
+      "ram_saved_gib": 16.31,
+      "weight_bw_reduction_x": 4.57,
+      "head_bf16_gib": 1.26,
+      "head_head8_65k_gib": 0.27,
+      "head_int4_65k_gib": 0.14,
+      "adaptive_r_verify": {
+        "1": 6,
+        "2": 4,
+        "4": 3,
+        "8": 2,
+        "16": 0
+      }
+    },
+    {
+      "name": "DFlash2 (GLM-5.3-Flash)",
+      "target_model": "GLM-5.3-Flash",
+      "sioq_profile": "P3_SWAR_INT8_4b",
+      "bf16_ram_gib": 1.58,
+      "quant_ram_low_gib": 0.48,
+      "quant_ram_high_gib": 0.48,
+      "ram_saved_gib": 1.1,
+      "weight_bw_reduction_x": 4.0,
+      "head_bf16_gib": 1.26,
+      "head_head8_65k_gib": 0.27,
+      "head_int4_65k_gib": 0.14,
+      "adaptive_r_verify": {
+        "1": 8,
+        "2": 6,
+        "4": 4,
+        "8": 3,
+        "16": 2
+      }
+    },
+    {
+      "name": "MTP L0 (DSV4.1)",
+      "target_model": "DeepSeek-V4.1-Flash",
+      "sioq_profile": "L0_MXFP4",
+      "bf16_ram_gib": 25.31,
+      "quant_ram_low_gib": 6.44,
+      "quant_ram_high_gib": 6.44,
+      "ram_saved_gib": 18.87,
+      "weight_bw_reduction_x": 3.93,
+      "head_bf16_gib": 1.32,
+      "head_head8_65k_gib": 0.33,
+      "head_int4_65k_gib": 0.17,
+      "adaptive_r_verify": {
+        "1": 6,
+        "2": 4,
+        "4": 3,
+        "8": 2,
+        "16": 0
+      }
+    }
+  ],
+  "csa2_bytes_per_tok": 2730,
+  "csa2_1m_kv_gib": 2.666
+}

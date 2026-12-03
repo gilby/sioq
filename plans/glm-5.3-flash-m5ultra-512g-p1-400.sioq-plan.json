@@ -1,0 +1,408 @@
+{
+  "plan_id": "GLM-5.3-Flash:M5_ULTRA_512:core_400",
+  "model": "GLM-5.3-Flash",
+  "sku": "M5_ULTRA_512",
+  "profile": "core_400",
+  "wired_limit_gib": 480.0,
+  "requires_wired_tuning": false,
+  "experts_gib": 141.79,
+  "mtp_gib": 0.0,
+  "non_expert_gib": 13.43,
+  "engram_ram_gib": 0.0,
+  "engram_nvme_gib": 0.0,
+  "gpu_resident_gib": 155.22,
+  "total_resident_gib": 155.22,
+  "wired_headroom_gib": 324.78,
+  "ram_headroom_gib": 356.78,
+  "fits_wired": true,
+  "shard_cap_gib": 16.0,
+  "num_shards": 10,
+  "avg_expert_bpw": 4.001,
+  "kv_frontier_note": "c=16 @ 256K (80.6 GiB KV) + 0.57 GiB P1-3b DFlash2 + huge prompt cache",
+  "kv_reference_gib": 40.32,
+  "est_decode_speedup_r16": 1.439,
+  "est_prefill_speedup": 1.24,
+  "fleet_scores": {
+    "interactive_75_25": {
+      "w_dec": 0.75,
+      "w_pre": 0.25,
+      "t_fleet": 0.7227,
+      "s_fleet": 1.3837
+    },
+    "warm_cache_57_43": {
+      "w_dec": 0.57,
+      "w_pre": 0.43,
+      "t_fleet": 0.7428,
+      "s_fleet": 1.3463
+    },
+    "cold_cache_22_78": {
+      "w_dec": 0.222,
+      "w_pre": 0.778,
+      "t_fleet": 0.7817,
+      "s_fleet": 1.2793
+    }
+  },
+  "layer_allocations": [
+    {
+      "layer_idx": 0,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 1,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 2,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 3,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 4,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 5,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 6,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 7,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 8,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 9,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 10,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 11,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 12,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 13,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 14,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 15,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": true,
+      "reason": "protected_L15_post_engram"
+    },
+    {
+      "layer_idx": 16,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 17,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 18,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 19,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 20,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 21,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 22,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 23,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 24,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 25,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 26,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 27,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 28,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 29,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 30,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 31,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 32,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 33,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 34,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": false,
+      "reason": "standard"
+    },
+    {
+      "layer_idx": 35,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": true,
+      "reason": "protected_tail"
+    },
+    {
+      "layer_idx": 36,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": true,
+      "reason": "protected_tail"
+    },
+    {
+      "layer_idx": 37,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": true,
+      "reason": "protected_tail"
+    },
+    {
+      "layer_idx": 38,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": true,
+      "reason": "protected_tail"
+    },
+    {
+      "layer_idx": 39,
+      "tier": "P1_RING128",
+      "w1_w3_bpw": 4.0,
+      "w2_bpw": 4.0,
+      "avg_bpw": 4.0,
+      "protected": true,
+      "reason": "protected_tail"
+    }
+  ],
+  "warnings": []
+}
