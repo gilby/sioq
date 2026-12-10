@@ -74,7 +74,7 @@ One shared 256-byte container format produces lean, page-aligned weight packs fo
 
 ## Pre-Converted Models & Serving Quick Start
 
-All published pure-`SIOQ0001` packs follow the strict **`<Model>-SiOQ-<L0 | X.Ybpw>-<ISA>`** naming convention (`0` `.safetensors` files) and are served directly by the [`gilby/TensorFold` fork (`sioq-v08-release` / `sioq` branch)](https://github.com/gilby/TensorFold):
+All published pure-`SIOQ0001` packs follow the strict **`<Model>-SiOQ-<L0 | X.Ybpw>-<ISA>`** naming convention (`0` `.safetensors` files) and are served directly by the [`gilby/TensorFold` fork (`sioq` branch)](https://github.com/gilby/TensorFold/tree/sioq):
 
 | Model Pack | Target Hardware | Precision Scheme (Container Internal) | On-Disk Size | Download |
 |---|---|---|---:|---|
