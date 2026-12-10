@@ -24,6 +24,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import sioq_convert as conv
+import sioq_pack_model as pack_mod
 import sioq_planner as planner
 
 
@@ -220,6 +221,37 @@ class TestSioqPlanner(unittest.TestCase):
         t_f, s_f = planner.compute_t_fleet(0.75, 1.5, 0.25, 1.25)
         self.assertAlmostEqual(t_f, 0.75 / 1.5 + 0.25 / 1.25, places=6)
         self.assertAlmostEqual(s_f, 1.0 / t_f, places=6)
+
+    def test_v07_cross_silicon_skus_and_models(self) -> None:
+        self.assertEqual(planner.SKUS["DGX_SPARK_GB10"].layout_abi, "sm12x")
+        self.assertEqual(planner.SKUS["DGX_SPARK_GB10"].payload_align_bytes, 4096)
+        self.assertEqual(planner.SKUS["STRIX_HALO_128"].layout_abi, "gfx115x")
+        self.assertEqual(planner.SKUS["STRIX_HALO_128"].payload_align_bytes, 4096)
+        self.assertEqual(planner.SKUS["M5_PRO_64"].layout_abi, "nax")
+        self.assertEqual(planner.SKUS["M5_PRO_64"].payload_align_bytes, 16384)
+
+        p_flint_nv = planner.plan_configuration("Flint-1.1", "DGX_SPARK_GB10", "sm12x_nvfp4_e2m3")
+        self.assertTrue(p_flint_nv.fits_wired)
+        self.assertAlmostEqual(p_flint_nv.total_resident_gib, 21.50, delta=0.5)
+
+        p_flint_amd = planner.plan_configuration("Flint-1.1", "STRIX_HALO_128", "gfx115x_q4_q6")
+        self.assertTrue(p_flint_amd.fits_wired)
+        self.assertAlmostEqual(p_flint_amd.total_resident_gib, 21.66, delta=0.5)
+
+        p_q4_nv = planner.plan_configuration("Qwen4-35B-A3B", "DGX_SPARK_GB10", "sm12x_nvfp4_e2m3", engram_in_ram=True)
+        self.assertTrue(p_q4_nv.fits_wired)
+        self.assertGreater(p_q4_nv.engram_ram_gib, 9.0)
+
+        p_q4_amd = planner.plan_configuration("Qwen4-35B-A3B", "STRIX_HALO_128", "gfx115x_q4_q6", engram_in_ram=False)
+        self.assertTrue(p_q4_amd.fits_wired)
+        self.assertGreater(p_q4_amd.engram_nvme_gib, 9.0)
+
+        p_ink = planner.plan_configuration("Inkling-2-Mini", "M5_PRO_64", "nax_l0_q6")
+        self.assertTrue(p_ink.fits_wired)
+        self.assertLess(p_ink.total_resident_gib, 18.0)
+
+        all_plans = planner.run_all_plans()
+        self.assertGreaterEqual(len(all_plans), 17)
 
 
 class TestSafetensorsStreaming(unittest.TestCase):
@@ -497,6 +529,60 @@ class TestConverterEndToEndCtypes(unittest.TestCase):
                 capture_output=True, text=True,
             )
             self.assertNotEqual(r_unk.returncode, 0)
+
+    def test_v07_multi_abi_pack_model_and_tier_snr(self) -> None:
+        rows, cols = 16, 128
+        w_dense = self._make_gaussian(rows, cols, seed=901)
+        w_exp = self._make_gaussian(rows, cols, seed=902)
+        w_norm = [1.0 + 0.01 * i for i in range(cols)]
+
+        # 1. Verify standalone quantizer/dequantizer SNR for all 5 quantized tiers
+        c_nv, s_nv, a_nv = pack_mod.pack_nvfp4(w_exp, rows, cols)
+        self.assertGreater(conv.compute_snr_db(w_exp, pack_mod.dequant_nvfp4(c_nv, s_nv, a_nv, rows, cols)), 15.0)
+
+        c_e2, s_e2 = pack_mod.pack_fp6_e2m3(w_dense, rows, cols)
+        self.assertGreater(conv.compute_snr_db(w_dense, pack_mod.dequant_fp6_e2m3(c_e2, s_e2, rows, cols)), 28.0)
+
+        c_q4, s_q4 = pack_mod.pack_affine_q4_g64(w_exp, rows, cols)
+        self.assertGreater(conv.compute_snr_db(w_exp, pack_mod.dequant_affine_q4_g64(c_q4, s_q4, rows, cols)), 18.0)
+
+        c_q6, s_q6 = pack_mod.pack_affine_q6_g64(w_dense, rows, cols)
+        self.assertGreater(conv.compute_snr_db(w_dense, pack_mod.dequant_affine_q6_g64(c_q6, s_q6, rows, cols)), 30.0)
+
+        c_f8, s_f8 = pack_mod.pack_mxfp8(w_dense, rows, cols)
+        self.assertGreater(conv.compute_snr_db(w_dense, pack_mod.dequant_mxfp8(c_f8, s_f8, rows, cols)), 25.0)
+
+        # 2. End-to-end streaming safetensors -> .sioq across sm12x, gfx115x, and nax ABIs with CRC32C verify
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "model-00001-of-00001.safetensors"
+            conv.write_mock_safetensors(
+                sf,
+                {
+                    "layers.0.self_attn.q_proj.weight": ("F32", [rows, cols], w_dense),
+                    "layers.0.mlp.experts.0.w1.weight": ("BF16", [rows, cols], w_exp),
+                    "layers.0.input_layernorm.weight": ("BF16", [cols], w_norm),
+                    "lm_head.weight": ("F32", [rows, cols], w_dense),
+                },
+            )
+            cases = [
+                ("sm12x",   3, 4096,  "E2M3",   "NVFP4"),
+                ("gfx115x", 4, 4096,  "Q6_g64", "Q4_g64"),
+                ("nax",     1, 16384, "MXFP8",  "Q4_g64"),
+            ]
+            for abi_name, abi_id, want_align, d_tier, e_tier in cases:
+                out_dir = Path(td) / f"out_{abi_name}"
+                res = pack_mod.pack_safetensors_model_to_sioq(
+                    sf, out_dir, abi=abi_name, dense_tier=d_tier, expert_tier=e_tier, verify=True, quiet=True
+                )
+                self.assertTrue(res["verified"])
+                self.assertEqual(res["layout_abi"], abi_id)
+                self.assertEqual(res["payload_align_bytes"], want_align)
+                self.assertEqual(res["verified_tensor_count"], 4)
+                by_name = {t["name"]: t["tier"] for t in res["tensors"]}
+                self.assertEqual(by_name["layers.0.self_attn.q_proj.weight"], d_tier)
+                self.assertEqual(by_name["lm_head.weight"], d_tier)
+                self.assertEqual(by_name["layers.0.mlp.experts.0.w1.weight"], e_tier)
+                self.assertEqual(by_name["layers.0.input_layernorm.weight"], "BF16")
 
 
 @unittest.skipUnless(

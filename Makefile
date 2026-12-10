@@ -8,6 +8,7 @@ METAL_LD := -framework Metal -framework Foundation
 
 BUILD    := build
 CORE_SRC := src/core/sioq_format.c \
+            src/core/sioq_kv_cache.c \
             src/core/sioq_math.c \
             src/core/sioq_tp.c \
             src/encoder/sioq_trellis.c \
@@ -26,6 +27,7 @@ TESTGPU  := $(BUILD)/test_gpu_enc
 MAKE_V6  := $(BUILD)/make_dsv41_l0_v6
 
 TESTS    := $(BUILD)/test_format_and_math \
+            $(BUILD)/test_v08_and_kv \
             $(BUILD)/test_trellis_and_hessian \
             $(BUILD)/test_packers \
             $(BUILD)/test_scheduler \
@@ -89,14 +91,25 @@ $(TESTGPU): tests/test_gpu_enc.c include/sioq_gpu_enc.h $(GPUDYLIB) $(LIBA)
 	$(CC) $(CFLAGS) $< $(LIBA) $(GPUDYLIB) -Wl,-rpath,@executable_path -o $@ $(LDFLAGS)
 
 test: $(TESTS) $(LIBDYLIB)
-	@echo "=== Running SIOQ C Test Suite ==="
+	@echo "=== Running SIOQ C Test Suite (ASan + UBSan) ==="
 	$(BUILD)/test_format_and_math
+	$(BUILD)/test_v08_and_kv
 	$(BUILD)/test_trellis_and_hessian
 	$(BUILD)/test_packers
 	$(BUILD)/test_scheduler
 	$(BUILD)/test_tp2_parity
+	@echo "=== Running SIOQ Spec <-> Header Sync CI Check ==="
+	python3 tests/test_spec_sync.py
 	@echo "=== Running SIOQ Python Planner & Converter Test Suite ==="
 	python3 tests/test_planner_and_convert.py
+	@echo "=== Running SIOQ Shared Zig Module Tests (if zig installed) ==="
+	@if command -v zig >/dev/null 2>&1; then \
+		zig test -lc zig/sioq_loader.zig && \
+		zig test -lc zig/siokv_cache.zig && \
+		zig test zig/sam_lookup.zig; \
+	else \
+		echo "zig not found in PATH; skipping Zig module tests"; \
+	fi
 	@echo "=== Running SIOQ Privacy & Publication Check ==="
 	python3 tools/privacy_check.py
 	@echo "=== ALL SIOQ TESTS PASSED ==="

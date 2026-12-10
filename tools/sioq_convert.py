@@ -68,10 +68,13 @@ SIOQ_HDR_FLAG_A8_PREFILL = 1 << 14
 SIOQ_HDR_FLAG_INLINE_NON_EXPERT = 1 << 15
 SIOQ_HDR_FLAG_L0_HOT_CLUSTERED = 1 << 16
 SIOQ_HDR_FLAG_SYAV_INT8 = 1 << 17
-SIOQ_HDR_FLAG_ROW_TABLE = 1 << 18
+SIOQ_HDR_FLAG_PACKED_ROW_TABLE = 1 << 18
+SIOQ_HDR_FLAG_ROW_TABLE = SIOQ_HDR_FLAG_PACKED_ROW_TABLE
 SIOQ_HDR_FLAG_WIDE_FWHT = 1 << 19
 SIOQ_HDR_FLAG_WEIGHTS_SHA256 = 1 << 20
-SIOQ_HDR_FLAG_DRAFTER_BINDING = 1 << 21
+SIOQ_HDR_FLAG_HAS_KV_PROFILE = 1 << 21
+SIOQ_HDR_FLAG_HAS_AUX_REQUIRED = 1 << 22
+SIOQ_HDR_FLAG_HAS_AUX_OPTIONAL = 1 << 23
 SIOQ_STATE_BITS_DEFAULT_V61 = 16
 
 SIOQ_TIER_NATIVE_BF16 = 0
@@ -94,6 +97,21 @@ SIOQ_TIER_FP4_HEAD = 16
 SIOQ_TIER_A8_PREFILL = 17
 SIOQ_TIER_TRELLIS_SYAV_INT8 = 18
 SIOQ_TIER_TRELLIS_ROW_TABLE = 19
+SIOQ_TIER_NATIVE_FP6_E2M3 = 20
+SIOQ_TIER_AFFINE_Q4_G64 = 21
+SIOQ_TIER_AFFINE_Q6_G64 = 22
+SIOQ_TIER_HINT6_G128 = 23
+SIOQ_TIER_HINT4_G16 = 24
+SIOQ_TIER_AUX_BLOB = 25
+
+SIOQ_ABI_DEFAULT = 0
+SIOQ_ABI_APPLE_NAX = 1
+SIOQ_ABI_APPLE_MSIMD = 2
+SIOQ_ABI_NV_SM12X = 3
+SIOQ_ABI_AMD_GFX115X = 4
+SIOQ_ABI_NV_SM8X = 5
+SIOQ_ABI_NV_SM70 = 6
+SIOQ_ABI_NV_SM100 = 7
 
 SIOQ_ACT_HALF = 0
 SIOQ_ACT_BF16 = 1
@@ -112,6 +130,12 @@ SIOQ_SCALE_G32_FP16_I8HEAD = 5
 SIOQ_SCALE_G32_FP16_FP4HEAD = 6
 SIOQ_SCALE_G32_FP16_A8 = 7
 SIOQ_SCALE_ROW_FP16_UNIT = 8
+SIOQ_SCALE_G16_E4M3_TENSOR = 9
+SIOQ_SCALE_G64_AFFINE_SB16 = 10
+SIOQ_SCALE_ROW_FP16_HINT = 11
+SIOQ_SCALE_G128_FP16_HINT = 12
+SIOQ_SCALE_G128_U4_SUB16 = 13
+SIOQ_SCALE_G128_LOG4_SUB16 = 14
 
 SIOQ_EXPERT_FLAG_HOT_CONTIG = 1 << 3
 
@@ -334,6 +358,24 @@ def load_libsioq(lib_path: Optional[Union[str, Path]] = None) -> ctypes.CDLL:
 
     lib.sioq_writer_set_version.argtypes = [ctypes.c_void_p, ctypes.c_uint16]
     lib.sioq_writer_set_version.restype = ctypes.c_int
+
+    lib.sioq_writer_set_layout_abi.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32]
+    lib.sioq_writer_set_layout_abi.restype = ctypes.c_int
+
+    lib.sioq_writer_set_tile_geometry.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint16,
+        ctypes.c_uint16,
+        ctypes.c_uint16,
+        ctypes.c_uint16,
+    ]
+    lib.sioq_writer_set_tile_geometry.restype = ctypes.c_int
+
+    lib.sioq_reader_layout_abi.argtypes = [ctypes.c_void_p]
+    lib.sioq_reader_layout_abi.restype = ctypes.c_int
+
+    lib.sioq_reader_payload_align.argtypes = [ctypes.c_void_p]
+    lib.sioq_reader_payload_align.restype = ctypes.c_uint32
 
     lib.sioq_crc32c.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32]
     lib.sioq_crc32c.restype = ctypes.c_uint32
@@ -1237,12 +1279,12 @@ def convert_safetensors_to_sioq(
     metal_dir: Optional[Union[str, Path]] = None,
     use_gpu: Optional[bool] = None,
     calib_hessian: Optional[Union[str, Path]] = None,
-    format_version: int = 6,
+    format_version: int = 8,
     quiet: bool = False,
 ) -> Dict[str, Any]:
     """
     Streams tensors from `input_path` (.safetensors file or dir) and encodes them
-    into a multi-shard 16 KiB-aligned `.sioq` container in `output_dir`.
+    into a multi-shard page-aligned `.sioq` container in `output_dir`.
     """
     if profile not in PROFILE_NAME_TO_ENUM:
         raise ValueError(f"Invalid profile '{profile}'; expected one of {list(PROFILE_NAME_TO_ENUM)}")
@@ -1250,8 +1292,8 @@ def convert_safetensors_to_sioq(
         raise ValueError(f"Unsupported rate {rate}; expected one of {sorted(RATE_BPW_TO_Q4)}")
     if state_bits not in (12, 16):
         raise ValueError("state_bits must be 12 or 16")
-    if format_version not in (5, 6):
-        raise ValueError("format_version must be 5 or 6")
+    if format_version not in (5, 6, 7, 8):
+        raise ValueError("format_version must be 5, 6, 7, or 8")
 
     lib = load_libsioq(lib_path)
     out_dir = Path(output_dir)
@@ -3737,19 +3779,37 @@ def main(argv: Optional[List[str]] = None) -> int:
         description="SIOQ v0.6 GPU-Accelerated & Streaming safetensors -> .sioq Multi-Shard Converter (v0.5 compat)"
     )
     parser.add_argument("--input", required=True, help="Input .safetensors file or checkpoint directory")
-    parser.add_argument("--output", required=True, help="Output directory for .sioq v0.6 shards & hybrid pack")
+    parser.add_argument("--output", required=True, help="Output directory for .sioq shards & hybrid pack")
     parser.add_argument(
         "--format-version",
         type=int,
-        choices=[5, 6],
-        default=6,
-        help="Container format version (default: 6; 5 for legacy SIOQ0000)",
+        choices=[5, 6, 7, 8],
+        default=8,
+        help="Container format version (default: 8; 5 for legacy SIOQ0000)",
     )
     parser.add_argument(
         "--mode",
-        choices=["generic", "glm53-hybrid", "dsv41-l0", "dsv41-p1", "dsv41-v6-mixed"],
+        choices=["generic", "glm53-hybrid", "dsv41-l0", "dsv41-p1", "dsv41-v6-mixed", "pack-model"],
         default="generic",
-        help="Conversion mode (default: generic)",
+        help="Conversion mode (default: generic; pack-model supports multi-ABI sm12x/gfx115x/nax)",
+    )
+    parser.add_argument(
+        "--abi",
+        choices=["nax", "msimd", "sm12x", "gfx115x"],
+        default="sm12x",
+        help="Target silicon layout_abi for --mode pack-model (default: sm12x)",
+    )
+    parser.add_argument(
+        "--dense-tier",
+        choices=["NVFP4", "E2M3", "Q6_g64", "Q4_g64", "MXFP8", "BF16"],
+        default=None,
+        help="Override dense/trunk/lm_head tier in --mode pack-model",
+    )
+    parser.add_argument(
+        "--expert-tier",
+        choices=["NVFP4", "E2M3", "Q6_g64", "Q4_g64", "MXFP8", "BF16"],
+        default=None,
+        help="Override routed MoE expert tier in --mode pack-model",
     )
     parser.add_argument(
         "--profile",
@@ -3916,12 +3976,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
 
     print(
-        f"SIOQ v0.6.3 Converter [mode={args.mode}]: {args.input} -> {args.output} "
+        f"SIOQ v0.8.1 Converter [mode={args.mode}]: {args.input} -> {args.output} "
         f"[rate={args.rate:.2f}, state={args.state_bits}b, open_chain={args.open_chain}, "
         f"gpu={args.use_gpu}, shard_cap={args.shard_gib} GiB]"
     )
 
-    if args.mode == "glm53-hybrid":
+    if args.mode == "pack-model":
+        import sioq_pack_model as pack_mod
+        pack_mod.pack_safetensors_model_to_sioq(
+            input_path=args.input,
+            output_dir=args.output,
+            abi=args.abi,
+            dense_tier=args.dense_tier,
+            expert_tier=args.expert_tier,
+            shard_gib=args.shard_gib,
+            verify=args.verify,
+            lib_path=args.lib,
+        )
+    elif args.mode == "glm53-hybrid":
         convert_glm53_hybrid(
             input_dir=args.input,
             output_dir=args.output,

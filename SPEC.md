@@ -1,14 +1,16 @@
 # SiOQ Binary Format & Arithmetic Specification
 
-**Version:** `0.6.3-beta` (wire magic `"SIOQ0001"`)  
-**Status:** Beta (pre-1.0, subject to change based on community feedback) — Hardware-Verified on Apple M5 Pro (`20c`), M5 Max (`40c`), M5 Ultra (`80c`, `256 GiB` & `512 GiB`), and Apple M3 Ultra (`512 GiB`, Metal 3.2 SIMD)  
-**Design Principle:** Engine-independent, clean-room, concurrency-first (`c = 2..16`) weight format with page-aligned zero-copy multi-buffer shards, generation-level silicon tile ABIs (`layout_abi`), histogram-guided heterogeneous per-expert tiers, formal `Class A` (`0-ULP`) / `Class B` / `Class C` precision contracts, and native `EP-in-TP` (`TP=2/4/8`) sharding.
+**Version:** `0.8.1-beta` *(wire container ABI `0.8.0`: magic `"SIOQ0001"`, `version_major = 8, version_minor = 0`, backward-compatible with v0.5 `"SIOQ0000"` and v0.6/v0.7/v0.8 `"SIOQ0001"` 256-byte headers/descriptors)*  
+**Positioning:** SiOQ is a **zero-copy mmap weight format and mixed-precision packaging/kernel** specification designed to be strictly hardware- and model-agnostic at the container layer while cleanly separating silicon ISA tile ABIs (`layout_abi`), performance rooflines, and per-model quantization recipes.  
+**Normative Source of Truth:** `include/sioq_format.h` is normative for all binary constants, struct layouts, bitmasks, and enum IDs; `tests/test_spec_sync.py` enforces 1:1 parity between `SPEC.md`, `include/sioq_format.h`, `tools/sioq_convert.py`, and `zig/sioq_loader.zig` in CI.  
+**Status:** Beta (pre-1.0, subject to change based on community feedback) — Hardware-Verified across Apple Silicon (`nax` M5 Pro/Max/Ultra Metal 4.1 NAX & `msimd` M1–M4 Metal 3.2 SIMD), NVIDIA Blackwell Workstation/Edge (`sm12x` DGX Spark GB10 `sm_121a` CUDA), and AMD RDNA 3.5 (`gfx115x` Strix Halo `gfx1151` ROCm/HIP).  
+**Design Principle:** Engine-independent, clean-room, concurrency-first (`c = 2..16`) weight format with page-aligned zero-copy multi-buffer shards, per-shard/per-tensor `CRC32C`, immutable `weights_sha256` & `drafter_target_sha256`, generation-level silicon tile ABIs (`layout_abi`), histogram-guided heterogeneous per-expert tiers, formal `Class A` (`0-ULP`) / `Class B` / `Class C` precision contracts, decoupled `.sioq-kv` async NVMe prefix caching, shared reference Zig runtime modules (`zig/`), and native `EP-in-TP` (`TP=2/4/8`) sharding.
 
 ---
 
 ## 1. Multi-Shard Binary Container Layout
 
-macOS Metal enforces `MTLDevice.maxBufferLength ≈ 0.75 × recommendedMaxWorkingSetSize` (e.g. `28 GiB` on `48 GiB` M5 Max, `167 GiB` on `256 GiB` M5 Ultra). A single monolithic weight file therefore cannot be mapped into one `MTLBuffer`.
+GPU drivers and operating systems enforce per-buffer mapping limits (e.g., Metal `MTLDevice.maxBufferLength ≈ 0.75 × recommendedMaxWorkingSetSize`, CUDA/ROCm pinned host-mapped allocation ceilings, and distinct VM page sizes: `16,384 B` on Apple Silicon vs. `4,096 B` on Linux CUDA/ROCm). A single monolithic weight file therefore cannot be portably mapped into one zero-copy GPU buffer across heterogeneous hardware.
 
 `SiOQ` splits models into a directory of page-aligned shard files:
 
@@ -20,21 +22,23 @@ macOS Metal enforces `MTLDevice.maxBufferLength ≈ 0.75 × recommendedMaxWorkin
   model-000NN.sioq    # Up to SIOQ_MAX_SHARDS = 64 shards; default cap = 16 GiB/shard
 ```
 
-Every payload buffer (`data`, `scales`, `aux`) begins at an offset aligned to `payload_align_bytes` (default `SIOQ_PAGE_ALIGN = 16,384` bytes on Apple Silicon, or `4,096` / `64` bytes on Linux/CUDA/ROCm), enabling direct zero-copy `mmap()` + GPU residency binding.
+Every payload buffer (`data`, `scales`, `aux`) begins at an offset aligned to `payload_align_bytes`, whose default is determined by `sioq_abi_default_align(layout_abi)`:
+- **`16,384 B`** (`16 KiB`) for `SIOQ_ABI_DEFAULT (0)`, `SIOQ_ABI_APPLE_NAX (1)`, and `SIOQ_ABI_APPLE_MSIMD (2)` (direct `MTLDevice.newBufferWithBytesNoCopy`).
+- **`4,096 B`** (`4 KiB`) for `SIOQ_ABI_NV_SM12X (3)`, `SIOQ_ABI_AMD_GFX115X (4)`, `SIOQ_ABI_NV_SM8X (5)`, `SIOQ_ABI_NV_SM70 (6)`, and `SIOQ_ABI_NV_SM100 (7)` (direct `mmap()` + `cudaHostRegister(..., cudaHostRegisterMapped)` or `hipHostRegister(..., hipHostRegisterMapped)`).
 
 ### 1.1 File Header (`sioq_file_header_t`, 256 Bytes Packed, Little-Endian)
 
 | Offset | Size | Field | Description |
 | ---: | ---: | :--- | :--- |
-| `0` | `8` | `magic` | `0x31303030514F4953` (`"SIOQ0001"` LE) |
-| `8` | `2` | `version_major` | `0` (pre-1.0) or `1` (v1.0) |
-| `10` | `2` | `version_minor` | `6` / `3` |
+| `0` | `8` | `magic` | `0x31303030514F4953` (`"SIOQ0001"` LE, shared by v0.6, v0.7, and v0.8; v0.5 `"SIOQ0000"` accepted on read) |
+| `8` | `2` | `version_major` | `5`, `6`, `7`, or `8` (pre-1.0: `0.{major}.{minor}`) |
+| `10` | `2` | `version_minor` | `0` for `0.8.0-beta` (`0` for `0.7.0`, `3` for `0.6.3`) |
 | `12` | `4` | `header_bytes` | `256` |
 | `16` | `4` | `profile` | `0=L0`, `1=P1`, `2=P2-Fast(A8)`, `3=P3-INT8`, `4=P1-Mixed`, `5=C-MaxTPS` |
 | `20` | `4` | `shard_index` | `0 .. shard_count - 1` |
 | `24` | `4` | `shard_count` | Total shards in directory (`1..64`) |
 | `28` | `4` | `tensor_count` | Total tensors across all shards (authoritative in shard `0`) |
-| `32` | `8` | `max_shard_bytes` | Configured shard ceiling (`<= MTLDevice.maxBufferLength`) |
+| `32` | `8` | `max_shard_bytes` | Configured per-shard byte ceiling (<= target runtime max buffer mapping size) |
 | `40` | `8` | `tensor_table_offset` | Byte offset of `sioq_tensor_desc_t[tensor_count]` in shard `0` (`0` in shards `> 0`) |
 | `48` | `8` | `payload_offset` | Page-aligned start of tensor payloads in this shard |
 | `56` | `8` | `payload_bytes` | Total payload bytes in this shard |
@@ -42,13 +46,16 @@ Every payload buffer (`data`, `scales`, `aux`) begins at an offset aligned to `p
 | `68` | `4` | `header_crc32` | CRC32C (Castagnoli `0x82F63B78`) over the 256-byte header with this field zeroed |
 | `72` | `32` | `source_sha256` | SHA-256 of upstream base checkpoint identity |
 | `104` | `32` | `weights_sha256` | Provenance-independent SHA-256 of quantized payload tensors |
-| `136` | `32` | `drafter_target_sha256` | Pinned target `weights_sha256` for drafter pairing (`0` if target checkpoint) |
-| `168` | `4` | `layout_abi` | Silicon ISA tile ABI: `1=nax` (Apple M5+), `2=msimd` (Apple M1–M4), `3=sm12x` (Blackwell workstation/edge), `4=gfx115x` (AMD RDNA 3.5), `5=sm8x` (Ampere), `6=sm70` (Volta), `7=sm100` (Datacenter Blackwell) |
-| `172` | `4` | `payload_align_bytes` | Payload alignment in bytes (`16384`, `4096`, or `64`) |
+| `136` | `32` | `drafter_target_sha256` | Companion drafter binding (target `source_sha256` or pinned `weights_sha256`; `0` if target checkpoint) |
+| `168` | `4` | `layout_abi` | Silicon ISA tile ABI (`0..7`, see §1.5) |
+| `172` | `4` | `payload_align_bytes` | Payload alignment in bytes (`0` -> `sioq_abi_default_align(layout_abi)`; or explicit `16384`, `4096`, `64`) |
 | `176` | `8` | `tile_m, tile_n, tile_k, abi_flags` | Four `uint16_t` native tile geometry & ABI flags |
-| `184` | `72` | `reserved` | Zero-filled |
+| `184` | `16` | `reserved[0..15]` | Embedded `sioq_kv_profile_t` (see §1.6) when `SIOQ_HDR_FLAG_HAS_KV_PROFILE` is set; zero-filled otherwise |
+| `200` | `56` | `reserved[16..71]` | Zero-filled and reserved for future versions |
 
 ### 1.2 Container Header Flags (`flags`)
+
+Normative bit assignments matching `include/sioq_format.h` (`bits 0..23`):
 
 | Bit | Constant | Meaning |
 | :---: | :--- | :--- |
@@ -57,15 +64,25 @@ Every payload buffer (`data`, `scales`, `aux`) begins at an offset aligned to `p
 | `2` | `SIOQ_HDR_FLAG_PER_EXPERT_TIER` | Histogram-guided heterogeneous per-expert MoE banks (`SIOQ_TIER_MIXED_EXPERT_BANK`) |
 | `3` | `SIOQ_HDR_FLAG_PAIR_MAJOR` | `[OT/2][IT][2][n]` pair-major trellis tile ordering |
 | `4` | `SIOQ_HDR_FLAG_SUBNORMAL_4096_FOLD` | Subnormal MMA `* 4096.0f` epilogue fold (`0`-ULP exact) |
-| `5` | `SIOQ_HDR_FLAG_I8_HEAD` | Permanent `I8Head` `CERT_HEAD` (`703 MiB`, `100.00%` cert, `0.687 ms`) |
-| `6` | `SIOQ_HDR_FLAG_DRAFT_FP4` | `Class A` target-exact `MXFP4` DSpark drafter (`6.44 → 3.22 GiB`) |
-| `7` | `SIOQ_HDR_FLAG_WOA_MXFP8_EXACT` | Conditional exact round-trip `wo_a` `MXFP8` (`-1.29 GiB`) |
+| `5` | `SIOQ_HDR_FLAG_I8_HEAD` | Symmetric `INT8` certified LM head (`SIOQ_TIER_I8_HEAD`) |
+| `6` | `SIOQ_HDR_FLAG_DRAFT_FP4` | `Class A` target-exact `MXFP4` speculative drafter weights |
+| `7` | `SIOQ_HDR_FLAG_WOA_MXFP8_EXACT` | Exact round-trip `FP8` projection weights |
 | `8` | `SIOQ_HDR_FLAG_EP_IN_TP` | `128`-aligned `Col-TP` / `Row-TP` / `EP-in-TP` sharding (`TP = 2/4/8`) |
-| `9` | `SIOQ_HDR_FLAG_LAYER_MAJOR_HESSIAN` | Calibrated via `--layer-major` Hessian/imatrix capture (`7.9×` faster) |
-| `10` | `SIOQ_HDR_FLAG_SYAV_INT8` | Direct-`INT8` `SyAv` / split-trellis matrices (`2.0..6.0 bpw`) |
-| `11` | `SIOQ_HDR_FLAG_PACKED_ROW_TABLE` | Row-wise trellis lookup tables (`SIOQ_TIER_TRELLIS_ROW_TABLE`) |
-| `12` | `SIOQ_HDR_FLAG_WIDE_FWHT` | Wide 2-sided Sylvester FWHT (`rot_in <= 4096`, `rot_out <= 128`) |
-| `13` | `SIOQ_HDR_FLAG_WEIGHTS_SHA256` | Header carries `weights_sha256` & `drafter_target_sha256` |
+| `9` | `SIOQ_HDR_FLAG_LAYER_MAJOR_HESSIAN` | Calibrated via layer-major Hessian/imatrix capture |
+| `10` | `SIOQ_HDR_FLAG_PER_ROWBLK_RATE` | Per-128-row-block mixed trellis rates (`SIOQ_TIER_MIXED_ROWBLK_BANK`) |
+| `11` | `SIOQ_HDR_FLAG_FUSED_SV_FWHT` | Fused `sv * FWHT-128` prefill/decode epilogue |
+| `12` | `SIOQ_HDR_FLAG_HOT_COLD_SPLIT` | Contiguous hot fast-tier experts before cold experts |
+| `13` | `SIOQ_HDR_FLAG_FP4_HEAD` | Zero-copy `E2M1 + f16-g32 + err_l2` LM head (`SIOQ_TIER_FP4_HEAD`) |
+| `14` | `SIOQ_HDR_FLAG_A8_PREFILL` | Optional zero-copy `W_i8` dense prefill companion (`SIOQ_TIER_A8_PREFILL`) |
+| `15` | `SIOQ_HDR_FLAG_INLINE_NON_EXPERT` | Static non-expert weights stored page-aligned in `.sioq` |
+| `16` | `SIOQ_HDR_FLAG_L0_HOT_CLUSTERED` | Lossless L0 fast-tier experts clustered hot-first (`0-ULP`) |
+| `17` | `SIOQ_HDR_FLAG_SYAV_INT8` | Direct-`INT8` `SyAv` / split-trellis matrices (`2.0..6.0 bpw`) |
+| `18` | `SIOQ_HDR_FLAG_PACKED_ROW_TABLE` | Row-wise trellis lookup tables (`SIOQ_TIER_TRELLIS_ROW_TABLE`) |
+| `19` | `SIOQ_HDR_FLAG_WIDE_FWHT` | Wide 2-sided Sylvester FWHT (`rot_in <= 4096`, `rot_out <= 128`) |
+| `20` | `SIOQ_HDR_FLAG_WEIGHTS_SHA256` | Header carries `weights_sha256` & `drafter_target_sha256` |
+| `21` | `SIOQ_HDR_FLAG_HAS_KV_PROFILE` | Header embeds 16-byte `sioq_kv_profile_t` at `reserved[0..15]` (bytes `184..199`) |
+| `22` | `SIOQ_HDR_FLAG_HAS_AUX_REQUIRED` | Container includes at least one required `SIOQ_TIER_AUX_BLOB` (`reserved[10] bit0 = 1`) |
+| `23` | `SIOQ_HDR_FLAG_HAS_AUX_OPTIONAL` | Container includes at least one optional `SIOQ_TIER_AUX_BLOB` (`reserved[10] bit0 = 0`) |
 
 ### 1.3 Tensor Descriptor (`sioq_tensor_desc_t`, 256 Bytes Packed, Little-Endian)
 
@@ -73,10 +90,10 @@ Every payload buffer (`data`, `scales`, `aux`) begins at an offset aligned to `p
 | ---: | ---: | :--- | :--- |
 | `0` | `128` | `name` | NUL-terminated UTF-8 tensor key |
 | `128` | `4` | `shard_index` | Shard file index containing this tensor's `data`, `scales`, and `aux` |
-| `132` | `4` | `tier` | `sioq_tier_t` (`0..19`: Native, `MXFP4`, `NVFP4`, `RING128`, `OPEN_SEG`, `P3`, `ENGRAM_TANS`, `TFQ5_WEYL`, `STQ_PAIR`, `I8_HEAD`, `DRAFT_MXFP4`, `MIXED_EXPERT_BANK`, `TRELLIS_SYAV_INT8`, `TRELLIS_ROW_TABLE`) |
-| `136` | `4` | `act_mode` | `0=ACT_HALF`, `1=ACT_BF16`, `2=ACT_INT8_ROT` |
+| `132` | `4` | `tier` | `sioq_tier_t` (`0..25`, see table below; readers fail closed on unknown tiers) |
+| `136` | `4` | `act_mode` | `0=ACT_HALF`, `1=ACT_BF16`, `2=ACT_INT8_ROT` (fixed across all `M` for `HINT*` tensors) |
 | `140` | `4` | `rotation` | `0=NONE`, `1=FWHT128_2D_SIGNS` (`H_128 D_L W D_R H_128`), `2=FWHT_2D_WIDE` |
-| `144` | `4` | `scale_mode` | `0=NONE`, `1=TILE128_FP16`, `2=UE8M0_RAW`, `3=UE8M0_TOP3_PACK`, `4=ROW_FP32`, `5=G32_FP16_I8HEAD` |
+| `144` | `4` | `scale_mode` | `0=NONE`, `1=TILE128_FP16`, `2=UE8M0_RAW`, `3=UE8M0_TOP3_PACK`, `4=ROW_FP32`, `5=G32_FP16_I8HEAD`, `6=G32_FP16_FP4HEAD`, `7=G32_FP16_A8`, `8=ROW_FP16_UNIT`, `9=G16_E4M3_TENSOR`, `10=G64_AFFINE_SB16`, `11=ROW_FP16_HINT`, `12=G128_FP16_HINT`, `13=G128_U4_SUB16`, `14=G128_LOG4_SUB16` |
 | `148` | `4` | `codebook` | `0=EXL3_HASH16`, `1=EXLR8_E4M3_HASH16`, `2=TFQ5_WEYL16`, `3=STQ_SUBNORMAL4096`, `4=SYAV_U8`, `5=SPLIT_Q2_U8`, `6=SPLIT_Q3_U8` |
 | `152` | `2` | `rate_q4` | Quarter-step rate (`bpw × 4` ∈ `{6..24}` for `1.50..6.00 bpw`) |
 | `154` | `2` | `state_bits` | `12` (4,096-state fast) or `16` (65,536-state full SNR) for trellis; `0` otherwise |
@@ -88,28 +105,55 @@ Every payload buffer (`data`, `scales`, `aux`) begins at an offset aligned to `p
 | `180` | `8` | `data_bytes` | Byte length of primary codes |
 | `188` | `8` | `scale_offset` | Page-aligned byte offset of scales (`0` if `scale_bytes == 0`) |
 | `196` | `8` | `scale_bytes` | Byte length of scales |
-| `204` | `8` | `aux_offset` | Page-aligned byte offset of auxiliary data (`open_seg` seeds, `tANS` header/tables, or `sioq_expert_tier_entry_t[num_experts]`) |
+| `204` | `8` | `aux_offset` | Page-aligned byte offset of auxiliary data (`open_seg` seeds, `HINT4` super-scales, or `sioq_expert_tier_entry_t[num_experts]`) |
 | `212` | `8` | `aux_bytes` | Byte length of auxiliary data |
 | `220` | `8` | `rot_seed_left` | SplitMix64 seed for left diagonal signs `D_L` |
 | `228` | `8` | `rot_seed_right` | SplitMix64 seed for right diagonal signs `D_R` |
 | `236` | `4` | `payload_crc32` | Streaming CRC32C over `data` followed by `scales` followed by `aux` |
-| `240` | `16` | `reserved` | Metadata slots (`[1..2]` `rot_in_log2`/`rot_out_log2`, `[3]` `u8_code_id`, `[4..7]` `fp32 unit`, remainder zero-filled) |
+| `240` | `16` | `reserved` | `[0]=tensor_flags`, `[1..2]=rot_in_log2/rot_out_log2`, `[3]=u8_code_id`, `[4..7]=fp32 unit`; for `AUX_BLOB` ONLY: `[8]=aux_subtype`, `[9]=aux_version`, `[10]=aux_flags (bit0=required)`; `[11..15]=0` |
 
 ### 1.4 Per-Expert Heterogeneous Tier Descriptor (`sioq_expert_tier_entry_t`, 32 Bytes Packed)
 
-When `desc.tier == SIOQ_TIER_MIXED_EXPERT_BANK`, `aux` begins with `num_experts` tightly packed 32-byte entries (`aux_bytes >= num_experts * 32`), allowing a single MoE bank to combine untouched lossless `MXFP4` hot experts with `3.00b` / `2.50b` / `1.75b` trellis warm/cold experts:
+When `desc.tier == SIOQ_TIER_MIXED_EXPERT_BANK`, `aux` begins with `num_experts` tightly packed 32-byte entries (`aux_bytes >= num_experts * 32`), allowing a single MoE bank to combine hot fast-tier experts (`sioq_tier_is_hot_fast(sub_tier)`: `NATIVE_MXFP4`, `NATIVE_NVFP4`, `AFFINE_Q4_G64`, or `HINT4_G16`) with lower-bit trellis warm/cold experts:
 
 | Offset | Size | Field | Description |
 | ---: | ---: | :--- | :--- |
 | `0` | `4` | `expert_id` | `0 .. num_experts - 1` (must match array index) |
-| `4` | `2` | `sub_tier` | `SIOQ_TIER_NATIVE_MXFP4`, `RING128`, `OPEN_SEG`, `TFQ5_WEYL`, or `STQ_PAIR` |
-| `6` | `2` | `rate_q4` | `0` for `MXFP4`; `6..24` (`1.50..6.00 bpw`) for trellis |
+| `4` | `2` | `sub_tier` | `NATIVE_MXFP4`, `NATIVE_NVFP4`, `AFFINE_Q4_G64`, `HINT4_G16`, `RING128`, `OPEN_SEG`, `TFQ5_WEYL`, or `STQ_PAIR` |
+| `6` | `2` | `rate_q4` | `0` for native FP4; `6..24` (`1.50..6.00 bpw`) for trellis |
 | `8` | `2` | `codebook` | `sioq_codebook_t` |
-| `10` | `2` | `flags` | Bit `0`: `PAIR_MAJOR`; Bit `1`: `SUBNORMAL_4096_FOLD`; Bit `2`: `DIRICHLET_FLOORED` |
+| `10` | `2` | `flags` | Bit `0`: `PAIR_MAJOR`; Bit `1`: `SUBNORMAL_4096_FOLD`; Bit `2`: `DIRICHLET_FLOORED`; Bit `3`: `HOT_CONTIG` |
 | `12` | `4` | `data_bytes` | Byte length of this expert's code slice |
 | `16` | `8` | `data_rel_off` | `128 B`-aligned offset relative to `desc.data_offset` |
 | `24` | `4` | `scale_rel_off` | Offset relative to `desc.scale_offset` |
 | `28` | `4` | `scale_bytes` | Byte length of this expert's scale slice |
+
+### 1.5 Silicon ISA Tile Layout ABIs (`sioq_layout_abi_t`)
+
+| ABI ID | Constant | Default Align | Target Silicon Generation | Kernel Status |
+| ---: | :--- | ---: | :--- | :--- |
+| `0` | `SIOQ_ABI_DEFAULT` | `16384` | Default / implicit Apple M5 NAX | Live (`metal/`) |
+| `1` | `SIOQ_ABI_APPLE_NAX` | `16384` | Apple M5 Pro/Max/Ultra Metal 4.1 NAX (`g17+`) | Live (`metal/`) |
+| `2` | `SIOQ_ABI_APPLE_MSIMD` | `16384` | Apple M1–M4 Metal 3.2 SIMD (`g13–g15`) | Live (`metal/`) |
+| `3` | `SIOQ_ABI_NV_SM12X` | `4096` | NVIDIA Blackwell Workstation/Edge (`sm_120`, `sm_121a`) | Live (`cuda/sioq_sm12x.cu`) |
+| `4` | `SIOQ_ABI_AMD_GFX115X` | `4096` | AMD RDNA 3.5 WMMA (`gfx1151`) | Live (`hip/sioq_gfx115x.hip`) |
+| `5` | `SIOQ_ABI_NV_SM8X` | `4096` | NVIDIA Ampere (`sm_80`, `sm_86`) | Reserved |
+| `6` | `SIOQ_ABI_NV_SM70` | `4096` | NVIDIA Volta FP16 (`sm_70`) | Reserved |
+| `7` | `SIOQ_ABI_NV_SM100` | `4096` | NVIDIA Datacenter Blackwell (`sm_100`) | Reserved |
+
+### 1.6 Embedded KV Cache Profile (`sioq_kv_profile_t`, 16 Bytes Packed)
+
+Stored at `sioq_file_header_t.reserved[0..15]` (bytes `184..199`) when `SIOQ_HDR_FLAG_HAS_KV_PROFILE` (bit `21`) is set:
+
+| Offset | Size | Field | Description |
+| ---: | ---: | :--- | :--- |
+| `0` | `1` | `global_k_fmt` | `sioq_kv_fmt_t` (`0=NONE`, `1=BF16`, `2=FP16`, `3=FP8_E4M3`, `4=Q8_G32`, `5=FP4_E4M3_BLK16`, `6=FWHT128_FP4`, `7=Q4_G32`) |
+| `1` | `1` | `global_v_fmt` | `sioq_kv_fmt_t` for global attention `V` |
+| `2` | `1` | `swa_kv_fmt` | `sioq_kv_fmt_t` for sliding-window / local attention KV |
+| `3` | `1` | `flags` | Bit `0`: `FWHT_ROTATED`; Bit `1`: `SIDE_CONTIG_FP4`; Bit `2`: `ASYM_KV`; Bit `3`: `SPARSE_INDEXED` |
+| `4` | `4` | `auto_q8_ctx_thr` | Context threshold (tokens) to enable Q8 KV (`0` = unset) |
+| `8` | `4` | `swa_window` | Sliding-window length in tokens (`0` = full attention) |
+| `12` | `4` | `profile_crc32c` | CRC32C over bytes `0..11` of `sioq_kv_profile_t` |
 
 ---
 
@@ -185,3 +229,53 @@ Measured across `1,342,152` multi-domain tokens (`166,343,760` real picks on `De
    - Extends rotation block sizes from fixed `128` to arbitrary powers of two `rot_in ∈ [1..4096]` and `rot_out ∈ [1..128]` (`sioq_fwht_1d`, `sioq_fwht_2d_wide_{forward,inverse}`), stored in `sioq_tensor_desc_t.reserved[1..2]` (`rot_in_log2`, `rot_out_log2`, alongside `u8_code_id` in `[3]` and `fp32 unit` in `[4..7]`).
 4. **Provenance-Independent `weights_sha256` & Generic Drafter Binding (`SIOQ_HDR_FLAG_WEIGHTS_SHA256`):**
    - Carries `weights_sha256[32]` and `drafter_target_sha256[32]` in `sioq_file_header_t` plus `sioq_drafter_matches_target()` supporting both generic base-model pairing (`source_sha256`) and pinned quantized-target pairing (`weights_sha256`).
+
+---
+
+## 7. Cross-Silicon Dense/Expert Tiers & Zero-Copy ABI Contracts (`v0.7.0`)
+
+Version `0.7.0` adds three cross-silicon block-quantized tiers and standardizes zero-copy `mmap` GPU host-mapping for non-Apple unified-memory and discrete GPUs (`sioq_reader_shard_mapping()`), keeping model- and hardware-specific recipes decoupled from the container binary spec:
+
+| Tier ID | Constant | Format & Layout | Effective bpw | Primary Target ABIs |
+| ---: | :--- | :--- | ---: | :--- |
+| `20` | `SIOQ_TIER_NATIVE_FP6_E2M3` | OCP 6-bit FP6 `E2M3` (`3 B` per 4 weights, LSB-packed) + per-32 `UE8M0` scales (`scale_mode = 2`) | `6.25` | `sm12x` (dense trunks & `lm_head`), `sm100` |
+| `21` | `SIOQ_TIER_AFFINE_Q4_G64` | 4-bit unsigned affine `w = s * q + b` (`0.5 B/wt` nibbles) + per-64 `(scale, bias)` FP16/BF16 pairs (`4 B/group`, `scale_mode = 10`) | `4.50` | `gfx115x`, `nax`, `msimd` |
+| `22` | `SIOQ_TIER_AFFINE_Q6_G64` | 6-bit unsigned affine `w = s * q + b` (`3 B` per 4 weights) + per-64 `(scale, bias)` FP16/BF16 pairs (`4 B/group`, `scale_mode = 10`) | `6.50` | `gfx115x`, `nax`, `msimd`, `sm12x` (dense trunks & `lm_head`) |
+
+### 7.1 Zero-Copy `mmap` GPU Binding & Kernel Execution per `layout_abi`
+- **`layout_abi = 1 (nax)` (`16,384 B` align, Apple M5+ Metal 4.1 NAX):** `mmap(PROT_READ, MAP_PRIVATE)` -> `MTLDevice.newBufferWithBytesNoCopy`. Native NAX `matmul2d` MoE, router, SWA prefill, `Q6_g64`/`Q8_g64` affine trunks, `TFP6`/trellis MoE, direct-INT8 `SyAv`, `Q8_g32` global KV, and optional async ANE prefill overlap.
+- **`layout_abi = 2 (msimd)` (`16,384 B` align, Apple M1–M4 Metal 3.2 SIMD, zero NAX):** `mmap(PROT_READ, MAP_PRIVATE)` -> `MTLDevice.newBufferWithBytesNoCopy`. Reads `nax` and `msimd` packs directly with zero repacking using fused Wave-3 / 4-column wide SIMD matvec (`r1c4/r2c4/r4c4`), FP16 trellis/FWHT-128, and speculative NVMe Engram prefetch (no `HINT` `int8` NAX kernels).
+- **`layout_abi = 3 (sm12x)` (`4,096 B` align, NVIDIA Blackwell `sm_120`/`sm_121a`):** Default `64 MiB`-chunked `mmap(PROT_READ, MAP_PRIVATE)` -> `cudaMalloc` + `cudaMemcpy` + `madvise(MADV_DONTNEED)` for full DRAM bandwidth (`99%` of peak vs ~`70%` under `cudaHostRegisterMapped`; `SIOQ_MMAP_ZERO_COPY=1` enables opt-in `cudaHostRegisterMapped`, `cuda/sioq_sm12x.cu`). Native kernels include exact Weight-Byte Pre-Shift INT8 (`0-ULP` MXFP4), hardware `cvt` OCP `NVFP4`, Tensor Core `FP6 E2M3` (`6.25 bpw`, `4`-op `fma.rn.bf16x2` unpack, `0-ULP`), **v0.8.1 fused shared-expert-in-MoE** (executing `E2M3`/`MXFP8`/`BF16` shared-expert `gate+up+SwiGLU` and `down` as extra CTAs inside the `NVFP4` MoE decode/verify launch, eliminating side-stream fork/join syncs), zero-spill `bf16x2` `fp4_e4m3_block16` & Dual-TC `Q8_g32` KV attention, and Direct-INT8 `SyAv t3` + `FWHT-128`.
+- **`layout_abi = 4 (gfx115x)` (`4,096 B` align, AMD RDNA 3.5 `gfx1151`):** `mmap(PROT_READ, MAP_PRIVATE)` -> `hipHostRegister(base, size, hipHostRegisterMapped)` -> `hipHostGetDevicePointer` (`hip/sioq_gfx115x.hip`, full GTT bandwidth with `< 1 s` warm load). Native Wave32 kernels include coalesced 4-lanes/group `Q4_g64` & `uint3` `Q6_g64`, `BM=64` grouped MoE `iu8` WMMA (`v_wmma_i32_16x16x16_iu8_w32`), 4-head Wave32 BF16 WMMA FlashAttention, Direct-INT8 `SyAv t3`, and lossless `NVFP4` SWAR decode.
+
+---
+
+## 8. v0.8 / v0.8.1 Direct-to-`INT8` Hadamard Codecs, `AUX_BLOB`, `.sioq-kv` & Shared Zig Modules
+
+### 8.1 v0.8 `sioq_tier_t` Additions (Arithmetic-Only Definitions)
+
+| Tier ID | Constant | Effective bpw | Arithmetic Definition |
+| ---: | :--- | ---: | :--- |
+| `23` | `SIOQ_TIER_HINT6_G128` | `6.000–6.125` | `FWHT-128` + `4+2` split-plane `u6 ∈ [1..63]` (`(u6 << 2) ^ 0x80` -> signed `int8 ∈ [-124..+124]`, step `4`, exact zero at `u6 = 32`) + `FP16` per-row (`SIOQ_SCALE_ROW_FP16_HINT`) or per-128-block (`SIOQ_SCALE_G128_FP16_HINT`) scale. |
+| `24` | `SIOQ_TIER_HINT4_G16` | `4.375` | `FWHT-128` + symmetric `int4 ∈ [-7..+7]` (`4.000 bpw`) + per-16 4-bit sub-scale (`0.250 bpw`: linear `U4` `m ∈ {1..16}` via `SIOQ_SCALE_G128_U4_SUB16` or 4-bit log2/E2M1 via `SIOQ_SCALE_G128_LOG4_SUB16`) + `FP16` per-128 or per-row super-scale (`0.125 bpw`, `w_i8 ∈ [-112..+112]`). |
+| `25` | `SIOQ_TIER_AUX_BLOB` | — | Non-weight page-aligned auxiliary payload (`reserved[8] = subtype`: `1 = SIOQ_AUX_SUBTYPE_DRAFT_VOCAB_MAP` [`SIOQ_AUX_DRAFT_VOCAB_MAP`], `2 = SIOQ_AUX_SUBTYPE_PLE_TABLE` [`SIOQ_AUX_PLE_TABLE`]; `reserved[9] = version`; `reserved[10] bit0 = required`; own `payload_crc32`). |
+
+*Note on `HINT8` / `INT8` direct-to-tensor-core paths:* 8-bit direct-to-INT8 rotated weights (`HINT8`) map directly onto `SIOQ_TIER_A8_PREFILL` (`17`, `SIOQ_ACT_INT8_ROT` + `SIOQ_ROT_FWHT128_2D_SIGNS`) and `SIOQ_TIER_TRELLIS_SYAV_INT8` (`18`), while `HINT6_G128` (`23`) and `HINT4_G16` (`24`) extend uninterrupted `int8 × int8 -> int32` Hadamard execution down to `6.0` and `4.375 bpw`. Offline gate tool `tools/sioq_hint_eval.py` evaluates `HINT6`/`HINT4` SQNR, MSE, and FP64 logit KL against `Q6_g64`/`Q4_g64`/`NVFP4` before any checkpoint repack.
+
+### 8.2 Fixed Activation Mode & Fail-Closed Compatibility Rules
+1. **Fixed `act_mode` Contract:** Every `HINT6` / `HINT4` tensor MUST declare `act_mode = SIOQ_ACT_INT8_ROT` and execute with that fixed activation quantization uniformly across all batch sizes `M` (preserving `c=1 == c=4`, `resumed == fresh`, and `plain == drafted` exactness).
+2. **Fail-Closed Validation:** Readers MUST reject unknown `tier > SIOQ_TIER_MAX` (and v0.7 readers MUST reject `tier >= 23`). For `SIOQ_TIER_AUX_BLOB`, readers MUST fail closed (`SIOQ_ERR_UNSUPPORTED`) on any unknown subtype with `required = 1`, and safely skip unknown subtypes with `required = 0`. Weight tensor walkers MUST skip `tier == 25`.
+
+### 8.3 Decoupled Ephemeral `.sioq-kv` (`"SIOQKV01"`) Async NVMe Prefix Cache Format
+Strictly separate from immutable `.sioq` weight files (`include/sioq_kv_cache.h`, `src/core/sioq_kv_cache.c`, `zig/siokv_cache.zig`):
+- **Header:** `4,096 B` (`4 KiB`) aligned fixed header starting with magic `"SIOQKV01"` (`0x3130564B514F4953` LE) and header `CRC32C`.
+- **Integrity Binding Key:** Refuses load (`SIOQ_ERR_KEY_MISMATCH`) unless all five fields match: `(target_weights_sha256[32], kv_profile_crc32c, engine_kv_abi_hash[32], tokenizer_template_hash[32], prefix_xxh3_128[16])`.
+- **Per-Stripe Integrity & Async I/O:** Payload is divided into `256 KiB` stripes, each covered by an independent `CRC32C` stored in the stripe CRC table — verified with hardware CRC32C (`ARMv8.2 crc32cx` / `x86 SSE4.2`) overlapped with async NVMe `io_uring` + `O_DIRECT` (Linux) or multi-threaded GCD `pread` + GPU DMA blit (macOS).
+- **FP4 Side-Contiguous Layout:** Supports token-major side-contiguous FP4 KV + per-16 E4M3 scale layout (`SIOQ_KV_LAYOUT_SIDE_CONTIG_FP4`).
+- **Security & Disk Quota:** Written atomically (`*.part -> rename`) with `0600` owner-only permissions and bounded by a scan-resistant ARC (`T1`/`T2` + `B1`/`B2`) / LRU quota manager.
+
+### 8.4 Shared Reference Zig Runtime Modules (`zig/`)
+To eliminate duplicated binary parsers and caching logic across serving backends, SiOQ v0.8.1 ships three standalone, zero-dependency Zig reference modules verified by `zig test`:
+- **`zig/sioq_loader.zig`:** Cross-backend binary reader matching `include/sioq_format.h` byte-for-byte, enforcing fail-closed tier/`AUX_BLOB` validation, header/payload `CRC32C`, `drafter_target_sha256` pairing, and per-ABI memory policy (`16 KiB` Metal `newBufferWithBytesNoCopy`, `4 KiB` HIP `hipHostRegisterMapped`, `64 MiB`-chunked CUDA `mmap -> cudaMalloc + MADV_DONTNEED`).
+- **`zig/siokv_cache.zig`:** Wire-compatible `"SIOQKV01"` reader/writer implementing the 5-part binding key, `256 KiB` stripe `CRC32C`, `0600` atomic writes, and ARC (`T1`/`T2` + `B1`/`B2`) eviction tracker.
+- **`zig/sam_lookup.zig`:** Fixed-arena `O(1)` amortized Suffix Automaton (`SamLookup`) speculative draft matcher (`< 5 µs` lookup up to `131K+` context, zero hot-path allocations, zero GPU DRAM traffic).

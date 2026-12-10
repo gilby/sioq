@@ -46,6 +46,8 @@ class SkuSpec:
     bw_trellis3_16r_gbs: float
     bw_trellis2_16r_gbs: float
     ane_prompt_mlp_opt_in: bool = False
+    layout_abi: str = "nax"
+    payload_align_bytes: int = 16384
 
     @property
     def max_buffer_gib(self) -> float:
@@ -126,6 +128,44 @@ SKUS: Dict[str, SkuSpec] = {
         bw_trellis4_16r_gbs=895.0,
         bw_trellis3_16r_gbs=845.0,
         bw_trellis2_16r_gbs=695.0,
+    ),
+    "DGX_SPARK_GB10": SkuSpec(
+        name="DGX_SPARK_GB10",
+        gpu_cores=48,
+        bandwidth_gbs=273.0,
+        ram_gib=121.63,
+        wired_limit_gib=99.7,
+        requires_wired_tuning=False,
+        tf_fp4_16r=78.8,
+        tf_trellis3_16r=65.0,
+        tf_trellis2_16r=72.0,
+        tf_int8_p3_16r=80.0,
+        tf_int8_p3_64r_stream=126.7,
+        tf_int8_p3_64r_cached=126.7,
+        bw_trellis4_16r_gbs=235.0,
+        bw_trellis3_16r_gbs=225.0,
+        bw_trellis2_16r_gbs=200.0,
+        layout_abi="sm12x",
+        payload_align_bytes=4096,
+    ),
+    "STRIX_HALO_128": SkuSpec(
+        name="STRIX_HALO_128",
+        gpu_cores=40,
+        bandwidth_gbs=256.0,
+        ram_gib=122.7,
+        wired_limit_gib=110.0,
+        requires_wired_tuning=False,
+        tf_fp4_16r=35.0,
+        tf_trellis3_16r=55.0,
+        tf_trellis2_16r=60.0,
+        tf_int8_p3_16r=59.0,
+        tf_int8_p3_64r_stream=95.0,
+        tf_int8_p3_64r_cached=118.0,
+        bw_trellis4_16r_gbs=225.9,
+        bw_trellis3_16r_gbs=215.0,
+        bw_trellis2_16r_gbs=195.0,
+        layout_abi="gfx115x",
+        payload_align_bytes=4096,
     ),
 }
 
@@ -268,6 +308,69 @@ MODELS: Dict[str, ModelSpec] = {
         base_ultra_expert_row_ms=0.0,
         base_ultra_prefill_tps=7400.0,
         lm_head_bf16_gib=1.55,
+    ),
+    "Flint-1.1": ModelSpec(
+        name="Flint-1.1",
+        is_moe=True,
+        num_moe_layers=47,
+        experts_per_layer=256,
+        active_experts_topk=6,
+        routed_expert_params_b=37.854,
+        mtp_expert_params_b=0.0,
+        non_expert_gib=2.65,
+        non_expert_text_only_gib=2.65,
+        engram_fp8_gib=0.0,
+        engram_e8m0_gib=0.0,
+        kv_type="swa_hybrid",
+        kv_per_128k_seat_gib=3.42,
+        dense_trunk_params_b=1.95,
+        protected_layers=(0, 1, 44, 45, 46),
+        base_ultra_trunk_ms=1.60,
+        base_ultra_expert_row_ms=0.85,
+        base_ultra_prefill_tps=18500.0,
+        lm_head_bf16_gib=0.57,
+    ),
+    "Qwen4-35B-A3B": ModelSpec(
+        name="Qwen4-35B-A3B",
+        is_moe=True,
+        num_moe_layers=40,
+        experts_per_layer=128,
+        active_experts_topk=8,
+        routed_expert_params_b=31.0,
+        mtp_expert_params_b=2.0,
+        non_expert_gib=8.50,
+        non_expert_text_only_gib=7.60,
+        engram_fp8_gib=18.63,
+        engram_e8m0_gib=0.0,
+        kv_type="gdn_qsa_hybrid",
+        kv_per_128k_seat_gib=0.65,
+        dense_trunk_params_b=4.0,
+        protected_layers=(0, 1, 37, 38, 39),
+        base_ultra_trunk_ms=2.20,
+        base_ultra_expert_row_ms=1.10,
+        base_ultra_prefill_tps=15200.0,
+        lm_head_bf16_gib=0.60,
+    ),
+    "Inkling-2-Mini": ModelSpec(
+        name="Inkling-2-Mini",
+        is_moe=True,
+        num_moe_layers=24,
+        experts_per_layer=64,
+        active_experts_topk=6,
+        routed_expert_params_b=18.5,
+        mtp_expert_params_b=1.2,
+        non_expert_gib=5.40,
+        non_expert_text_only_gib=4.80,
+        engram_fp8_gib=0.0,
+        engram_e8m0_gib=0.0,
+        kv_type="swa_global_loop",
+        kv_per_128k_seat_gib=1.80,
+        dense_trunk_params_b=6.7,
+        protected_layers=(0, 1, 20, 21, 22, 23),
+        base_ultra_trunk_ms=2.40,
+        base_ultra_expert_row_ms=0.95,
+        base_ultra_prefill_tps=14000.0,
+        lm_head_bf16_gib=0.50,
     ),
 }
 
@@ -818,6 +921,96 @@ def plan_configuration(
             est_prefill_speedup = 52.9 / 35.0
         else:
             raise ValueError(f"Unsupported profile '{profile}' for {model_name}")
+
+    elif model_name == "Flint-1.1":
+        if profile == "sm12x_nvfp4_e2m3":
+            experts_gib = params_b_to_gib(model.routed_expert_params_b, 4.50)
+            non_expert_gib = params_b_to_gib(model.dense_trunk_params_b, 6.25) + 0.25
+            avg_expert_bpw = 4.50
+            mix = [(1.0, 4.00, "L0_MXFP4")]
+            layer_allocs = build_heatalloc_layers(model, mix)
+            kv_ref_gib = 4.0 * model.kv_per_128k_seat_gib
+            kv_note = "sm12x: NVFP4 experts + FP6 E2M3 (6.25 bpw) trunk/lm_head + Flint-DFlash2; 256K SWA-513 ring"
+            est_prefill_speedup = 1.68
+        elif profile in ("gfx115x_q4_q6", "nax_q4_q6"):
+            experts_gib = params_b_to_gib(model.routed_expert_params_b, 4.50)
+            non_expert_gib = params_b_to_gib(model.dense_trunk_params_b, 6.50) + 0.35
+            avg_expert_bpw = 4.50
+            mix = [(1.0, 4.00, "L0_MXFP4")]
+            layer_allocs = build_heatalloc_layers(model, mix)
+            kv_ref_gib = 4.0 * model.kv_per_128k_seat_gib
+            kv_note = "gfx115x/nax: AFFINE_Q4_G64 (4.50 bpw) experts + AFFINE_Q6_G64 (6.50 bpw) trunk/lm_head; 256K SWA ring"
+            est_prefill_speedup = 1.45
+        elif profile == "core_300":
+            experts_gib = params_b_to_gib(model.routed_expert_params_b, RATES[3.00].effective_bpw)
+            non_expert_gib = params_b_to_gib(model.dense_trunk_params_b, 6.50) + 0.30
+            avg_expert_bpw = 3.001
+            mix = [(1.0, 3.00, "P1_RING128")]
+            layer_allocs = build_heatalloc_layers(model, mix)
+            kv_ref_gib = 4.0 * model.kv_per_128k_seat_gib
+            kv_note = "SyAv t3 (3.00 bpw) direct-INT8 experts + Q6_g64 trunk/lm_head"
+            est_prefill_speedup = 1.50
+        else:
+            raise ValueError(f"Unsupported profile '{profile}' for {model_name}")
+
+    elif model_name == "Qwen4-35B-A3B":
+        ple_gib = 10.50  # Q4/Q8 packedrow PLE table (20B n-gram table)
+        if engram_in_ram is None:
+            engram_in_ram = (sku.wired_limit_gib >= 95.0)
+        if engram_in_ram:
+            engram_ram_gib = ple_gib
+            engram_nvme_gib = 0.0
+        else:
+            engram_ram_gib = 0.0
+            engram_nvme_gib = ple_gib
+        if profile == "sm12x_nvfp4_e2m3":
+            experts_gib = params_b_to_gib(model.routed_expert_params_b, 4.50)
+            mtp_gib = params_b_to_gib(model.mtp_expert_params_b, 8.25)
+            non_expert_gib = 5.60  # E2M3/FP8 GDN + QSA + HC + vision + lm_head
+            avg_expert_bpw = 4.50
+            mix = [(1.0, 4.00, "L0_MXFP4")]
+            layer_allocs = build_heatalloc_layers(model, mix)
+            kv_ref_gib = 8.0 * model.kv_per_128k_seat_gib
+            kv_note = "sm12x: NVFP4 experts + E2M3/FP8 GDN/QSA/HC + Q8 MTP + packedrow PLE; 1M ctx GDN+QSA"
+            est_prefill_speedup = 1.62
+        elif profile in ("gfx115x_q4_q6", "nax_q4_q6"):
+            experts_gib = params_b_to_gib(model.routed_expert_params_b, 4.50)
+            mtp_gib = params_b_to_gib(model.mtp_expert_params_b, 8.50)
+            non_expert_gib = 6.20  # Q6_g64/Q8 GDN + QSA + HC + vision + lm_head
+            avg_expert_bpw = 4.50
+            mix = [(1.0, 4.00, "L0_MXFP4")]
+            layer_allocs = build_heatalloc_layers(model, mix)
+            kv_ref_gib = 8.0 * model.kv_per_128k_seat_gib
+            kv_note = "gfx115x/nax: AFFINE_Q4_G64 experts + Q6_g64 GDN/QSA/HC + Q8 MTP + MADV_RANDOM PLE"
+            est_prefill_speedup = 1.48
+        elif profile == "core_300":
+            experts_gib = params_b_to_gib(model.routed_expert_params_b, RATES[3.00].effective_bpw)
+            mtp_gib = params_b_to_gib(model.mtp_expert_params_b, 8.25)
+            non_expert_gib = 6.00
+            avg_expert_bpw = 3.001
+            mix = [(1.0, 3.00, "P1_RING128")]
+            layer_allocs = build_heatalloc_layers(model, mix)
+            kv_ref_gib = 8.0 * model.kv_per_128k_seat_gib
+            kv_note = "SyAv t3 (3.00 bpw) direct-INT8 experts + Q6_g64 GDN/QSA + Q8 MTP"
+            est_prefill_speedup = 1.52
+        else:
+            raise ValueError(f"Unsupported profile '{profile}' for {model_name}")
+
+    elif model_name == "Inkling-2-Mini":
+        if profile in ("nax_l0_q6", "sm12x_nvfp4_e2m3", "gfx115x_q4_q6"):
+            # Preserves official L0-19 NVFP4 + L20-23 MXFP8 lossless experts (~10.4 GiB)
+            # + packs BF16 dense trunk & lm_head to Q6_g64 / E2M3 (~3.05 GiB) + DSpark MTP (~0.65 GiB)
+            experts_gib = params_b_to_gib(model.routed_expert_params_b, 4.85)
+            mtp_gib = params_b_to_gib(model.mtp_expert_params_b, 4.50)
+            non_expert_gib = params_b_to_gib(model.dense_trunk_params_b, 6.50) if profile != "sm12x_nvfp4_e2m3" else params_b_to_gib(model.dense_trunk_params_b, 6.25)
+            avg_expert_bpw = 4.85
+            mix = [(1.0, 4.00, "L0_MXFP4")]
+            layer_allocs = build_heatalloc_layers(model, mix)
+            kv_ref_gib = 2.0 * model.kv_per_128k_seat_gib
+            kv_note = "12x3 looped: lossless NVFP4/MXFP8 experts + Q6_g64/E2M3 trunk (~14 GiB); unlocks 64K ctx on 64 GiB M5 Pro"
+            est_prefill_speedup = 1.55
+        else:
+            raise ValueError(f"Unsupported profile '{profile}' for {model_name}")
     else:
         raise ValueError(f"Unknown model: {model_name}")
 
@@ -1176,18 +1369,23 @@ def allocate_histogram_expert_tiers(
 # =============================================================================
 
 CANONICAL_PLANS: List[Tuple[str, str, str, Optional[bool]]] = [
-    ("GLM-5.3-Flash",       "M5_ULTRA_256", "core_300",            None),
-    ("GLM-5.3-Flash",       "M5_MAX_128",   "ram_fit",             None),
-    ("DeepSeek-V4.1-Flash", "M5_ULTRA_512", "L0",                  True),
-    ("DeepSeek-V4.1-Flash", "M5_ULTRA_512", "l0_v6",               False),
-    ("DeepSeek-V4.1-Flash", "M5_ULTRA_512", "max_tps_c_v6",        False),
-    ("DeepSeek-V4.1-Flash", "M5_ULTRA_256", "mixed_3tier_v6",      False),
-    ("DeepSeek-V4.1-Flash", "M5_ULTRA_256", "mixed_4tier_v6",      False),
-    ("DeepSeek-V4.1-Flash", "M5_ULTRA_256", "core_300",            False),
-    ("DeepSeek-V4.1-Flash", "M5_ULTRA_256", "core_325",            False),
-    ("DeepSeek-V4.1-Flash", "M5_ULTRA_256", "heatalloc_max_cache", False),
-    ("Qwen3.8-27B",         "M5_PRO_64",    "dense_350_p3",        None),
-    ("Qwen3.8-27B",         "M5_ULTRA_256", "dense_350_p3",        None),
+    ("GLM-5.3-Flash",       "M5_ULTRA_256",   "core_300",            None),
+    ("GLM-5.3-Flash",       "M5_MAX_128",     "ram_fit",             None),
+    ("DeepSeek-V4.1-Flash", "M5_ULTRA_512",   "L0",                  True),
+    ("DeepSeek-V4.1-Flash", "M5_ULTRA_512",   "l0_v6",               False),
+    ("DeepSeek-V4.1-Flash", "M5_ULTRA_512",   "max_tps_c_v6",        False),
+    ("DeepSeek-V4.1-Flash", "M5_ULTRA_256",   "mixed_3tier_v6",      False),
+    ("DeepSeek-V4.1-Flash", "M5_ULTRA_256",   "mixed_4tier_v6",      False),
+    ("DeepSeek-V4.1-Flash", "M5_ULTRA_256",   "core_300",            False),
+    ("DeepSeek-V4.1-Flash", "M5_ULTRA_256",   "core_325",            False),
+    ("DeepSeek-V4.1-Flash", "M5_ULTRA_256",   "heatalloc_max_cache", False),
+    ("Qwen3.8-27B",         "M5_PRO_64",      "dense_350_p3",        None),
+    ("Qwen3.8-27B",         "M5_ULTRA_256",   "dense_350_p3",        None),
+    ("Flint-1.1",           "DGX_SPARK_GB10", "sm12x_nvfp4_e2m3",    None),
+    ("Flint-1.1",           "STRIX_HALO_128", "gfx115x_q4_q6",       None),
+    ("Qwen4-35B-A3B",       "DGX_SPARK_GB10", "sm12x_nvfp4_e2m3",    True),
+    ("Qwen4-35B-A3B",       "STRIX_HALO_128", "gfx115x_q4_q6",       False),
+    ("Inkling-2-Mini",      "M5_PRO_64",      "nax_l0_q6",           None),
 ]
 
 
@@ -1201,7 +1399,7 @@ def run_all_plans() -> List[PlanResult]:
 def format_report(plans: List[PlanResult], drafter_plans: List[DrafterPlan]) -> str:
     lines: List[str] = []
     lines.append("=" * 124)
-    lines.append("SIOQ v0.6 RESIDENCY, SHARDING & CONCURRENCY-FIRST FLEET SPEEDUP PLANNER")
+    lines.append("SIOQ v0.7 RESIDENCY, SHARDING & CONCURRENCY-FIRST FLEET SPEEDUP PLANNER")
     lines.append("=" * 124)
     header = (
         f"{'Plan (Model / SKU / Profile)':<56} "
@@ -1267,16 +1465,17 @@ def format_report(plans: List[PlanResult], drafter_plans: List[DrafterPlan]) -> 
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="SIOQ v0.6 ILP Residency Planner, Histogram Mixed-Tier Allocator & Drafter Optimizer"
+        description="SIOQ v0.7 ILP Residency Planner, Histogram Mixed-Tier Allocator & Drafter Optimizer"
     )
     parser.add_argument("--all", action="store_true", help="Print full verified residency & speed table")
     parser.add_argument("--model", choices=sorted(MODELS.keys()), help="Target model")
-    parser.add_argument("--sku", choices=sorted(SKUS.keys()), help="Target Apple M5 SKU")
+    parser.add_argument("--sku", choices=sorted(SKUS.keys()), help="Target silicon SKU")
     parser.add_argument(
         "--profile",
         choices=[
             "L0", "l0_v6", "mixed_3tier_v6", "mixed_4tier_v6", "max_tps_c_v6",
             "core_300", "core_325", "ram_fit", "heatalloc_max_cache", "dense_350_p3",
+            "sm12x_nvfp4_e2m3", "gfx115x_q4_q6", "nax_q4_q6", "nax_l0_q6",
         ],
         help="SIOQ profile",
     )

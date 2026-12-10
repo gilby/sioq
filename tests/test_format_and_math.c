@@ -685,6 +685,7 @@ static void test_v6_features_and_v5_compat(void) {
     sioq_writer_t *w6 = NULL;
     CHECK(sioq_writer_open(dir_v6, SIOQ_PROFILE_P1_MIXED_V6, 1ULL << 20, &w6) == SIOQ_OK,
           "v0.6 writer open failed");
+    CHECK(sioq_writer_set_version(w6, SIOQ_VERSION_MAJOR_V6) == SIOQ_OK, "set_version(6) failed");
     const uint32_t v6_flags = SIOQ_HDR_FLAG_I8_HEAD | SIOQ_HDR_FLAG_DRAFT_FP4 |
                               SIOQ_HDR_FLAG_PAIR_MAJOR | SIOQ_HDR_FLAG_SUBNORMAL_4096_FOLD;
     CHECK(sioq_writer_set_flags(w6, v6_flags) == SIOQ_OK, "set_flags failed");
@@ -760,7 +761,7 @@ static void test_v6_features_and_v5_compat(void) {
 }
 
 static void test_v61_rowblk_and_tp_sharding(void) {
-    CHECK(SIOQ_VERSION_MINOR >= 1u, "expected v0.6.1+ version minor");
+    CHECK(SIOQ_VERSION_MAJOR >= SIOQ_VERSION_MAJOR_V6, "expected v0.6.1+ version");
     CHECK(SIOQ_STATE_BITS_DEFAULT_V61 == 16u, "expected 16-bit default state for v0.6.1");
 
     /* 1. Per-128-row-block mixed rate container (TFQ5-style): N=512 (4 rowblks), K=256 (2 g128) */
@@ -803,8 +804,8 @@ static void test_v61_rowblk_and_tp_sharding(void) {
     sioq_reader_t *r = NULL;
     CHECK(sioq_reader_open(dir_v61, &r) == SIOQ_OK, "v61 reader open");
     if (r) {
-        CHECK(sioq_reader_version_major(r) == 6u && sioq_reader_version_minor(r) == SIOQ_VERSION_MINOR,
-              "expected v6.%u", SIOQ_VERSION_MINOR);
+        CHECK(sioq_reader_version_major(r) == SIOQ_VERSION_MAJOR && sioq_reader_version_minor(r) == SIOQ_VERSION_MINOR,
+              "expected v0.%u.%u", SIOQ_VERSION_MAJOR, SIOQ_VERSION_MINOR);
         CHECK(sioq_reader_verify_all(r) == SIOQ_OK, "v61 crc verify");
         sioq_reader_close(r);
     }
@@ -1002,7 +1003,7 @@ static void test_v62_companions_and_l0_hot_cluster(void) {
 
     sioq_reader_t *r = NULL;
     CHECK(sioq_reader_open(dir_v62, &r) == SIOQ_OK, "v0.6.2 reader_open failed");
-    CHECK(sioq_reader_version_major(r) == 6u && sioq_reader_version_minor(r) == SIOQ_VERSION_MINOR,
+    CHECK(sioq_reader_version_major(r) == SIOQ_VERSION_MAJOR && sioq_reader_version_minor(r) == SIOQ_VERSION_MINOR,
           "v0.6.2 version mismatch: %u.%u", sioq_reader_version_major(r), sioq_reader_version_minor(r));
     CHECK(sioq_reader_flags(r) == flags_v62, "v0.6.2 flags mismatch");
     uint8_t got_sha[32];
@@ -1032,7 +1033,7 @@ static void test_v62_companions_and_l0_hot_cluster(void) {
 static void test_v63_fitq_direct_int8_trellis(void) {
     CHECK(sizeof(sioq_file_header_t) == 256u, "v0.6.3 file header must remain 256 bytes");
     CHECK(sizeof(sioq_tensor_desc_t) == 256u, "v0.6.3 tensor desc must remain 256 bytes");
-    CHECK(SIOQ_VERSION_MINOR == 3u, "expected SIOQ v0.6.3");
+    CHECK(SIOQ_VERSION_MAJOR >= SIOQ_VERSION_MAJOR_V7, "expected SIOQ v0.7+");
 
     /* 1. Verify all 7 direct-INT8 codes (t2..t6) against normative xorshift32 test vectors */
     uint32_t xw[48];
@@ -1268,6 +1269,133 @@ static void test_v63_fitq_direct_int8_trellis(void) {
     printf("[PASS] SIOQ v0.6.3 (SyAv t2..t3 & Split Q2/Q3 t3p5..t6 direct-INT8, packedrow, wide FWHT-4096, weights_sha256)\n");
 }
 
+static void test_v70_cross_silicon_abi_and_tiers(void) {
+    CHECK(SIOQ_VERSION_MAJOR >= SIOQ_VERSION_MAJOR_V7,
+          "Expected v0.7+, got v0.%u.%u", SIOQ_VERSION_MAJOR, SIOQ_VERSION_MINOR);
+    CHECK(SIOQ_VERSION_MAJOR == SIOQ_VERSION_MAJOR_V8 && SIOQ_VERSION_MINOR == 0u,
+          "Expected v0.8.0, got v0.%u.%u", SIOQ_VERSION_MAJOR, SIOQ_VERSION_MINOR);
+    CHECK(strcmp(SIOQ_VERSION_STR, "0.8.0") == 0, "Expected SIOQ_VERSION_STR == \"0.8.0\"");
+
+    /* 1. Verify sioq_abi_default_align() across all silicon ABIs */
+    CHECK(sioq_abi_default_align(SIOQ_ABI_DEFAULT) == 16384u, "DEFAULT align != 16384");
+    CHECK(sioq_abi_default_align(SIOQ_ABI_APPLE_NAX) == 16384u, "APPLE_NAX align != 16384");
+    CHECK(sioq_abi_default_align(SIOQ_ABI_APPLE_MSIMD) == 16384u, "APPLE_MSIMD align != 16384");
+    CHECK(sioq_abi_default_align(SIOQ_ABI_NV_SM12X) == 4096u, "NV_SM12X align != 4096");
+    CHECK(sioq_abi_default_align(SIOQ_ABI_AMD_GFX115X) == 4096u, "AMD_GFX115X align != 4096");
+    CHECK(sioq_abi_default_align(SIOQ_ABI_NV_SM8X) == 4096u, "NV_SM8X align != 4096");
+    CHECK(sioq_abi_default_align(SIOQ_ABI_NV_SM70) == 4096u, "NV_SM70 align != 4096");
+    CHECK(sioq_abi_default_align(SIOQ_ABI_NV_SM100) == 4096u, "NV_SM100 align != 4096");
+
+    /* 2. Verify tier enum values */
+    CHECK((int)SIOQ_TIER_NATIVE_FP6_E2M3 == 20, "SIOQ_TIER_NATIVE_FP6_E2M3 != 20");
+    CHECK((int)SIOQ_TIER_AFFINE_Q4_G64 == 21, "SIOQ_TIER_AFFINE_Q4_G64 != 21");
+    CHECK((int)SIOQ_TIER_AFFINE_Q6_G64 == 22, "SIOQ_TIER_AFFINE_Q6_G64 != 22");
+
+    /* 3. Round-trip sm12x (4096 B aligned) container with FP6_E2M3 + NVFP4 */
+    char dir_sm12x[256], dir_gfx[256];
+    snprintf(dir_sm12x, sizeof(dir_sm12x), "/tmp/sioq_test_v70_sm12x_%d", (int)getpid());
+    snprintf(dir_gfx, sizeof(dir_gfx), "/tmp/sioq_test_v70_gfx115x_%d", (int)getpid());
+
+    {
+        sioq_writer_t *w = NULL;
+        CHECK(sioq_writer_open(dir_sm12x, SIOQ_PROFILE_L0_LOSSLESS, 4ULL << 20, &w) == SIOQ_OK, "sm12x open");
+        CHECK(sioq_writer_set_layout_abi(w, SIOQ_ABI_NV_SM12X, 0u) == SIOQ_OK, "sm12x set_layout_abi");
+
+        /* FP6 E2M3: 64 x 128 -> codes = 64 * 96 = 6144 B, scales = 64 * 4 = 256 B */
+        uint8_t e2m3_codes[64u * 96u];
+        uint8_t e2m3_scales[64u * 4u];
+        for (size_t i = 0; i < sizeof(e2m3_codes); ++i) e2m3_codes[i] = (uint8_t)((i * 29u + 7u) & 0xFFu);
+        for (size_t i = 0; i < sizeof(e2m3_scales); ++i) e2m3_scales[i] = (uint8_t)(124u + (i & 7u));
+
+        sioq_tensor_desc_t td_e2m3;
+        memset(&td_e2m3, 0, sizeof(td_e2m3));
+        snprintf(td_e2m3.name, sizeof(td_e2m3.name), "layers.0.self_attn.q_proj");
+        td_e2m3.tier = SIOQ_TIER_NATIVE_FP6_E2M3;
+        td_e2m3.act_mode = SIOQ_ACT_BF16;
+        td_e2m3.scale_mode = SIOQ_SCALE_UE8M0_RAW;
+        td_e2m3.rate_q4 = 25u;
+        td_e2m3.rows = 64u;
+        td_e2m3.cols = 128u;
+        td_e2m3.num_experts = 1u;
+        CHECK(sioq_writer_add_tensor(w, &td_e2m3, e2m3_codes, sizeof(e2m3_codes),
+                                     e2m3_scales, sizeof(e2m3_scales), NULL, 0u) == SIOQ_OK,
+              "sm12x add FP6_E2M3");
+        CHECK(sioq_writer_finalize(w) == SIOQ_OK, "sm12x finalize");
+        sioq_writer_close(w);
+
+        sioq_reader_t *r = NULL;
+        CHECK(sioq_reader_open(dir_sm12x, &r) == SIOQ_OK && r != NULL, "sm12x reader open");
+        if (r) {
+            CHECK(sioq_reader_layout_abi(r) == SIOQ_ABI_NV_SM12X, "sm12x ABI mismatch");
+            CHECK(sioq_reader_payload_align(r) == 4096u, "sm12x align != 4096");
+            const void *base = NULL;
+            uint64_t sz = 0ULL;
+            CHECK(sioq_reader_shard_mapping(r, 0u, &base, &sz) == SIOQ_OK && base != NULL && sz >= 4096ULL,
+                  "sm12x shard_mapping failed");
+            const sioq_tensor_desc_t *d = sioq_reader_find_tensor(r, "layers.0.self_attn.q_proj");
+            CHECK(d != NULL && d->tier == SIOQ_TIER_NATIVE_FP6_E2M3 && (d->data_offset % 4096ULL) == 0ULL,
+                  "sm12x FP6_E2M3 descriptor/align mismatch");
+            CHECK(sioq_reader_verify_all(r) == SIOQ_OK, "sm12x CRC verify failed");
+            sioq_reader_close(r);
+        }
+    }
+
+    /* 4. Round-trip gfx115x (4096 B aligned) container with AFFINE_Q4_G64 + AFFINE_Q6_G64 */
+    {
+        sioq_writer_t *w = NULL;
+        CHECK(sioq_writer_open(dir_gfx, SIOQ_PROFILE_L0_LOSSLESS, 4ULL << 20, &w) == SIOQ_OK, "gfx115x open");
+        CHECK(sioq_writer_set_layout_abi(w, SIOQ_ABI_AMD_GFX115X, 0u) == SIOQ_OK, "gfx115x set_layout_abi");
+
+        /* Q4_G64: 64 x 128 -> codes = 64 * 64 = 4096 B, sb = 64 * 2 * 4 = 512 B */
+        uint8_t q4_codes[64u * 64u];
+        uint32_t q4_sb[64u * 2u];
+        memset(q4_codes, 0x73, sizeof(q4_codes));
+        for (size_t i = 0; i < 64u * 2u; ++i) q4_sb[i] = 0xBC003C00u;
+
+        sioq_tensor_desc_t td_q4;
+        memset(&td_q4, 0, sizeof(td_q4));
+        snprintf(td_q4.name, sizeof(td_q4.name), "layers.0.mlp.experts.w1");
+        td_q4.tier = SIOQ_TIER_AFFINE_Q4_G64;
+        td_q4.act_mode = SIOQ_ACT_BF16;
+        td_q4.scale_mode = SIOQ_SCALE_G64_AFFINE_SB16;
+        td_q4.rate_q4 = 18u;
+        td_q4.rows = 64u;
+        td_q4.cols = 128u;
+        td_q4.num_experts = 1u;
+        CHECK(sioq_writer_add_tensor(w, &td_q4, q4_codes, sizeof(q4_codes),
+                                     q4_sb, sizeof(q4_sb), NULL, 0u) == SIOQ_OK,
+              "gfx115x add AFFINE_Q4_G64");
+
+        /* Q6_G64: 64 x 128 -> codes = 64 * 96 = 6144 B, sb = 64 * 2 * 4 = 512 B */
+        uint8_t q6_codes[64u * 96u];
+        memset(q6_codes, 0x5A, sizeof(q6_codes));
+        sioq_tensor_desc_t td_q6 = td_q4;
+        snprintf(td_q6.name, sizeof(td_q6.name), "lm_head.weight");
+        td_q6.tier = SIOQ_TIER_AFFINE_Q6_G64;
+        td_q6.rate_q4 = 26u;
+        CHECK(sioq_writer_add_tensor(w, &td_q6, q6_codes, sizeof(q6_codes),
+                                     q4_sb, sizeof(q4_sb), NULL, 0u) == SIOQ_OK,
+              "gfx115x add AFFINE_Q6_G64");
+
+        CHECK(sioq_writer_finalize(w) == SIOQ_OK, "gfx115x finalize");
+        sioq_writer_close(w);
+
+        sioq_reader_t *r = NULL;
+        CHECK(sioq_reader_open(dir_gfx, &r) == SIOQ_OK && r != NULL, "gfx115x reader open");
+        if (r) {
+            CHECK(sioq_reader_layout_abi(r) == SIOQ_ABI_AMD_GFX115X, "gfx115x ABI mismatch");
+            CHECK(sioq_reader_payload_align(r) == 4096u, "gfx115x align != 4096");
+            CHECK(sioq_reader_verify_all(r) == SIOQ_OK, "gfx115x CRC verify failed");
+            sioq_reader_close(r);
+        }
+    }
+
+    char cmd[640];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s %s", dir_sm12x, dir_gfx);
+    (void)system(cmd);
+    printf("[PASS] SIOQ v0.7.0 (sioq_abi_default_align, sm12x/gfx115x 4KiB zero-copy, FP6_E2M3, AFFINE_Q4/Q6_G64)\n");
+}
+
 int main(void) {
     printf("=== SIOQ Format & Core Math Unit Tests ===\n");
     test_crc32c_and_rates();
@@ -1279,6 +1407,7 @@ int main(void) {
     test_v61_rowblk_and_tp_sharding();
     test_v62_companions_and_l0_hot_cluster();
     test_v63_fitq_direct_int8_trellis();
+    test_v70_cross_silicon_abi_and_tiers();
 
     if (g_failures > 0) {
         fprintf(stderr, "FAILED with %d errors\n", g_failures);

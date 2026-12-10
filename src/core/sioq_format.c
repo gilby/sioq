@@ -15,6 +15,7 @@ _Static_assert(sizeof(sioq_file_header_t) == 256u, "sioq_file_header_t must be 2
 _Static_assert(sizeof(sioq_tensor_desc_t) == 256u, "sioq_tensor_desc_t must be 256 bytes");
 _Static_assert(sizeof(sioq_expert_tier_entry_t) == 32u, "sioq_expert_tier_entry_t must be 32 bytes");
 _Static_assert(sizeof(sioq_rowblk_rate_entry_t) == 16u, "sioq_rowblk_rate_entry_t must be 16 bytes");
+_Static_assert(sizeof(sioq_kv_profile_t) == 16u, "sioq_kv_profile_t must be 16 bytes");
 
 /* =========================================================================
  * CRC32C (Castagnoli, reflected polynomial 0x82F63B78)
@@ -94,8 +95,31 @@ static bool is_valid_profile(uint32_t p) {
     return p <= (uint32_t)SIOQ_PROFILE_C_MAX_TPS;
 }
 
-static bool is_page_aligned(uint64_t off) {
-    return (off & (SIOQ_PAGE_ALIGN - 1ULL)) == 0ULL;
+static bool is_valid_layout_abi(uint32_t abi) {
+    return abi <= (uint32_t)SIOQ_ABI_NV_SM100;
+}
+
+static bool is_valid_align(uint32_t align) {
+    return align == 64u || align == 4096u || align == 16384u;
+}
+
+static bool is_aligned_to(uint64_t off, uint64_t align) {
+    return align <= 1ULL ? true : ((off & (align - 1ULL)) == 0ULL);
+}
+
+static void default_tile_for_abi(sioq_layout_abi_t abi,
+                                 uint16_t *tm, uint16_t *tn, uint16_t *tk) {
+    switch (abi) {
+        case SIOQ_ABI_APPLE_MSIMD: *tm = 8u;   *tn = 8u;   *tk = 32u; break;
+        case SIOQ_ABI_NV_SM12X:    *tm = 16u;  *tn = 8u;   *tk = 64u; break;
+        case SIOQ_ABI_AMD_GFX115X: *tm = 16u;  *tn = 16u;  *tk = 16u; break;
+        case SIOQ_ABI_NV_SM8X:     *tm = 16u;  *tn = 8u;   *tk = 16u; break;
+        case SIOQ_ABI_NV_SM70:     *tm = 8u;   *tn = 8u;   *tk = 4u;  break;
+        case SIOQ_ABI_NV_SM100:    *tm = 128u; *tn = 128u; *tk = 64u; break;
+        case SIOQ_ABI_DEFAULT:
+        case SIOQ_ABI_APPLE_NAX:
+        default:                   *tm = 8u;   *tn = 8u;   *tk = 64u; break;
+    }
 }
 
 static sioq_status_t format_shard_path(const char *dir_path, uint32_t shard_idx,
@@ -156,9 +180,17 @@ struct sioq_writer {
     sioq_profile_t      profile;
     uint16_t            version_major;
     uint32_t            extra_flags;
+    sioq_layout_abi_t   layout_abi;
+    uint32_t            payload_align_bytes;
+    uint16_t            tile_m;
+    uint16_t            tile_n;
+    uint16_t            tile_k;
+    uint16_t            abi_flags;
     uint8_t             source_sha256[32];
     uint8_t             weights_sha256[32];
     uint8_t             drafter_target_sha256[32];
+    bool                has_kv_profile;
+    sioq_kv_profile_t   kv_profile;
     uint64_t            max_shard_bytes;
     uint32_t            shard_count;
     sioq_writer_shard_t shards[SIOQ_MAX_SHARDS];
@@ -167,6 +199,10 @@ struct sioq_writer {
     uint32_t            tensor_cap;
     bool                finalized;
 };
+
+static uint64_t writer_payload_start(const sioq_writer_t *w) {
+    return sioq_align_up((uint64_t)sizeof(sioq_file_header_t), (uint64_t)w->payload_align_bytes);
+}
 
 static sioq_status_t writer_open_next_shard(sioq_writer_t *w) {
     if (w->shard_count >= SIOQ_MAX_SHARDS) {
@@ -182,15 +218,16 @@ static sioq_status_t writer_open_next_shard(sioq_writer_t *w) {
         return SIOQ_ERR_IO;
     }
 
-    /* Reserve [0 .. SIOQ_PAGE_ALIGN) for header + page alignment padding */
-    st = write_zeros_at(fd, 0ULL, SIOQ_PAGE_ALIGN);
+    /* Reserve [0 .. payload_start) for header + page alignment padding */
+    const uint64_t pstart = writer_payload_start(w);
+    st = write_zeros_at(fd, 0ULL, pstart);
     if (st != SIOQ_OK) {
         close(fd);
         return st;
     }
 
     w->shards[idx].fd = fd;
-    w->shards[idx].pos = SIOQ_PAGE_ALIGN;
+    w->shards[idx].pos = pstart;
     w->shards[idx].payload_bytes = 0ULL;
     w->shard_count = idx + 1u;
     return SIOQ_OK;
@@ -243,8 +280,12 @@ sioq_status_t sioq_writer_open(const char *dir_path,
     memcpy(w->dir_path, dir_path, dir_len + 1u);
 
     w->profile = profile;
-    w->version_major = SIOQ_VERSION_MAJOR_V6;
+    w->version_major = SIOQ_VERSION_MAJOR;
     w->extra_flags = 0u;
+    w->layout_abi = SIOQ_ABI_DEFAULT;
+    w->payload_align_bytes = sioq_abi_default_align(SIOQ_ABI_DEFAULT);
+    default_tile_for_abi(SIOQ_ABI_DEFAULT, &w->tile_m, &w->tile_n, &w->tile_k);
+    w->abi_flags = 0u;
     w->max_shard_bytes = max_shard_bytes;
 
     sioq_status_t st = writer_open_next_shard(w);
@@ -301,16 +342,86 @@ sioq_status_t sioq_writer_set_drafter_target_sha256(sioq_writer_t *w, const uint
     return SIOQ_OK;
 }
 
+sioq_status_t sioq_writer_set_kv_profile(sioq_writer_t *w, const sioq_kv_profile_t *profile) {
+    if (!w || w->finalized) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (!profile) {
+        w->has_kv_profile = false;
+        memset(&w->kv_profile, 0, sizeof(w->kv_profile));
+        return SIOQ_OK;
+    }
+    if (profile->global_k_fmt > (uint8_t)SIOQ_KV_FMT_Q4_G32 ||
+        profile->global_v_fmt > (uint8_t)SIOQ_KV_FMT_Q4_G32 ||
+        profile->swa_kv_fmt > (uint8_t)SIOQ_KV_FMT_Q4_G32) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    sioq_kv_profile_t p = *profile;
+    p.profile_crc32c = sioq_kv_profile_compute_crc(&p);
+    w->kv_profile = p;
+    w->has_kv_profile = true;
+    return SIOQ_OK;
+}
+
 sioq_status_t sioq_writer_set_version(sioq_writer_t *w, uint16_t version_major) {
     if (!w || w->finalized ||
-        (version_major != SIOQ_VERSION_MAJOR_V5 && version_major != SIOQ_VERSION_MAJOR_V6)) {
+        (version_major != SIOQ_VERSION_MAJOR_V5 &&
+         version_major != SIOQ_VERSION_MAJOR_V6 &&
+         version_major != SIOQ_VERSION_MAJOR_V7 &&
+         version_major != SIOQ_VERSION_MAJOR_V8)) {
         return SIOQ_ERR_INVALID_ARG;
     }
     w->version_major = version_major;
     return SIOQ_OK;
 }
 
+sioq_status_t sioq_writer_set_layout_abi(sioq_writer_t *w,
+                                         sioq_layout_abi_t layout_abi,
+                                         uint32_t payload_align_bytes) {
+    if (!w || w->finalized || w->tensor_count > 0u || !is_valid_layout_abi((uint32_t)layout_abi)) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    uint32_t align = (payload_align_bytes == 0u)
+                         ? sioq_abi_default_align(layout_abi)
+                         : payload_align_bytes;
+    if (!is_valid_align(align)) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    w->layout_abi = layout_abi;
+    w->payload_align_bytes = align;
+    default_tile_for_abi(layout_abi, &w->tile_m, &w->tile_n, &w->tile_k);
+
+    /* Adjust shard 0 initial reserved header padding to match new payload_start */
+    if (w->shard_count == 1u && w->shards[0].fd >= 0) {
+        const uint64_t pstart = writer_payload_start(w);
+        if (ftruncate(w->shards[0].fd, (off_t)pstart) != 0) {
+            return SIOQ_ERR_IO;
+        }
+        sioq_status_t st = write_zeros_at(w->shards[0].fd, 0ULL, pstart);
+        if (st != SIOQ_OK) return st;
+        w->shards[0].pos = pstart;
+        w->shards[0].payload_bytes = 0ULL;
+    }
+    return SIOQ_OK;
+}
+
+sioq_status_t sioq_writer_set_tile_geometry(sioq_writer_t *w,
+                                            uint16_t tile_m,
+                                            uint16_t tile_n,
+                                            uint16_t tile_k,
+                                            uint16_t abi_flags) {
+    if (!w || w->finalized) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    w->tile_m = tile_m;
+    w->tile_n = tile_n;
+    w->tile_k = tile_k;
+    w->abi_flags = abi_flags;
+    return SIOQ_OK;
+}
+
 static void compute_tensor_layout(uint64_t start_pos,
+                                  uint64_t align_bytes,
                                   size_t data_bytes,
                                   size_t scale_bytes,
                                   size_t aux_bytes,
@@ -324,17 +435,17 @@ static void compute_tensor_layout(uint64_t start_pos,
     uint64_t a_off = 0ULL;
 
     if (data_bytes > 0u) {
-        pos = sioq_align_up(pos, SIOQ_PAGE_ALIGN);
+        pos = sioq_align_up(pos, align_bytes);
         d_off = pos;
         pos += (uint64_t)data_bytes;
     }
     if (scale_bytes > 0u) {
-        pos = sioq_align_up(pos, SIOQ_PAGE_ALIGN);
+        pos = sioq_align_up(pos, align_bytes);
         s_off = pos;
         pos += (uint64_t)scale_bytes;
     }
     if (aux_bytes > 0u) {
-        pos = sioq_align_up(pos, SIOQ_PAGE_ALIGN);
+        pos = sioq_align_up(pos, align_bytes);
         a_off = pos;
         pos += (uint64_t)aux_bytes;
     }
@@ -359,8 +470,13 @@ sioq_status_t sioq_writer_add_tensor(sioq_writer_t *w,
         return SIOQ_ERR_INVALID_ARG;
     }
 
-    /* Enforce exact int32 accumulation K-limit guard on P3 uniform-4b INT8 */
-    if (desc_template->tier == (uint32_t)SIOQ_TIER_UNIFORM4_INT8_P3 &&
+    /* Reject unknown tiers on write; enforce exact int32 accumulation K-limit guard on INT8 tiers */
+    if (desc_template->tier > SIOQ_TIER_MAX) {
+        return SIOQ_ERR_UNSUPPORTED;
+    }
+    if ((desc_template->tier == (uint32_t)SIOQ_TIER_UNIFORM4_INT8_P3 ||
+         desc_template->tier == (uint32_t)SIOQ_TIER_HINT6_G128 ||
+         desc_template->tier == (uint32_t)SIOQ_TIER_HINT4_G16) &&
         desc_template->cols > SIOQ_INT8_K_MAX) {
         return SIOQ_ERR_OVERFLOW;
     }
@@ -378,16 +494,18 @@ sioq_status_t sioq_writer_add_tensor(sioq_writer_t *w,
     }
 
     uint32_t cur = w->shard_count - 1u;
+    const uint64_t align_b = (uint64_t)w->payload_align_bytes;
+    const uint64_t pstart = writer_payload_start(w);
     uint64_t data_off = 0ULL, scale_off = 0ULL, aux_off = 0ULL, end_pos = 0ULL;
-    compute_tensor_layout(w->shards[cur].pos, data_bytes, scale_bytes, aux_bytes,
+    compute_tensor_layout(w->shards[cur].pos, align_b, data_bytes, scale_bytes, aux_bytes,
                           &data_off, &scale_off, &aux_off, &end_pos);
 
     /* Roll over to a new shard if current shard already holds data and this tensor exceeds cap */
-    if (w->shards[cur].pos > SIOQ_PAGE_ALIGN && end_pos > w->max_shard_bytes) {
+    if (w->shards[cur].pos > pstart && end_pos > w->max_shard_bytes) {
         sioq_status_t st = writer_open_next_shard(w);
         if (st != SIOQ_OK) return st;
         cur = w->shard_count - 1u;
-        compute_tensor_layout(w->shards[cur].pos, data_bytes, scale_bytes, aux_bytes,
+        compute_tensor_layout(w->shards[cur].pos, align_b, data_bytes, scale_bytes, aux_bytes,
                               &data_off, &scale_off, &aux_off, &end_pos);
     }
 
@@ -439,15 +557,17 @@ sioq_status_t sioq_writer_add_tensor(sioq_writer_t *w,
     desc.aux_offset = aux_off;
     desc.aux_bytes = (uint64_t)aux_bytes;
     desc.payload_crc32 = crc;
-    /* Preserve reserved[0] (tensor_flags) and v6.3 reserved[1..7] (rot_in/out_log2, u8_code_id, cb_unit) */
-    uint8_t keep_meta[8];
-    memcpy(keep_meta, desc.reserved, sizeof(keep_meta));
+    /* Preserve reserved[0] (tensor_flags) and v6.3 reserved[1..7] (rot_in/out_log2, u8_code_id, cb_unit).
+     * For SIOQ_TIER_AUX_BLOB (v0.8.0), also preserve reserved[8..10] (aux_subtype, aux_version, aux_flags). */
+    uint8_t keep_meta[11];
+    const size_t keep_len = (desc.tier == (uint32_t)SIOQ_TIER_AUX_BLOB) ? 11u : 8u;
+    memcpy(keep_meta, desc.reserved, keep_len);
     memset(desc.reserved, 0, sizeof(desc.reserved));
-    memcpy(desc.reserved, keep_meta, sizeof(keep_meta));
+    memcpy(desc.reserved, keep_meta, keep_len);
 
     w->descs[w->tensor_count++] = desc;
     w->shards[cur].pos = write_pos;
-    w->shards[cur].payload_bytes = write_pos - SIOQ_PAGE_ALIGN;
+    w->shards[cur].payload_bytes = write_pos - pstart;
     return SIOQ_OK;
 }
 
@@ -475,17 +595,30 @@ sioq_status_t sioq_writer_finalize(sioq_writer_t *w) {
     } else if (w->profile == SIOQ_PROFILE_P1_MIXED_V6) {
         flags |= SIOQ_HDR_FLAG_PER_EXPERT_TIER;
     }
+    if (w->has_kv_profile) {
+        flags |= SIOQ_HDR_FLAG_HAS_KV_PROFILE;
+    }
+    for (uint32_t i = 0u; i < w->tensor_count; ++i) {
+        if (w->descs[i].tier == (uint32_t)SIOQ_TIER_AUX_BLOB) {
+            if (sioq_desc_aux_is_required(&w->descs[i])) {
+                flags |= SIOQ_HDR_FLAG_HAS_AUX_REQUIRED;
+            } else {
+                flags |= SIOQ_HDR_FLAG_HAS_AUX_OPTIONAL;
+            }
+        }
+    }
     const uint64_t hdr_magic = (w->version_major == SIOQ_VERSION_MAJOR_V5)
                                    ? SIOQ_MAGIC_V5
                                    : SIOQ_MAGIC_V6;
 
+    const uint64_t pstart = writer_payload_start(w);
     /* Finalize header (with header_crc32) at offset 0 of every shard */
     for (uint32_t s = 0; s < w->shard_count; s++) {
         sioq_file_header_t hdr;
         memset(&hdr, 0, sizeof(hdr));
         hdr.magic = hdr_magic;
         hdr.version_major = w->version_major;
-        hdr.version_minor = SIOQ_VERSION_MINOR;
+        hdr.version_minor = (w->version_major == SIOQ_VERSION_MAJOR_V6) ? 3u : SIOQ_VERSION_MINOR;
         hdr.header_bytes = (uint32_t)sizeof(sioq_file_header_t);
         hdr.profile = (uint32_t)w->profile;
         hdr.shard_index = s;
@@ -493,12 +626,22 @@ sioq_status_t sioq_writer_finalize(sioq_writer_t *w) {
         hdr.tensor_count = (s == 0u) ? w->tensor_count : 0u;
         hdr.max_shard_bytes = w->max_shard_bytes;
         hdr.tensor_table_offset = (s == 0u) ? table_offset : 0ULL;
-        hdr.payload_offset = SIOQ_PAGE_ALIGN;
+        hdr.payload_offset = pstart;
         hdr.payload_bytes = w->shards[s].payload_bytes;
         hdr.flags = flags;
         memcpy(hdr.source_sha256, w->source_sha256, 32u);
         memcpy(hdr.weights_sha256, w->weights_sha256, 32u);
         memcpy(hdr.drafter_target_sha256, w->drafter_target_sha256, 32u);
+        hdr.layout_abi = (uint32_t)w->layout_abi;
+        hdr.payload_align_bytes = w->payload_align_bytes;
+        hdr.tile_m = w->tile_m;
+        hdr.tile_n = w->tile_n;
+        hdr.tile_k = w->tile_k;
+        hdr.abi_flags = w->abi_flags;
+        if (w->has_kv_profile) {
+            memcpy(hdr.reserved, &w->kv_profile, sizeof(sioq_kv_profile_t));
+            /* reserved[16..71] (56 B) remain zero-filled from memset above */
+        }
         hdr.header_crc32 = 0u;
         hdr.header_crc32 = sioq_crc32c(&hdr, sizeof(hdr), 0u);
 
@@ -537,14 +680,29 @@ struct sioq_reader {
     uint16_t                  version_major;
     uint16_t                  version_minor;
     uint32_t                  flags;
+    sioq_layout_abi_t         layout_abi;
+    uint32_t                  payload_align_bytes;
+    uint16_t                  tile_m;
+    uint16_t                  tile_n;
+    uint16_t                  tile_k;
+    uint16_t                  abi_flags;
     uint8_t                   source_sha256[32];
     uint8_t                   weights_sha256[32];
     uint8_t                   drafter_target_sha256[32];
+    bool                      has_kv_profile;
+    sioq_kv_profile_t         kv_profile;
     uint32_t                  shard_count;
     uint32_t                  tensor_count;
     sioq_reader_shard_t       shards[SIOQ_MAX_SHARDS];
     const sioq_tensor_desc_t *descs; /* zero-copy pointer into shard 0 mmap */
 };
+
+static uint32_t header_effective_align(const sioq_file_header_t *hdr) {
+    if (hdr->payload_align_bytes != 0u) {
+        return hdr->payload_align_bytes;
+    }
+    return sioq_abi_default_align((sioq_layout_abi_t)hdr->layout_abi);
+}
 
 static sioq_status_t validate_shard_header(const void *base,
                                            uint64_t file_size,
@@ -558,7 +716,9 @@ static sioq_status_t validate_shard_header(const void *base,
 
     const bool is_v5 = (hdr.magic == SIOQ_MAGIC_V5 && hdr.version_major == SIOQ_VERSION_MAJOR_V5);
     const bool is_v6 = (hdr.magic == SIOQ_MAGIC_V6 && hdr.version_major == SIOQ_VERSION_MAJOR_V6);
-    if ((!is_v5 && !is_v6) ||
+    const bool is_v7 = (hdr.magic == SIOQ_MAGIC_V7 && hdr.version_major == SIOQ_VERSION_MAJOR_V7);
+    const bool is_v8 = (hdr.magic == SIOQ_MAGIC_V8 && hdr.version_major == SIOQ_VERSION_MAJOR_V8);
+    if ((!is_v5 && !is_v6 && !is_v7 && !is_v8) ||
         hdr.header_bytes != (uint32_t)sizeof(sioq_file_header_t)) {
         return SIOQ_ERR_BAD_MAGIC;
     }
@@ -571,14 +731,26 @@ static sioq_status_t validate_shard_header(const void *base,
     }
     hdr.header_crc32 = stored_crc;
 
+    if ((hdr.flags & SIOQ_HDR_FLAG_HAS_KV_PROFILE) != 0u) {
+        sioq_kv_profile_t kvp;
+        memcpy(&kvp, hdr.reserved, sizeof(kvp));
+        if (!sioq_kv_profile_validate(&kvp)) {
+            return SIOQ_ERR_BAD_CRC;
+        }
+    }
+
     if (!is_valid_profile(hdr.profile) ||
+        !is_valid_layout_abi(hdr.layout_abi) ||
         hdr.shard_index != expected_idx ||
         hdr.shard_count == 0u ||
         hdr.shard_count > SIOQ_MAX_SHARDS) {
         return SIOQ_ERR_INVALID_ARG;
     }
 
-    if (!is_page_aligned(hdr.payload_offset) ||
+    uint32_t eff_align = header_effective_align(&hdr);
+    if (!is_valid_align(eff_align) ||
+        !is_aligned_to(hdr.payload_offset, (uint64_t)eff_align) ||
+        hdr.payload_offset < sizeof(sioq_file_header_t) ||
         hdr.payload_offset > file_size ||
         hdr.payload_bytes > file_size - hdr.payload_offset) {
         return SIOQ_ERR_INVALID_ARG;
@@ -621,21 +793,29 @@ static sioq_status_t map_shard_file(const char *dir_path,
     return SIOQ_OK;
 }
 
-static sioq_status_t validate_range(uint64_t offset, uint64_t bytes, uint64_t shard_size) {
+static sioq_status_t validate_range(uint64_t offset, uint64_t bytes, uint64_t shard_size, uint64_t align_bytes) {
     if (bytes == 0ULL) {
         return SIOQ_OK;
     }
-    if (!is_page_aligned(offset) || offset > shard_size || bytes > shard_size - offset) {
+    if (!is_aligned_to(offset, align_bytes) || offset > shard_size || bytes > shard_size - offset) {
         return SIOQ_ERR_INVALID_ARG;
     }
     return SIOQ_OK;
 }
 
 sioq_status_t sioq_reader_open(const char *dir_path, sioq_reader_t **out_reader) {
+    return sioq_reader_open_ex(dir_path, SIOQ_VERSION_MAJOR, SIOQ_AUX_KNOWN_MASK_V8, out_reader);
+}
+
+sioq_status_t sioq_reader_open_ex(const char *dir_path,
+                                  uint16_t max_version_major,
+                                  uint32_t known_aux_subtype_mask,
+                                  sioq_reader_t **out_reader) {
     if (!dir_path || dir_path[0] == '\0' || !out_reader) {
         return SIOQ_ERR_INVALID_ARG;
     }
     *out_reader = NULL;
+    const uint16_t eff_max_major = (max_version_major == 0u) ? SIOQ_VERSION_MAJOR : max_version_major;
 
     sioq_reader_t *r = (sioq_reader_t *)calloc(1u, sizeof(sioq_reader_t));
     if (!r) {
@@ -656,6 +836,10 @@ sioq_status_t sioq_reader_open(const char *dir_path, sioq_reader_t **out_reader)
         sioq_reader_close(r);
         return st;
     }
+    if (hdr0.version_major > eff_max_major) {
+        sioq_reader_close(r);
+        return SIOQ_ERR_UNSUPPORTED;
+    }
 
     /* Validate tensor table bounds inside shard 0 */
     uint64_t table_bytes = (uint64_t)hdr0.tensor_count * (uint64_t)sizeof(sioq_tensor_desc_t);
@@ -669,9 +853,19 @@ sioq_status_t sioq_reader_open(const char *dir_path, sioq_reader_t **out_reader)
     r->version_major = hdr0.version_major;
     r->version_minor = hdr0.version_minor;
     r->flags = hdr0.flags;
+    r->layout_abi = (sioq_layout_abi_t)hdr0.layout_abi;
+    r->payload_align_bytes = header_effective_align(&hdr0);
+    r->tile_m = hdr0.tile_m;
+    r->tile_n = hdr0.tile_n;
+    r->tile_k = hdr0.tile_k;
+    r->abi_flags = hdr0.abi_flags;
     memcpy(r->source_sha256, hdr0.source_sha256, 32u);
     memcpy(r->weights_sha256, hdr0.weights_sha256, 32u);
     memcpy(r->drafter_target_sha256, hdr0.drafter_target_sha256, 32u);
+    if ((hdr0.flags & SIOQ_HDR_FLAG_HAS_KV_PROFILE) != 0u) {
+        memcpy(&r->kv_profile, hdr0.reserved, sizeof(r->kv_profile));
+        r->has_kv_profile = true;
+    }
     r->tensor_count = hdr0.tensor_count;
     if (hdr0.tensor_count > 0u) {
         r->descs = (const sioq_tensor_desc_t *)((const uint8_t *)r->shards[0].base +
@@ -697,17 +891,26 @@ sioq_status_t sioq_reader_open(const char *dir_path, sioq_reader_t **out_reader)
             hdrs.profile != hdr0.profile ||
             hdrs.version_major != hdr0.version_major ||
             hdrs.flags != hdr0.flags ||
+            hdrs.layout_abi != hdr0.layout_abi ||
+            header_effective_align(&hdrs) != r->payload_align_bytes ||
             memcmp(hdrs.source_sha256, hdr0.source_sha256, 32u) != 0 ||
             memcmp(hdrs.weights_sha256, hdr0.weights_sha256, 32u) != 0 ||
-            memcmp(hdrs.drafter_target_sha256, hdr0.drafter_target_sha256, 32u) != 0) {
+            memcmp(hdrs.drafter_target_sha256, hdr0.drafter_target_sha256, 32u) != 0 ||
+            ((hdr0.flags & SIOQ_HDR_FLAG_HAS_KV_PROFILE) != 0u &&
+             memcmp(hdrs.reserved, hdr0.reserved, sizeof(sioq_kv_profile_t)) != 0)) {
             sioq_reader_close(r);
             return SIOQ_ERR_INVALID_ARG;
         }
     }
 
-    /* Validate every tensor descriptor's shard index, alignment, bounds, and P3 guard */
+    /* Validate every tensor descriptor's tier support, shard index, alignment, bounds, and guards */
     for (uint32_t i = 0; i < r->tensor_count; i++) {
         sioq_tensor_desc_t d = r->descs[i];
+        if (!sioq_tier_supported_by_version(d.tier, eff_max_major) ||
+            (hdr0.version_major <= SIOQ_VERSION_MAJOR_V7 && d.tier > SIOQ_TIER_MAX_V7)) {
+            sioq_reader_close(r);
+            return SIOQ_ERR_UNSUPPORTED;
+        }
         if (d.shard_index >= r->shard_count) {
             sioq_reader_close(r);
             return SIOQ_ERR_INVALID_ARG;
@@ -785,10 +988,121 @@ sioq_status_t sioq_reader_open(const char *dir_path, sioq_reader_t **out_reader)
                 return SIOQ_ERR_INVALID_ARG;
             }
         }
+        /* SIOQ v0.7.0: validate OCP 6-bit FP6 E2M3 + per-32 UE8M0 scales (6.25 bpw) */
+        if (d.tier == (uint32_t)SIOQ_TIER_NATIVE_FP6_E2M3) {
+            if (d.rows == 0u || d.cols == 0u || (d.cols & 31u) != 0u) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+            const uint64_t need_codes = (uint64_t)d.rows * (uint64_t)(d.cols >> 2u) * 3ULL;
+            const uint64_t need_scales = (uint64_t)d.rows * (uint64_t)(d.cols >> 5u);
+            if (d.data_bytes < need_codes || d.scale_bytes < need_scales) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+        }
+        /* SIOQ v0.7.0: validate 4-bit affine g64 (4.50 bpw: nibbles + per-64 (scale,bias) pairs) */
+        if (d.tier == (uint32_t)SIOQ_TIER_AFFINE_Q4_G64) {
+            if (d.rows == 0u || d.cols == 0u || (d.cols & 63u) != 0u) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+            const uint64_t need_codes = (uint64_t)d.rows * (uint64_t)(d.cols >> 1u);
+            const uint64_t n_groups = (uint64_t)d.rows * (uint64_t)(d.cols >> 6u);
+            const bool split_sb = (d.aux_bytes >= n_groups * 2ULL && d.scale_bytes >= n_groups * 2ULL);
+            const bool packed_sb = (d.scale_bytes >= n_groups * 4ULL);
+            if (d.data_bytes < need_codes || (!packed_sb && !split_sb)) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+        }
+        /* SIOQ v0.7.0: validate 6-bit affine g64 (6.50 bpw: 3B/4w + per-64 (scale,bias) pairs) */
+        if (d.tier == (uint32_t)SIOQ_TIER_AFFINE_Q6_G64) {
+            if (d.rows == 0u || d.cols == 0u || (d.cols & 63u) != 0u) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+            const uint64_t need_codes = (uint64_t)d.rows * (uint64_t)(d.cols >> 2u) * 3ULL;
+            const uint64_t n_groups = (uint64_t)d.rows * (uint64_t)(d.cols >> 6u);
+            const bool split_sb = (d.aux_bytes >= n_groups * 2ULL && d.scale_bytes >= n_groups * 2ULL);
+            const bool packed_sb = (d.scale_bytes >= n_groups * 4ULL);
+            if (d.data_bytes < need_codes || (!packed_sb && !split_sb)) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+        }
+        /* SIOQ v0.8.0: validate HINT6_G128 (4+2 split-plane u6 -> signed int8, fixed ACT_INT8_ROT) */
+        if (d.tier == (uint32_t)SIOQ_TIER_HINT6_G128) {
+            if (d.rows == 0u || d.cols == 0u || (d.cols & 127u) != 0u ||
+                d.act_mode != (uint32_t)SIOQ_ACT_INT8_ROT) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+            if (d.cols > SIOQ_INT8_K_MAX) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_OVERFLOW;
+            }
+            const uint64_t need_codes = (uint64_t)d.rows * (uint64_t)(d.cols >> 2u) * 3ULL;
+            uint64_t need_scales = 0ULL;
+            if (d.scale_mode == (uint32_t)SIOQ_SCALE_ROW_FP16_HINT) {
+                need_scales = (uint64_t)d.rows * 2ULL;
+            } else if (d.scale_mode == (uint32_t)SIOQ_SCALE_G128_FP16_HINT) {
+                need_scales = (uint64_t)d.rows * (uint64_t)(d.cols >> 7u) * 2ULL;
+            } else {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+            if (d.data_bytes < need_codes || d.scale_bytes < need_scales) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+        }
+        /* SIOQ v0.8.0: validate HINT4_G16 (sym int4 + per-16 4b sub-scale + FP16 super-scale) */
+        if (d.tier == (uint32_t)SIOQ_TIER_HINT4_G16) {
+            if (d.rows == 0u || d.cols == 0u || (d.cols & 127u) != 0u ||
+                d.act_mode != (uint32_t)SIOQ_ACT_INT8_ROT) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+            if (d.cols > SIOQ_INT8_K_MAX) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_OVERFLOW;
+            }
+            if (d.scale_mode != (uint32_t)SIOQ_SCALE_G128_U4_SUB16 &&
+                d.scale_mode != (uint32_t)SIOQ_SCALE_G128_LOG4_SUB16 &&
+                d.scale_mode != (uint32_t)SIOQ_SCALE_ROW_FP16_HINT) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+            const uint64_t need_codes = (uint64_t)d.rows * (uint64_t)(d.cols >> 1u);
+            const uint64_t need_subscales = (uint64_t)d.rows * (uint64_t)(d.cols >> 5u);
+            const uint64_t need_super = (d.scale_mode == (uint32_t)SIOQ_SCALE_ROW_FP16_HINT)
+                                            ? ((uint64_t)d.rows * 2ULL)
+                                            : ((uint64_t)d.rows * (uint64_t)(d.cols >> 7u) * 2ULL);
+            if (d.data_bytes < need_codes || d.scale_bytes < need_subscales || d.aux_bytes < need_super) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+        }
+        /* SIOQ v0.8.0: validate AUX_BLOB (fail closed on unknown required=1 subtype; skip optional) */
+        if (d.tier == (uint32_t)SIOQ_TIER_AUX_BLOB) {
+            const uint8_t subtype = d.reserved[8];
+            const bool is_req = (d.reserved[10] & SIOQ_AUX_FLAG_REQUIRED) != 0u;
+            const bool is_known = (subtype > 0u && subtype < 32u &&
+                                   (known_aux_subtype_mask & (1u << subtype)) != 0u);
+            if (d.data_bytes == 0ULL) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+            if (!is_known && is_req) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_UNSUPPORTED;
+            }
+        }
         uint64_t shard_sz = r->shards[d.shard_index].size;
-        if (validate_range(d.data_offset, d.data_bytes, shard_sz) != SIOQ_OK ||
-            validate_range(d.scale_offset, d.scale_bytes, shard_sz) != SIOQ_OK ||
-            validate_range(d.aux_offset, d.aux_bytes, shard_sz) != SIOQ_OK) {
+        if (validate_range(d.data_offset, d.data_bytes, shard_sz, (uint64_t)r->payload_align_bytes) != SIOQ_OK ||
+            validate_range(d.scale_offset, d.scale_bytes, shard_sz, (uint64_t)r->payload_align_bytes) != SIOQ_OK ||
+            validate_range(d.aux_offset, d.aux_bytes, shard_sz, (uint64_t)r->payload_align_bytes) != SIOQ_OK) {
             sioq_reader_close(r);
             return SIOQ_ERR_INVALID_ARG;
         }
@@ -804,6 +1118,11 @@ sioq_status_t sioq_reader_open(const char *dir_path, sioq_reader_t **out_reader)
             for (uint32_t e = 0u; e < d.num_experts; e++) {
                 sioq_expert_tier_entry_t ent;
                 memcpy(&ent, &entries[e], sizeof(ent));
+                if (!sioq_tier_supported_by_version((uint32_t)ent.sub_tier, eff_max_major) ||
+                    (hdr0.version_major <= SIOQ_VERSION_MAJOR_V7 && (uint32_t)ent.sub_tier > SIOQ_TIER_MAX_V7)) {
+                    sioq_reader_close(r);
+                    return SIOQ_ERR_UNSUPPORTED;
+                }
                 if (ent.expert_id != e ||
                     (ent.data_rel_off & (SIOQ_STRIPE_ALIGN - 1ULL)) != 0ULL ||
                     ent.data_rel_off > d.data_bytes ||
@@ -866,6 +1185,37 @@ uint16_t sioq_reader_version_minor(const sioq_reader_t *r) {
 
 uint32_t sioq_reader_flags(const sioq_reader_t *r) {
     return r ? r->flags : 0u;
+}
+
+sioq_layout_abi_t sioq_reader_layout_abi(const sioq_reader_t *r) {
+    return r ? r->layout_abi : SIOQ_ABI_DEFAULT;
+}
+
+uint32_t sioq_reader_payload_align(const sioq_reader_t *r) {
+    return r ? r->payload_align_bytes : (uint32_t)SIOQ_PAGE_ALIGN;
+}
+
+bool sioq_reader_kv_profile(const sioq_reader_t *r, sioq_kv_profile_t *out_profile) {
+    if (!r || !r->has_kv_profile) {
+        if (out_profile) memset(out_profile, 0, sizeof(*out_profile));
+        return false;
+    }
+    if (out_profile) {
+        *out_profile = r->kv_profile;
+    }
+    return true;
+}
+
+sioq_status_t sioq_reader_shard_mapping(const sioq_reader_t *r,
+                                        uint32_t shard_idx,
+                                        const void **out_base,
+                                        uint64_t *out_size) {
+    if (!r || shard_idx >= r->shard_count) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (out_base) *out_base = r->shards[shard_idx].base;
+    if (out_size) *out_size = r->shards[shard_idx].size;
+    return SIOQ_OK;
 }
 
 bool sioq_reader_source_sha256(const sioq_reader_t *r, uint8_t out_sha256[32]) {
@@ -962,9 +1312,10 @@ sioq_status_t sioq_reader_tensor_views(const sioq_reader_t *r,
         return SIOQ_ERR_INVALID_ARG;
     }
     const sioq_reader_shard_t *sh = &r->shards[desc->shard_index];
-    if (validate_range(desc->data_offset, desc->data_bytes, sh->size) != SIOQ_OK ||
-        validate_range(desc->scale_offset, desc->scale_bytes, sh->size) != SIOQ_OK ||
-        validate_range(desc->aux_offset, desc->aux_bytes, sh->size) != SIOQ_OK) {
+    const uint64_t align_b = (uint64_t)r->payload_align_bytes;
+    if (validate_range(desc->data_offset, desc->data_bytes, sh->size, align_b) != SIOQ_OK ||
+        validate_range(desc->scale_offset, desc->scale_bytes, sh->size, align_b) != SIOQ_OK ||
+        validate_range(desc->aux_offset, desc->aux_bytes, sh->size, align_b) != SIOQ_OK) {
         return SIOQ_ERR_INVALID_ARG;
     }
 

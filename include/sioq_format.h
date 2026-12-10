@@ -10,61 +10,71 @@ extern "C" {
 #endif
 
 /* =========================================================================
- * SIOQ v0.6 Binary Container & Multi-Buffer Shard Specification
+ * SiOQ v0.8 Binary Container & Multi-Buffer Shard Specification
  * -------------------------------------------------------------------------
- * - Backward-compatible reader for SIOQ v0.5 ("SIOQ0000") and v0.6 ("SIOQ0001").
- * - 16 KiB-aligned zero-copy tensor payloads across multiple shard files
- *   (each shard <= max_shard_bytes, default 16 GiB, respecting macOS Metal
- *   maxBufferLength = 75% of recommendedMaxWorkingSetSize).
- * - Supports all 6 SIOQ v0.6 profiles:
- *     L0           : Lossless Native (FP8 E4M3 / MXFP4 + packed UE8M0 / NVFP4
+ * Zero-copy mmap weight format and mixed-precision packaging/kernel spec.
+ * - Backward-compatible reader for v0.5 ("SIOQ0000") and v0.6/v0.7/v0.8 ("SIOQ0001").
+ * - Page-aligned zero-copy tensor payloads across multiple shard files
+ *   (16 KiB for Apple Silicon nax/msimd; 4 KiB for CUDA sm12x/sm8x/sm70/sm100
+ *   and ROCm/HIP gfx115x; default shard cap 16 GiB).
+ * - Supports all 6 SiOQ profiles:
+ *     L0           : Lossless Native (FP8 E4M3 / FP6 E2M3 / MXFP4 + packed UE8M0 / NVFP4
  *                    + permanent I8Head + Class-A DRAFT_FP4 + exact wo_a MXFP8)
  *     P1           : Float-Act Two-Sided Rotated ring128 / open_seg / TFQ5 / STQ
- *     P2-Fast      : Extended Opt-In A8 Prompt (dense W_i8 + >=16K MoE A8 + int8 QK^T MLA)
- *     P3           : Static All-Rows Uniform-4b SWAR INT8 (217 TOPS, portable 0-ULP, K<=131,008)
- *     P1-Mixed-v6  : Histogram-Guided 3/4-Tier Mixed MoE (MXFP4 hot + 3.00b/2.50b/1.75b trellis)
- *     C-MaxTPS     : Opt-In Class-C Max-TPS (STQ-4b/DEC_FP4 trunk L2..L38 + MOE_PRUNE + RELAX_P)
- * - Clean-room standalone container format; zero external engine lock-in.
+ *     P2-Fast      : Extended Opt-In A8 Prompt (dense W_i8 + MoE A8 + int8 QK^T)
+ *     P3           : Static All-Rows Uniform-4b SWAR INT8 / Direct-INT8 SyAv / HINT (0-ULP)
+ *     P1-Mixed-v6  : Histogram-Guided 3/4-Tier Mixed MoE (hot fast-tier + trellis)
+ *     C-MaxTPS     : Opt-In Class-C Max-TPS (STQ-4b/DEC_FP4 trunk + MOE_PRUNE + RELAX_P)
+ * - Clean-room standalone container format; strictly hardware- and model-agnostic
+ *   at the binary container layer; zero external engine lock-in.
  * ========================================================================= */
 
 #define SIOQ_MAGIC_V5           0x30303030514F4953ULL /* "SIOQ0000" LE (v0.5 compat) */
-#define SIOQ_MAGIC_V6           0x31303030514F4953ULL /* "SIOQ0001" LE (v0.6 native) */
-#define SIOQ_MAGIC              SIOQ_MAGIC_V6
-#define SIOQ_VERSION_STR        "0.6.3"               /* Pre-1.0 semantic version (wire header encodes 0.{major}.{minor}) */
+#define SIOQ_MAGIC_V6           0x31303030514F4953ULL /* "SIOQ0001" LE (v0.6/v0.7/v0.8 native) */
+#define SIOQ_MAGIC_V7           SIOQ_MAGIC_V6
+#define SIOQ_MAGIC_V8           SIOQ_MAGIC_V6
+#define SIOQ_MAGIC              SIOQ_MAGIC_V8
+#define SIOQ_VERSION_STR        "0.8.0"               /* Pre-1.0 semantic version (wire header encodes 0.{major}.{minor}) */
 #define SIOQ_VERSION_MAJOR_V5   5u
 #define SIOQ_VERSION_MAJOR_V6   6u
-#define SIOQ_VERSION_MAJOR      SIOQ_VERSION_MAJOR_V6
-#define SIOQ_VERSION_MINOR      3u                    /* v0.6.3: SyAv/split-trellis direct-INT8, packedrow, wide FWHT, weights_sha256 */
+#define SIOQ_VERSION_MAJOR_V7   7u
+#define SIOQ_VERSION_MAJOR_V8   8u
+#define SIOQ_VERSION_MAJOR      SIOQ_VERSION_MAJOR_V8
+#define SIOQ_VERSION_MINOR      0u                    /* v0.8.0: wire hygiene, HINT6/HINT4, AUX_BLOB, embedded KV_PROFILE */
 #define SIOQ_STATE_BITS_DEFAULT_V61 16u               /* Default 16-bit trellis state for Tier-2 v0.6.1 (+0.3-0.4 dB) */
 #define SIOQ_PAGE_ALIGN         16384ULL              /* 16 KiB Apple Silicon VM page */
+#define SIOQ_PAGE_ALIGN_4K      4096ULL               /* 4 KiB Linux/CUDA/ROCm VM page */
 #define SIOQ_STRIPE_ALIGN       128ULL                /* 128-byte coalesced 32-lane stripe */
 #define SIOQ_MAX_NAME_LEN       128u
 #define SIOQ_MAX_SHARDS         64u
 #define SIOQ_INT8_K_MAX         131008u               /* Exact int32 overflow safety guard */
-#define SIOQ_DEFAULT_SHARD_CAP  (16ULL << 30)         /* 16 GiB per MTLBuffer shard */
+#define SIOQ_DEFAULT_SHARD_CAP  (16ULL << 30)         /* 16 GiB per shard buffer */
 
-/* Container header flags (sioq_file_header_t.flags) */
+/* Container header flags (sioq_file_header_t.flags) — NORMATIVE bit assignments */
 #define SIOQ_HDR_FLAG_ZERO_ULP            (1u << 0)   /* 0-ULP contract enforced */
 #define SIOQ_HDR_FLAG_K64_ASC             (1u << 1)   /* K=64 ascending-K fp32 joins */
 #define SIOQ_HDR_FLAG_PER_EXPERT_TIER     (1u << 2)   /* Histogram-guided per-expert mixed banks */
 #define SIOQ_HDR_FLAG_PAIR_MAJOR          (1u << 3)   /* [OT/2][IT][2][n] pair-major tile layout */
 #define SIOQ_HDR_FLAG_SUBNORMAL_4096_FOLD (1u << 4)   /* Subnormal MMA * 4096.0f epilogue fold */
-#define SIOQ_HDR_FLAG_I8_HEAD             (1u << 5)   /* Permanent I8Head CERT_HEAD (703 MiB) */
-#define SIOQ_HDR_FLAG_DRAFT_FP4           (1u << 6)   /* Class-A target-exact MXFP4 DSpark drafter */
-#define SIOQ_HDR_FLAG_WOA_MXFP8_EXACT     (1u << 7)   /* Exact round-trip wo_a MXFP8 (-1.29 GiB) */
+#define SIOQ_HDR_FLAG_I8_HEAD             (1u << 5)   /* Symmetric INT8 certified LM head (SIOQ_TIER_I8_HEAD) */
+#define SIOQ_HDR_FLAG_DRAFT_FP4           (1u << 6)   /* Class-A target-exact MXFP4 speculative drafter weights */
+#define SIOQ_HDR_FLAG_WOA_MXFP8_EXACT     (1u << 7)   /* Exact round-trip FP8 projection weights */
 #define SIOQ_HDR_FLAG_EP_IN_TP            (1u << 8)   /* 128-aligned Col/Row/EP-in-TP sharding */
-#define SIOQ_HDR_FLAG_LAYER_MAJOR_HESSIAN (1u << 9)   /* Calibrated via --layer-major Hessian pass */
-#define SIOQ_HDR_FLAG_PER_ROWBLK_RATE     (1u << 10)  /* v0.6.1: per-128-row-block mixed rates (TFQ5-style) */
+#define SIOQ_HDR_FLAG_LAYER_MAJOR_HESSIAN (1u << 9)   /* Calibrated via layer-major Hessian/imatrix capture */
+#define SIOQ_HDR_FLAG_PER_ROWBLK_RATE     (1u << 10)  /* v0.6.1: per-128-row-block mixed rates */
 #define SIOQ_HDR_FLAG_FUSED_SV_FWHT       (1u << 11)  /* v0.6.1: fused sv * FWHT-128 prefill/decode epilogue */
-#define SIOQ_HDR_FLAG_HOT_COLD_SPLIT      (1u << 12)  /* v0.6.1: contiguous hot MXFP4 experts before cold trellis / cold MXFP4 */
-#define SIOQ_HDR_FLAG_FP4_HEAD            (1u << 13)  /* v0.6.2: zero-copy 355 MiB lm_head.fp4h (E2M1 + f16-g32 + err_l2) */
+#define SIOQ_HDR_FLAG_HOT_COLD_SPLIT      (1u << 12)  /* v0.6.1: contiguous hot fast-tier experts before cold experts */
+#define SIOQ_HDR_FLAG_FP4_HEAD            (1u << 13)  /* v0.6.2: zero-copy E2M1 + f16-g32 + err_l2 LM head (SIOQ_TIER_FP4_HEAD) */
 #define SIOQ_HDR_FLAG_A8_PREFILL          (1u << 14)  /* v0.6.2: optional zero-copy W_i8 dense prefill companion */
-#define SIOQ_HDR_FLAG_INLINE_NON_EXPERT   (1u << 15)  /* v0.6.2: static non_expert weights stored 16 KiB-aligned in .sioq */
-#define SIOQ_HDR_FLAG_L0_HOT_CLUSTERED    (1u << 16)  /* v0.6.2: lossless L0 MXFP4 experts clustered hot-first (0-ULP) */
+#define SIOQ_HDR_FLAG_INLINE_NON_EXPERT   (1u << 15)  /* v0.6.2: static non-expert weights stored page-aligned in .sioq */
+#define SIOQ_HDR_FLAG_L0_HOT_CLUSTERED    (1u << 16)  /* v0.6.2: lossless L0 fast-tier experts clustered hot-first (0-ULP) */
 #define SIOQ_HDR_FLAG_SYAV_INT8           (1u << 17)  /* v0.6.3: direct-INT8 SyAv / split-trellis Q2/Q3 (4x u8/step) */
 #define SIOQ_HDR_FLAG_PACKED_ROW_TABLE    (1u << 18)  /* v0.6.3: row-wise trellis lookup tables (SIOQ_TIER_TRELLIS_ROW_TABLE) */
 #define SIOQ_HDR_FLAG_WIDE_FWHT           (1u << 19)  /* v0.6.3: wide 2-sided Sylvester FWHT (rot_in<=4096, rot_out<=128) */
 #define SIOQ_HDR_FLAG_WEIGHTS_SHA256      (1u << 20)  /* v0.6.3: provenance-independent weights_sha256 & drafter pairing */
+#define SIOQ_HDR_FLAG_HAS_KV_PROFILE      (1u << 21)  /* v0.8.0: header embeds 16-byte sioq_kv_profile_t at reserved[0..15] */
+#define SIOQ_HDR_FLAG_HAS_AUX_REQUIRED    (1u << 22)  /* v0.8.0: container carries >=1 required AUX_BLOB (reserved[10] bit0=1) */
+#define SIOQ_HDR_FLAG_HAS_AUX_OPTIONAL    (1u << 23)  /* v0.8.0: container carries >=1 optional AUX_BLOB (reserved[10] bit0=0) */
 
 typedef enum {
     SIOQ_PROFILE_L0_LOSSLESS    = 0,
@@ -95,8 +105,29 @@ typedef enum {
     SIOQ_TIER_FP4_HEAD          = 16,  /* v0.6.2: zero-copy E2M1 + f16-g32 + err_l2 draft/cert head (lm_head.fp4h) */
     SIOQ_TIER_A8_PREFILL        = 17,  /* v0.6.2: zero-copy W_i8 symmetric INT8 dense prefill companion */
     SIOQ_TIER_TRELLIS_SYAV_INT8 = 18,  /* v0.6.3: direct-INT8 16x16 trellis matrix (SyAv t2..t3, split Q2/Q3 t3p5..t6) */
-    SIOQ_TIER_TRELLIS_ROW_TABLE = 19   /* v0.6.3: row-wise trellis lookup table (d % 32 == 0, fp16 row scale) */
+    SIOQ_TIER_TRELLIS_ROW_TABLE = 19,  /* v0.6.3: row-wise trellis lookup table (d % 32 == 0, fp16 row scale) */
+    SIOQ_TIER_NATIVE_FP6_E2M3   = 20,  /* v0.7.0: OCP 6-bit FP6 E2M3 + per-32 UE8M0 scales (6.25 bpw) */
+    SIOQ_TIER_AFFINE_Q4_G64     = 21,  /* v0.7.0: 4-bit affine g64 s*q+b (4.50 bpw) */
+    SIOQ_TIER_AFFINE_Q6_G64     = 22,  /* v0.7.0: 6-bit affine g64 s*q+b (6.50 bpw) */
+    SIOQ_TIER_HINT6_G128        = 23,  /* v0.8.0: FWHT-128 + 4+2 split-plane u6 -> signed int8 (6.000-6.125 bpw) */
+    SIOQ_TIER_HINT4_G16         = 24,  /* v0.8.0: FWHT-128 + sym int4 + per-16 sub-scale + FP16 super-scale (4.375 bpw) */
+    SIOQ_TIER_AUX_BLOB          = 25   /* v0.8.0: non-weight aligned auxiliary payload (reserved[8..10] metadata) */
 } sioq_tier_t;
+
+#define SIOQ_TIER_MAX_V7        ((uint32_t)SIOQ_TIER_AFFINE_Q6_G64)
+#define SIOQ_TIER_MAX           ((uint32_t)SIOQ_TIER_AUX_BLOB)
+
+/* v0.8.0 auxiliary blob subtypes (stored in sioq_tensor_desc_t.reserved[8] when tier == SIOQ_TIER_AUX_BLOB) */
+typedef enum {
+    SIOQ_AUX_SUBTYPE_NONE            = 0,
+    SIOQ_AUX_SUBTYPE_DRAFT_VOCAB_MAP = 1,  /* Frequency-ordered draft vocab -> target token_id map */
+    SIOQ_AUX_SUBTYPE_PLE_TABLE       = 2   /* 2-tier hot/cold PLE / Engram lookup table */
+} sioq_aux_subtype_t;
+
+#define SIOQ_AUX_SUBTYPE_MAX    ((uint8_t)SIOQ_AUX_SUBTYPE_PLE_TABLE)
+#define SIOQ_AUX_FLAG_REQUIRED  (1u << 0)  /* reserved[10] bit0: 1 = reader MUST understand subtype or fail closed */
+#define SIOQ_AUX_KNOWN_MASK_V8  ((1u << SIOQ_AUX_SUBTYPE_DRAFT_VOCAB_MAP) | \
+                                 (1u << SIOQ_AUX_SUBTYPE_PLE_TABLE))
 
 typedef enum {
     SIOQ_ACT_HALF               = 0,
@@ -119,7 +150,13 @@ typedef enum {
     SIOQ_SCALE_G32_FP16_I8HEAD  = 5,   /* Per-32 f16 scale + Cauchy-Schwarz err_l2 (I8Head) */
     SIOQ_SCALE_G32_FP16_FP4HEAD = 6,   /* v0.6.2: Per-32 f16 scale + Cauchy-Schwarz err_l2 (FP4Head) */
     SIOQ_SCALE_G32_FP16_A8      = 7,   /* v0.6.2: Per-32 f16 / per-row f32 scale for A8 prefill weights */
-    SIOQ_SCALE_ROW_FP16_UNIT    = 8    /* v0.6.3: Per-row fp16 scale + per-tensor fp32 unit (direct-INT8 trellis) */
+    SIOQ_SCALE_ROW_FP16_UNIT    = 8,   /* v0.6.3: Per-row fp16 scale + per-tensor fp32 unit (direct-INT8 trellis) */
+    SIOQ_SCALE_G16_E4M3_TENSOR  = 9,   /* v0.7.0: Per-16 FP8 E4M3FN scale + global fp32 tensor scale (NVFP4) */
+    SIOQ_SCALE_G64_AFFINE_SB16  = 10,  /* v0.7.0: Per-64 affine (fp16/bf16 scale, fp16/bf16 bias) pairs (Q4/Q6 g64) */
+    SIOQ_SCALE_ROW_FP16_HINT    = 11,  /* v0.8.0: Per-row fp16 scale for uninterrupted one-GEMM HINT6/HINT4 */
+    SIOQ_SCALE_G128_FP16_HINT   = 12,  /* v0.8.0: Per-128-element fp16 block scale for HINT6 */
+    SIOQ_SCALE_G128_U4_SUB16    = 13,  /* v0.8.0: Per-16 linear U4 sub-scale (m in 1..16) + fp16 super-scale (HINT4) */
+    SIOQ_SCALE_G128_LOG4_SUB16  = 14   /* v0.8.0: Per-16 4-bit log2/E2M1 sub-scale + fp16 super-scale (HINT4) */
 } sioq_scale_mode_t;
 
 typedef enum {
@@ -205,6 +242,53 @@ typedef enum {
     SIOQ_ABI_NV_SM100    = 7   /* NVIDIA Datacenter Blackwell (B200 / GB200 sm_100) */
 } sioq_layout_abi_t;
 
+/* Default page alignment (bytes) for each silicon layout ABI */
+static inline uint32_t sioq_abi_default_align(sioq_layout_abi_t abi) {
+    switch (abi) {
+        case SIOQ_ABI_DEFAULT:
+        case SIOQ_ABI_APPLE_NAX:
+        case SIOQ_ABI_APPLE_MSIMD:
+            return 16384u;
+        case SIOQ_ABI_NV_SM12X:
+        case SIOQ_ABI_AMD_GFX115X:
+        case SIOQ_ABI_NV_SM8X:
+        case SIOQ_ABI_NV_SM70:
+        case SIOQ_ABI_NV_SM100:
+            return 4096u;
+        default:
+            return 4096u;
+    }
+}
+
+/* v0.8.0 embedded KV cache format identifiers (sioq_kv_profile_t) */
+typedef enum {
+    SIOQ_KV_FMT_NONE           = 0,
+    SIOQ_KV_FMT_BF16           = 1,
+    SIOQ_KV_FMT_FP16           = 2,
+    SIOQ_KV_FMT_FP8_E4M3       = 3,
+    SIOQ_KV_FMT_Q8_G32         = 4,
+    SIOQ_KV_FMT_FP4_E4M3_BLK16 = 5,
+    SIOQ_KV_FMT_FWHT128_FP4    = 6,
+    SIOQ_KV_FMT_Q4_G32         = 7
+} sioq_kv_fmt_t;
+
+#define SIOQ_KV_PROFILE_FLAG_FWHT_ROTATED    (1u << 0) /* Post-RoPE FWHT-128 applied to Q at query & K on write */
+#define SIOQ_KV_PROFILE_FLAG_SIDE_CONTIG_FP4 (1u << 1) /* Side-contiguous per-token FP4 scale layout */
+#define SIOQ_KV_PROFILE_FLAG_ASYM_KV         (1u << 2) /* Asymmetric K/V formats (global_k_fmt != global_v_fmt) */
+#define SIOQ_KV_PROFILE_FLAG_SPARSE_INDEXED  (1u << 3) /* Sparse indexer / block-selection compatible KV */
+
+/* Fixed-size 16-byte KV profile embedded in sioq_file_header_t.reserved[0..15] (bytes 184..199)
+ * when SIOQ_HDR_FLAG_HAS_KV_PROFILE is set. Bytes 200..255 (reserved[16..71], 56 B) remain zeroed. */
+typedef struct __attribute__((packed)) {
+    uint8_t  global_k_fmt;         /* sioq_kv_fmt_t for global attention K */
+    uint8_t  global_v_fmt;         /* sioq_kv_fmt_t for global attention V */
+    uint8_t  swa_kv_fmt;           /* sioq_kv_fmt_t for sliding-window / local attention KV */
+    uint8_t  flags;                /* SIOQ_KV_PROFILE_FLAG_* */
+    uint32_t auto_q8_ctx_thr;      /* Context threshold (tokens) for auto-Q8 KV switch (0 = unset) */
+    uint32_t swa_window;           /* Sliding-window length in tokens (0 = full attention) */
+    uint32_t profile_crc32c;       /* CRC32C over bytes 0..11 of sioq_kv_profile_t */
+} sioq_kv_profile_t;
+
 /* Fixed-size 256-byte container header (shard 0 carries index; shards 1..N carry payloads) */
 typedef struct __attribute__((packed)) {
     uint64_t magic;
@@ -215,21 +299,23 @@ typedef struct __attribute__((packed)) {
     uint32_t shard_index;          /* 0 .. shard_count - 1 */
     uint32_t shard_count;
     uint32_t tensor_count;         /* total tensors across all shards (in shard 0) */
-    uint64_t max_shard_bytes;      /* <= MTLDevice.maxBufferLength */
+    uint64_t max_shard_bytes;      /* <= target runtime max buffer mapping size */
     uint64_t tensor_table_offset;  /* byte offset of sioq_tensor_desc_t array */
-    uint64_t payload_offset;       /* 16 KiB-aligned start of payload in this shard */
+    uint64_t payload_offset;       /* page-aligned start of payload in this shard */
     uint64_t payload_bytes;        /* total payload bytes in this shard */
     uint32_t flags;                /* SIOQ_HDR_FLAG_* */
     uint32_t header_crc32;         /* CRC32C over header with this field zeroed */
     uint8_t  source_sha256[32];    /* optional source checkpoint SHA-256 (0 if unset) */
     uint8_t  weights_sha256[32];   /* provenance-independent weights identity SHA-256 (0 if unset) */
-    uint8_t  drafter_target_sha256[32]; /* drafter binding (target source_sha256 or weights_sha256) */
+    uint8_t  drafter_target_sha256[32]; /* companion drafter binding (target source_sha256 or weights_sha256) */
     uint32_t layout_abi;           /* sioq_layout_abi_t */
-    uint32_t payload_align_bytes;  /* 0 -> 16384; or 64 / 4096 / 16384 */
+    uint32_t payload_align_bytes;  /* 0 -> sioq_abi_default_align(layout_abi); or 64 / 4096 / 16384 */
     uint16_t tile_m;               /* native tile M */
     uint16_t tile_n;               /* native tile N */
     uint16_t tile_k;               /* native tile K */
     uint16_t abi_flags;            /* silicon-ABI flags */
+    /* reserved[0..15] (bytes 184..199): sioq_kv_profile_t when SIOQ_HDR_FLAG_HAS_KV_PROFILE is set.
+     * reserved[16..71] (bytes 200..255, 56 B): zero-filled and reserved for future versions. */
     uint8_t  reserved[72];
 } sioq_file_header_t;
 
@@ -258,20 +344,24 @@ typedef struct __attribute__((packed)) {
     uint64_t rot_seed_right;       /* deterministic PRNG seed for D_R signs */
     uint32_t payload_crc32;        /* CRC32C of data + scale + aux */
     /* reserved[0]=tensor_flags; v0.6.3: [1]=rot_in_log2 (0..12), [2]=rot_out_log2 (0..7),
-     * [3]=sioq_u8_code_id_t (0..7), [4..7]=fp32 unit LE, [8..15]=0 */
+     * [3]=sioq_u8_code_id_t (0..7), [4..7]=fp32 unit LE;
+     * v0.8.0 (only when tier == SIOQ_TIER_AUX_BLOB; NEVER overwrite [0..7]):
+     * [8]=aux_subtype (sioq_aux_subtype_t), [9]=aux_version, [10]=aux_flags (bit0=required), [11..15]=0 */
     uint8_t  reserved[16];         /* Pads descriptor to exact 256 bytes */
 } sioq_tensor_desc_t;
 
 typedef enum {
-    SIOQ_OK              = 0,
-    SIOQ_ERR_INVALID_ARG = -1,
-    SIOQ_ERR_IO          = -2,
-    SIOQ_ERR_BAD_MAGIC   = -3,
-    SIOQ_ERR_BAD_CRC     = -4,
-    SIOQ_ERR_OOM         = -5,
-    SIOQ_ERR_SHARD_LIMIT = -6,
-    SIOQ_ERR_OVERFLOW    = -7,
-    SIOQ_ERR_NOT_FOUND   = -8
+    SIOQ_OK               = 0,
+    SIOQ_ERR_INVALID_ARG  = -1,
+    SIOQ_ERR_IO           = -2,
+    SIOQ_ERR_BAD_MAGIC    = -3,
+    SIOQ_ERR_BAD_CRC      = -4,
+    SIOQ_ERR_OOM          = -5,
+    SIOQ_ERR_SHARD_LIMIT  = -6,
+    SIOQ_ERR_OVERFLOW     = -7,
+    SIOQ_ERR_NOT_FOUND    = -8,
+    SIOQ_ERR_UNSUPPORTED  = -9,
+    SIOQ_ERR_KEY_MISMATCH = -10
 } sioq_status_t;
 
 /* Writer & Reader handles */
@@ -284,7 +374,41 @@ uint32_t sioq_crc32c(const void *data, size_t len, uint32_t init_crc);
 /* Utility: group bytes for a 32x128 ring128 super-group at quarter-step rate */
 size_t sioq_ring128_group_bytes(sioq_rate_q4_t rate_q4);
 
-/* Utility: verify that hot MXFP4 experts occupy a contiguous payload prefix [0 .. max_hot_end)
+/* Utility: returns true if a sub-tier is a fast 4-bit hot-expert tier eligible for
+ * contiguous hot-first clustering (MXFP4, NVFP4, AFFINE_Q4_G64, or HINT4_G16). */
+static inline bool sioq_tier_is_hot_fast(uint16_t sub_tier) {
+    return sub_tier == (uint16_t)SIOQ_TIER_NATIVE_MXFP4 ||
+           sub_tier == (uint16_t)SIOQ_TIER_NATIVE_NVFP4 ||
+           sub_tier == (uint16_t)SIOQ_TIER_AFFINE_Q4_G64 ||
+           sub_tier == (uint16_t)SIOQ_TIER_HINT4_G16;
+}
+
+/* Utility: returns true if a tier enum ID is defined for containers up to max_version_major. */
+static inline bool sioq_tier_supported_by_version(uint32_t tier, uint16_t max_version_major) {
+    if (max_version_major <= SIOQ_VERSION_MAJOR_V7) {
+        return tier <= SIOQ_TIER_MAX_V7;
+    }
+    return tier <= SIOQ_TIER_MAX;
+}
+
+/* Utility: compute CRC32C over the 12 payload bytes of sioq_kv_profile_t. */
+static inline uint32_t sioq_kv_profile_compute_crc(const sioq_kv_profile_t *p) {
+    if (!p) return 0u;
+    return sioq_crc32c(p, 12u, 0u);
+}
+
+/* Utility: validate sioq_kv_profile_t format enums and embedded CRC32C. */
+static inline bool sioq_kv_profile_validate(const sioq_kv_profile_t *p) {
+    if (!p) return false;
+    if (p->global_k_fmt > (uint8_t)SIOQ_KV_FMT_Q4_G32 ||
+        p->global_v_fmt > (uint8_t)SIOQ_KV_FMT_Q4_G32 ||
+        p->swa_kv_fmt > (uint8_t)SIOQ_KV_FMT_Q4_G32) {
+        return false;
+    }
+    return p->profile_crc32c == sioq_kv_profile_compute_crc(p);
+}
+
+/* Utility: verify that hot fast-tier experts occupy a contiguous payload prefix [0 .. max_hot_end)
  * before cold experts, with bijective expert_id == i, overflow-safe bounds, and pairwise non-overlap.
  * Returns true if split is valid and writes hot expert count to *out_hot_count. */
 static inline bool sioq_mixed_bank_check_hot_cold_split(
@@ -328,9 +452,9 @@ static inline bool sioq_mixed_bank_check_hot_cold_split(
             }
         }
         const bool is_hot = has_explicit_hot_flag
-            ? ((entries[i].sub_tier == (uint16_t)SIOQ_TIER_NATIVE_MXFP4) &&
+            ? (sioq_tier_is_hot_fast(entries[i].sub_tier) &&
                ((entries[i].flags & SIOQ_EXPERT_FLAG_HOT_CONTIG) != 0u))
-            : (entries[i].sub_tier == (uint16_t)SIOQ_TIER_NATIVE_MXFP4);
+            : sioq_tier_is_hot_fast(entries[i].sub_tier);
         if (is_hot) {
             hot_count++;
             if (off_i < min_hot_off) min_hot_off = off_i;
@@ -351,10 +475,10 @@ static inline bool sioq_mixed_bank_check_hot_cold_split(
             (min_cold_off == ~0ULL || max_hot_end <= min_cold_off));
 }
 
-/* Utility (v0.6.2 N5): verify a lossless L0 hot-clustered MXFP4 bank where every expert is
- * SIOQ_TIER_NATIVE_MXFP4, expert_id == i, ranges are pairwise non-overlapping & overflow-safe,
- * and hot-flagged experts (SIOQ_EXPERT_FLAG_HOT_CONTIG) occupy a strictly contiguous prefix
- * [0 .. max_hot_end) ahead of all non-hot experts. */
+/* Utility (v0.6.2 N5, generalized v0.8.0): verify a hot-clustered fast-tier bank where every
+ * expert satisfies sioq_tier_is_hot_fast(sub_tier), expert_id == i, ranges are pairwise
+ * non-overlapping & overflow-safe, and hot-flagged experts (SIOQ_EXPERT_FLAG_HOT_CONTIG)
+ * occupy a strictly contiguous prefix [0 .. max_hot_end) ahead of all non-hot experts. */
 static inline bool sioq_l0_check_hot_cluster(
     const sioq_expert_tier_entry_t *entries,
     uint32_t num_experts,
@@ -370,7 +494,7 @@ static inline bool sioq_l0_check_hot_cluster(
     uint64_t min_cold_off = ~0ULL;
     for (uint32_t i = 0u; i < num_experts; ++i) {
         if (entries[i].expert_id != i ||
-            entries[i].sub_tier != (uint16_t)SIOQ_TIER_NATIVE_MXFP4) {
+            !sioq_tier_is_hot_fast(entries[i].sub_tier)) {
             if (out_hot_count) *out_hot_count = 0u;
             return false;
         }
@@ -433,6 +557,37 @@ sioq_status_t sioq_writer_set_source_sha256(sioq_writer_t *w, const uint8_t sha2
 sioq_status_t sioq_writer_set_weights_sha256(sioq_writer_t *w, const uint8_t sha256[32]);
 sioq_status_t sioq_writer_set_drafter_target_sha256(sioq_writer_t *w, const uint8_t sha256[32]);
 
+/* v0.8.0: Set embedded 16-byte KV cache profile (header bytes 184..199, sets SIOQ_HDR_FLAG_HAS_KV_PROFILE).
+ * Pass NULL to clear. Computes profile_crc32c automatically. */
+sioq_status_t sioq_writer_set_kv_profile(sioq_writer_t *w, const sioq_kv_profile_t *profile);
+
+/* v0.8.0 auxiliary blob metadata helpers (stored strictly in reserved[8..10]; never touches [0..7]) */
+static inline void sioq_desc_set_aux_meta(sioq_tensor_desc_t *d,
+                                          uint8_t aux_subtype,
+                                          uint8_t aux_version,
+                                          uint8_t aux_flags) {
+    if (!d) return;
+    d->reserved[8]  = aux_subtype;
+    d->reserved[9]  = aux_version;
+    d->reserved[10] = aux_flags;
+}
+
+static inline uint8_t sioq_desc_aux_subtype(const sioq_tensor_desc_t *d) {
+    return d ? d->reserved[8] : 0u;
+}
+
+static inline uint8_t sioq_desc_aux_version(const sioq_tensor_desc_t *d) {
+    return d ? d->reserved[9] : 0u;
+}
+
+static inline uint8_t sioq_desc_aux_flags(const sioq_tensor_desc_t *d) {
+    return d ? d->reserved[10] : 0u;
+}
+
+static inline bool sioq_desc_aux_is_required(const sioq_tensor_desc_t *d) {
+    return d && ((d->reserved[10] & SIOQ_AUX_FLAG_REQUIRED) != 0u);
+}
+
 /* v0.6.3 descriptor metadata helpers (stored in reserved[1..7] without moving any v5/v6 fields) */
 static inline void sioq_desc_set_v63_meta(sioq_tensor_desc_t *d,
                                           uint8_t rot_in_log2,
@@ -475,8 +630,21 @@ static inline float sioq_desc_cb_unit(const sioq_tensor_desc_t *d) {
     return cvt.f;
 }
 
-/* Optionally write legacy v0.5 ("SIOQ0000") container header instead of default v0.6 ("SIOQ0001"). */
+/* Optionally write legacy v0.5 ("SIOQ0000"), v0.6, or v0.7 ("SIOQ0001") header instead of default v0.8. */
 sioq_status_t sioq_writer_set_version(sioq_writer_t *w, uint16_t version_major);
+
+/* v0.7.0: Set target silicon layout ABI & payload alignment (0 -> sioq_abi_default_align(abi)).
+ * Must be called before adding any tensors. */
+sioq_status_t sioq_writer_set_layout_abi(sioq_writer_t *w,
+                                         sioq_layout_abi_t layout_abi,
+                                         uint32_t payload_align_bytes);
+
+/* v0.7.0: Optionally override native tile geometry and ABI flags in file header. */
+sioq_status_t sioq_writer_set_tile_geometry(sioq_writer_t *w,
+                                            uint16_t tile_m,
+                                            uint16_t tile_n,
+                                            uint16_t tile_k,
+                                            uint16_t abi_flags);
 
 sioq_status_t sioq_writer_add_tensor(sioq_writer_t *w,
                                      const sioq_tensor_desc_t *desc_template,
@@ -487,11 +655,27 @@ sioq_status_t sioq_writer_add_tensor(sioq_writer_t *w,
 sioq_status_t sioq_writer_finalize(sioq_writer_t *w);
 void          sioq_writer_close(sioq_writer_t *w);
 
-/* Zero-copy mmap multi-shard reader API (accepts both v0.5 and v0.6 containers) */
+/* Zero-copy mmap multi-shard reader API (accepts v0.5, v0.6, v0.7, and v0.8 containers) */
 sioq_status_t sioq_reader_open(const char *dir_path, sioq_reader_t **out_reader);
+/* v0.8.0: Capability-scoped reader open (enforces fail-closed tier/aux checks for older readers
+ * or custom aux subtype support masks; max_version_major=0 defaults to SIOQ_VERSION_MAJOR). */
+sioq_status_t sioq_reader_open_ex(const char *dir_path,
+                                  uint16_t max_version_major,
+                                  uint32_t known_aux_subtype_mask,
+                                  sioq_reader_t **out_reader);
 uint16_t      sioq_reader_version_major(const sioq_reader_t *r);
 uint16_t      sioq_reader_version_minor(const sioq_reader_t *r);
 uint32_t      sioq_reader_flags(const sioq_reader_t *r);
+sioq_layout_abi_t sioq_reader_layout_abi(const sioq_reader_t *r);
+uint32_t      sioq_reader_payload_align(const sioq_reader_t *r);
+/* v0.8.0: Copies embedded 16-byte KV profile to out_profile; returns true if present & valid. */
+bool          sioq_reader_kv_profile(const sioq_reader_t *r, sioq_kv_profile_t *out_profile);
+/* v0.7.0: Return raw mmap base pointer and byte size of shard_idx for GPU host-register binding
+ * (e.g., cudaHostRegisterMapped / hipHostRegisterMapped / MTLDevice newBufferWithBytesNoCopy). */
+sioq_status_t sioq_reader_shard_mapping(const sioq_reader_t *r,
+                                        uint32_t shard_idx,
+                                        const void **out_base,
+                                        uint64_t *out_size);
 /* Copies 32-byte source SHA-256 to out_sha256; returns true if non-zero (present). */
 bool          sioq_reader_source_sha256(const sioq_reader_t *r, uint8_t out_sha256[32]);
 /* v0.6.3: provenance-independent weights_sha256 & drafter pairing check */

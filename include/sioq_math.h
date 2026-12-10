@@ -213,6 +213,82 @@ sioq_status_t sioq_fwht_2d_wide_inverse(float *W, uint32_t rows, uint32_t cols,
                                         uint32_t rot_in, uint32_t rot_out,
                                         const float *signs_in, const float *signs_out);
 
+/* =========================================================================
+ * SIOQ v0.8.0: Direct-to-INT8 Hadamard Codecs (HINT6 & HINT4)
+ * -------------------------------------------------------------------------
+ * - HINT6: FWHT-128 + 4+2 split-plane u6 in [1..63] -> (u6 << 2) ^ 0x80
+ *          gives symmetric signed int8 in [-124..+124] (step 4, exact zero
+ *          at u6=32, zero center-offset bias). Supports per-row FP16 scale
+ *          (1 uninterrupted int8 GEMM across full K) and per-128 block scale.
+ * - HINT4: FWHT-128 + sym int4 q in [-7..+7] (nibble q+8 in [1..15]) +
+ *          per-16 4-bit sub-scale (linear U4 m in 1..16 or 4-bit log2/E2M1)
+ *          + per-128 FP16 super-scale (w_i8 in [-112..+112], 4.375 bpw).
+ * ========================================================================= */
+
+/* HINT6 1-op scalar & 2-op SWAR u6 [1..63] -> signed int8 [-124..+124] */
+static inline int8_t sioq_hint6_u6_to_i8(uint8_t u6) {
+    return (int8_t)(((uint32_t)(u6 & 0x3Fu) << 2u) ^ 0x80u);
+}
+
+static inline uint32_t sioq_hint6_u6x4_to_i8x4(uint32_t u6_in_bytes) {
+    return ((u6_in_bytes << 2u) & 0xFCFCFCFCu) ^ 0x80808080u;
+}
+
+/* HINT4 4-bit log2/E2M1 sub-scale table (exact dyadic rationals in [0.5 .. 16.0]) */
+float  sioq_hint4_log4_subscale(uint8_t code4);
+int8_t sioq_hint4_subscale_to_i8(int8_t q4, uint8_t sub_code4, sioq_scale_mode_t scale_mode);
+
+/* HINT6 encode/decode/unpack/GEMM (cols % 128 == 0, cols <= SIOQ_INT8_K_MAX).
+ * rot_seed == 0 disables FWHT-128 rotation; non-zero applies signs_in + H_128 along K.
+ * scale_mode must be SIOQ_SCALE_ROW_FP16_HINT or SIOQ_SCALE_G128_FP16_HINT. */
+sioq_status_t sioq_hint6_encode(const float *W, uint32_t rows, uint32_t cols,
+                                sioq_scale_mode_t scale_mode, uint64_t rot_seed,
+                                uint8_t *out_codes, uint16_t *out_scales_f16);
+
+sioq_status_t sioq_hint6_unpack_i8(const uint8_t *codes, uint32_t rows, uint32_t cols,
+                                   int8_t *out_w_i8);
+
+sioq_status_t sioq_hint6_decode(const uint8_t *codes, const uint16_t *scales_f16,
+                                uint32_t rows, uint32_t cols,
+                                sioq_scale_mode_t scale_mode, uint64_t rot_seed,
+                                float *out_W);
+
+/* Exact 0-ULP integer dot-product GEMM reference for HINT6 in rotated activation space:
+ * A_i8 [M, K] (already rotated + quantized with act_row_scales[M]) -> Out [M, N]. */
+sioq_status_t sioq_hint6_gemm_a8_ref(const int8_t *A_i8, const float *act_row_scales,
+                                     const uint8_t *codes, const uint16_t *scales_f16,
+                                     sioq_scale_mode_t scale_mode,
+                                     uint32_t M, uint32_t N, uint32_t K,
+                                     float *out_C);
+
+/* HINT4 encode/decode/unpack/GEMM (cols % 128 == 0, cols <= SIOQ_INT8_K_MAX).
+ * scale_mode must be SIOQ_SCALE_G128_U4_SUB16 or SIOQ_SCALE_G128_LOG4_SUB16.
+ * out_codes: rows * (cols / 2) B; out_subscales: rows * (cols / 32) B;
+ * out_super_f16: rows * (cols / 128) uint16_t. */
+sioq_status_t sioq_hint4_encode(const float *W, uint32_t rows, uint32_t cols,
+                                sioq_scale_mode_t scale_mode, uint64_t rot_seed,
+                                uint8_t *out_codes, uint8_t *out_subscales,
+                                uint16_t *out_super_f16);
+
+sioq_status_t sioq_hint4_unpack_i8(const uint8_t *codes, const uint8_t *subscales,
+                                   uint32_t rows, uint32_t cols,
+                                   sioq_scale_mode_t scale_mode,
+                                   int8_t *out_w_i8);
+
+sioq_status_t sioq_hint4_decode(const uint8_t *codes, const uint8_t *subscales,
+                                const uint16_t *super_f16,
+                                uint32_t rows, uint32_t cols,
+                                sioq_scale_mode_t scale_mode, uint64_t rot_seed,
+                                float *out_W);
+
+/* Exact 0-ULP integer dot-product GEMM reference for HINT4 in rotated activation space. */
+sioq_status_t sioq_hint4_gemm_a8_ref(const int8_t *A_i8, const float *act_row_scales,
+                                     const uint8_t *codes, const uint8_t *subscales,
+                                     const uint16_t *super_f16,
+                                     sioq_scale_mode_t scale_mode,
+                                     uint32_t M, uint32_t N, uint32_t K,
+                                     float *out_C);
+
 #ifdef __cplusplus
 }
 #endif
