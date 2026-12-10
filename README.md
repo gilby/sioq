@@ -67,9 +67,9 @@ One shared 256-byte container format produces lean, page-aligned weight packs fo
 
 ---
 
-## Naming Convention (`<Model>-SiOQ-<Tier>-<ISA>`)
+## Naming Convention (`<Model>-SiOQ-<L0 | X.Ybpw>-<ISA>`)
 
-- **Precision `<Tier>`:** `L0` (lossless release weights), `2.9bpw` / `2.5bpw` (histogram-guided mixed-tier MoE), `4.0bpw` / `3.0bpw` (uniform trellis), `4b8b` (mixed 4b/8b), `NVFP4` / `Q4Q6` / `E2M3` (cross-silicon mixed-precision packs).
+- **Precision `<L0 | X.Ybpw>`:** Either `L0` (lossless release weights with zero quantization loss relative to the upstream checkpoint) or `<X.Y>bpw` (exact measured effective bits-per-weight rounded to 1 decimal place, e.g. `2.9bpw`, `4.6bpw`, `5.2bpw`, `6.1bpw`). Codec acronyms are intentionally omitted from the model pack slug—internal per-silicon tensor codecs (`NVFP4`, `E2M3`, `Q6_g64`, `Q4_g64`, `HINT4`, `HINT6`, `HINT8`, `SyAv`, `TFQ5`, etc.) are self-described inside the `.sioq` container's tensor descriptors.
 - **Hardware `<ISA>`:** `nax` (Apple M5+), `msimd` (Apple M1–M4), `sm12x` (NVIDIA DGX Spark GB10 / RTX Pro 6000 / RTX 50), `gfx115x` (AMD Strix Halo `gfx1151`), `sm8x` (A40 / A100), `sm70` (V100), `sm100` (B200 / GB200).
 
 ---
