@@ -96,6 +96,12 @@ Evaluated against unquantized `598.54 GiB` `zai-org/GLM-5.3-Flash-BF16` (`16,778
 ### 5.2 AMD RDNA 3.5 (`Strix Halo`, `gfx1151`, `226 GB/s` peak)
 - **Zero-copy `mmap` (`4 KiB`) + `hipHostRegisterMapped`:** `< 0.7–0.9 s` load at identical bandwidth to `hipMalloc`; `0-ULP` parity across `q4_aff_g64`, `q6_aff_g64`, `syav_iu8_wmma`, `nvfp4_swar`.
 - **Cold-DRAM Rotating-Bank (`>= 256 MiB`):** `q4_aff_g64` (`lm_head`, `M=1`) **`198.0 GB/s`** (`87.6%` roof), `q6_aff_g64` (`lm_head`, `M=1`) **`174.6 GB/s`** (`77.3%` roof), `syav_iu8_wmma` (`M=2048`) **`19.03 TOPS`**; measured WMMA hardware roofline: `bf16` **`51.8–55.8 TFLOPS`**, `iu8` **`54.3–55.8 TOPS`** (`1.00×` BF16), `iu4` **`106.7 TOPS`** (`2.0×`).
+- **End-to-End Multi-Round Strix Halo HIP Optimization (`gfx1151`, ROCm 7.1, strict alternating A/B):**
+  - **`Flint-1.1-SiOQ-4.6bpw-gfx115x` (`HINT4`/`HINT8` + `Flint-DFlash2`):** `c=1` DFlash2 `T=0` **`134.65 tok/s`** (`+55.1%`, `0/1024` exact parity), `T=1.0` 3-seed code/chat **`107.72 / 92.77 tok/s`** (`+42.4% / +42.0%`), `c=4` **`195.62 tok/s`** (`+28.6%`), `pp2K / pp8K` **`2,499.4 / 1,907.3 tok/s`** (`+69.6% / +56.6%`), `65K/131K` needles PASS, `228`-item `quality_suite.py` **`142/228` (`62.3%`)**. Arbitrary LCP slicing in `.sioq-kv` delivers **`10.73×`** TTFT speedup on `12K` compaction (`7,824.6 → 729.2 ms`, `0/64` exact parity) and **`9.68×`** on `4K` exact prefix (`memcmp == 0`).
+  - **`Qwen4-35B-A3B-SiOQ-7.3bpw-gfx115x` (built-in MTP `5 @ 0.55`):** `T=0` code/chat **`93.38 / 70.30 tok/s`** (`+15.3% / +7.4%`, `0`-byte parity), `T=1.0` 3-seed code/chat **`80.36 / 70.36 tok/s`** (`+15.4% / +8.9%`), `pp2K / pp8K` **`1,785.1 / 1,730.3 tok/s`** (`+13.1%` on `pp8K`), `32K` needle PASS (`1,531.5 tok/s`), `228`-item `quality_suite.py` **`195/228` (`85.5%`, `+3 pts`)**.
+- **`engines/vulkan_tf` SiOQ v0.8 (`gfx1151`, Mesa RADV 26.0.8, Vulkan 1.4.335):**
+  - Zero-copy `VK_EXT_external_memory_host` loads full 2-shard **`30.66 GiB`** `Qwen4-35B-A3B-SiOQ-7.3bpw-gfx115x` in **`864.92 ms`** (`35.4 GiB/s`, `0`-byte GPU BDA readback diff across 21 blocks).
+  - All 11 SPIR-V modules pass `spirv-val --target-env vulkan1.3` (`0` errors); all 8 GEMVs (`Q4/Q6/Q8/HINT4/HINT8`) pass `max_err <= 1.67e-6` and `0-ULP` `M1 == M16` parity (`208.7 GB/s` cold-DRAM `Q6_g64`, `81.5%` LPDDR5X peak; `18.45 TFLOPS` FP16 WMMA).
 
 ### 5.3 Apple M5 Ultra Metal 4.1 NAX (80-Core)
 - **GPU Parity Suite (`6/6 PASS`, `MTLMathModeSafe`):** `0-ULP` (`0/6,144` mismatches) on `P3` SWAR INT8, `c8w` row-slot invariance, L0 FP8 device vs register, and Direct-INT8 `SyAv t3`; E2E CPU encode <-> GPU `ring128_300` `max_abs_err = 7.15e-07`.
@@ -103,16 +109,16 @@ Evaluated against unquantized `598.54 GiB` `zai-org/GLM-5.3-Flash-BF16` (`16,778
 - **Tier-L0 Lossless Native Kernels:** `sioq_l0_fp8_device_r16` **`108.0 TF`** (`991 GB/s`), `sioq_l0_mxfp4_reg_r64` **`74.0 TF`**, `sioq_l0_nvfp4_reg` **`79.5 TF`** (`765 GB/s`).
 
 ### 5.4 NVIDIA Volta (`Tesla V100-PCIE-32GB`, `sm_70`, `900 GB/s` HBM2, `200 W` Cap, Non-P2P PCIe)
-All 6 `sm_70` packs are pure **`SIOQ0001` v0.8.0** (`SIOQ_ABI_NV_SM70 = 6`, `4 KiB`-aligned, `0` `.safetensors` files):
+All 6 `sm_70` packs are pure **`SIOQ0001` v0.8.0** (`SIOQ_ABI_NV_SM70 = 6`, `4 KiB`-aligned, `0` `.safetensors` files), after 3 optimization rounds (`V1–V3`):
 
 | Model (`SIOQ0001` `sm_70`) | Mode | `T=1.0` Code / Chat (3-seed) | `T=0` Code (Plain → Spec) | `pp2K / pp8K` (`tok/s`) | Concurrent Agg | Long-Ctx Needles | `quality_suite.py` (`228`) |
 |---|---|---:|---:|---:|---:|---|---|
-| **`Flint-1.1-SiOQ-L0-sm70`** + `Flint-DFlash2-SiOQ-5.2bpw-sm70` | TP1 (`1× V100`) | `155.53 / 134.32` | `143.9 → 193.6` | `3,386 / 2,940` | `323.7` (`c=4`) | `65K 3/3` · `250K 3/3` | `142/228` (`62.3%`) |
-| **`Flint-1.1-SiOQ-L0-sm70`** + `Flint-DFlash2-SiOQ-5.2bpw-sm70` | **TP2 (`2× V100`)** | **`165.83 / 142.18`** | `154.7 → 176.5` (`209.6` `VM=4`) | `3,282 /` **`3,012`** | **`376.5`** (`c=4`) | `65K 3/3` (`1,695`) · `250K 1/1` (`702`) | **`148/228`** (`64.9%`) |
-| **`Qwen4-35B-A3B-SiOQ-7.6bpw-sm70`** (built-in MTP) | TP1 (`1× V100`, up to `512K` ctx) | **`36.17 / 30.23`** | `17.6 →` **`50.45`** (`2.87×`) | **`481 / 504`** | `73.2` (`c=4`) | `54K 3/3` (`499 tok/s`) | **`193/228`** (`84.6%`; `97/100` GSM8K, `20/20` IF) |
-| **`Qwen4-35B-A3B-SiOQ-7.6bpw-sm70`** (built-in MTP) | **2× DP (`2× V100`)** | `36.17 / 30.23` / GPU | `50.45` / GPU | `481 / 504` / GPU | **`144.2`** (`c=8`, `1.97×`) | `54K 3/3` | **`193/228`** (`84.6%`) |
-| **`Inkling-2-Mini-SiOQ-L0-sm70`** + `Inkling-2-Mini-DFlash2-SiOQ-L0-sm70` | TP1 (`1× V100`, up to `128K` ctx) | **`19.83 / 19.46`** | `16.7 →` **`21.47`** (`+28.6%`) | **`270 / 276`** | `23.4` (`c=4`) | `55.7K 3/3` (`214 tok/s`) | **`183/228`** (`80.3%`) |
-| **`Inkling-2-Mini-SiOQ-L0-sm70`** + `Inkling-2-Mini-DFlash2-SiOQ-L0-sm70` | **2× DP (`2× V100`)** | `19.83 / 19.46` / GPU | `21.47` / GPU | `270 / 276` / GPU | **`46.4`** (`c=4`, `1.98×`) | `55.7K 3/3` | **`183/228`** (`80.3%`) |
+| **`Flint-1.1-SiOQ-L0-sm70`** + `Flint-DFlash2-SiOQ-5.2bpw-sm70` | TP1 (`1× V100`) | **`176.2 / 142.7`** | `160.7 →` **`220.8`** (`VM=6`) | **`4,398 / 3,704`** | **`365.5`** (`c=4`) | `65K 3/3` (`1,444`) · `250K 3/3` (`447`) | **`150/228`** (`65.8%`) |
+| **`Flint-1.1-SiOQ-L0-sm70`** + `Flint-DFlash2-SiOQ-5.2bpw-sm70` | **TP2 (`2× V100`)** | **`170.0 / 150.1`** | `181.5 →` **`206.3`** (`VM=6`) | **`4,865 / 4,340`** | **`378.7`** (`c=4`) | `65K 3/3` (`2,115`) · `250K 1/1` (`702`) | **`150/228`** (`65.8%`) |
+| **`Qwen4-35B-A3B-SiOQ-7.6bpw-sm70`** (built-in MTP) | TP1 (`1× V100`, up to `512K` ctx) | **`94.33 / 75.82`** | **`97.37 / 71.66`** (`c/ch`) | **`1,262 / 1,210`** | **`146.5`** (`c=4`) | `57K 3/3` (`1,188 tok/s`) | **`196/228`** (`86.0%`; `97/100` GSM8K, `20/20` IF, `8/8` LC) |
+| **`Qwen4-35B-A3B-SiOQ-7.6bpw-sm70`** (built-in MTP) | **2× DP (`2× V100`)** | `94.33 / 75.82` / GPU | `97.37 / 71.66` / GPU | `1,262 / 1,210` / GPU | **`292.9`** (`c=8`, `2.00×`) | `57K 3/3` | **`196/228`** (`86.0%`) |
+| **`Inkling-2-Mini-SiOQ-L0-sm70`** + `Inkling-2-Mini-DFlash2-SiOQ-L0-sm70` | TP1 (`1× V100`, up to `128K` ctx) | **`39.07 / 37.14`** | **`43.03 / 36.72`** (`c/ch`) | **`743 / 837`** | **`47.4`** (`c=4`) | `55.7K 3/3` (`659 tok/s`) | **`186/228`** (`81.6%`; `85/100` GSM8K, `74/100` MMLU, `8/8` LC) |
+| **`Inkling-2-Mini-SiOQ-L0-sm70`** + `Inkling-2-Mini-DFlash2-SiOQ-L0-sm70` | **2× DP (`2× V100`)** | `39.07 / 37.14` / GPU | `43.03 / 36.72` / GPU | `743 / 837` / GPU | **`94.4`** (`c=4`, `1.99×`) | `55.7K 3/3` | **`186/228`** (`81.6%`) |
 
 ---
 

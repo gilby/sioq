@@ -71,11 +71,17 @@ static sioq_status_t kv_write_all_at(int fd, uint64_t offset, const void *buf, s
     return SIOQ_OK;
 }
 
-sioq_status_t sioq_kv_cache_write_file(const char *file_path,
-                                       const sioq_kv_meta_t *meta,
-                                       const void *payload,
-                                       size_t payload_bytes) {
+sioq_status_t sioq_kv_cache_write_file_with_tokens(const char *file_path,
+                                                   const sioq_kv_meta_t *meta,
+                                                   const void *payload,
+                                                   size_t payload_bytes,
+                                                   const uint32_t *token_ids,
+                                                   uint32_t token_count,
+                                                   uint32_t swa_window) {
     if (!file_path || file_path[0] == '\0' || !meta || (payload_bytes > 0u && !payload)) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (token_count > 0u && !token_ids) {
         return SIOQ_ERR_INVALID_ARG;
     }
     if (meta->layout_kind != SIOQ_KV_LAYOUT_STANDARD &&
@@ -115,13 +121,16 @@ sioq_status_t sioq_kv_cache_write_file(const char *file_path,
 
     const uint64_t payload_off = (uint64_t)SIOQ_KV_HEADER_BYTES;
     const uint64_t crc_off = sioq_align_up(payload_off + (uint64_t)payload_bytes, 4ULL);
+    const uint64_t tok_off = (token_count > 0u) ? (crc_off + (uint64_t)stripe_count * 4ULL) : 0ULL;
+    const size_t tok_bytes = (size_t)token_count * sizeof(uint32_t);
+    const uint32_t tok_crc = (token_count > 0u) ? sioq_crc32c(token_ids, tok_bytes, 0u) : 0u;
 
     sioq_kv_file_header_t hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic = SIOQ_KV_MAGIC;
     hdr.version = SIOQ_KV_VERSION;
     hdr.header_bytes = SIOQ_KV_HEADER_BYTES;
-    hdr.flags = meta->flags;
+    hdr.flags = meta->flags | ((token_count > 0u) ? SIOQ_KV_FLAG_HAS_TOKEN_IDS : 0u);
     memcpy(hdr.target_weights_sha256, meta->key.target_weights_sha256, 32u);
     hdr.kv_profile_crc32c = (meta->key.kv_profile_crc32c != 0u)
                                 ? meta->key.kv_profile_crc32c
@@ -142,6 +151,10 @@ sioq_status_t sioq_kv_cache_write_file(const char *file_path,
     hdr.payload_offset = payload_off;
     hdr.payload_bytes = (uint64_t)payload_bytes;
     hdr.stripe_crc_offset = crc_off;
+    hdr.token_ids_offset = tok_off;
+    hdr.token_ids_count = token_count;
+    hdr.token_ids_crc32c = tok_crc;
+    hdr.swa_window = swa_window;
     hdr.header_crc32c = 0u;
     hdr.header_crc32c = sioq_crc32c(&hdr, sizeof(hdr), 0u);
 
@@ -177,6 +190,9 @@ sioq_status_t sioq_kv_cache_write_file(const char *file_path,
     if (st == SIOQ_OK && stripe_count > 0u) {
         st = kv_write_all_at(fd, crc_off, stripe_crcs, (size_t)stripe_count * sizeof(uint32_t));
     }
+    if (st == SIOQ_OK && token_count > 0u) {
+        st = kv_write_all_at(fd, tok_off, token_ids, tok_bytes);
+    }
     free(stripe_crcs);
 
     if (close(fd) != 0 && st == SIOQ_OK) {
@@ -193,15 +209,23 @@ sioq_status_t sioq_kv_cache_write_file(const char *file_path,
     return SIOQ_OK;
 }
 
+sioq_status_t sioq_kv_cache_write_file(const char *file_path,
+                                       const sioq_kv_meta_t *meta,
+                                       const void *payload,
+                                       size_t payload_bytes) {
+    return sioq_kv_cache_write_file_with_tokens(file_path, meta, payload, payload_bytes, NULL, 0u, 0u);
+}
+
 struct sioq_kv_reader {
     void                  *base;
     uint64_t               file_size;
     sioq_kv_file_header_t  hdr;
 };
 
-sioq_status_t sioq_kv_cache_open_checked(const char *file_path,
-                                         const sioq_kv_key_t *expected_key,
-                                         sioq_kv_reader_t **out_reader) {
+static sioq_status_t kv_cache_open_internal(const char *file_path,
+                                            const sioq_kv_key_t *expected_key,
+                                            bool check_prefix_hash,
+                                            sioq_kv_reader_t **out_reader) {
     if (!file_path || file_path[0] == '\0' || !out_reader) {
         return SIOQ_ERR_INVALID_ARG;
     }
@@ -250,12 +274,14 @@ sioq_status_t sioq_kv_cache_open_checked(const char *file_path,
     }
 
     if (expected_key) {
-        const bool match =
+        bool match =
             memcmp(hdr.target_weights_sha256, expected_key->target_weights_sha256, 32u) == 0 &&
             hdr.kv_profile_crc32c == expected_key->kv_profile_crc32c &&
             memcmp(hdr.engine_kv_abi_hash, expected_key->engine_kv_abi_hash, 32u) == 0 &&
-            memcmp(hdr.tokenizer_template_hash, expected_key->tokenizer_template_hash, 32u) == 0 &&
-            memcmp(hdr.prefix_xxh3_128, expected_key->prefix_xxh3_128, 16u) == 0;
+            memcmp(hdr.tokenizer_template_hash, expected_key->tokenizer_template_hash, 32u) == 0;
+        if (check_prefix_hash) {
+            match = match && (memcmp(hdr.prefix_xxh3_128, expected_key->prefix_xxh3_128, 16u) == 0);
+        }
         if (!match) {
             munmap(base, (size_t)fsize);
             return SIOQ_ERR_KEY_MISMATCH;
@@ -284,6 +310,23 @@ sioq_status_t sioq_kv_cache_open_checked(const char *file_path,
         return SIOQ_ERR_INVALID_ARG;
     }
 
+    if (hdr.token_ids_count > 0u) {
+        const uint64_t tok_bytes = (uint64_t)hdr.token_ids_count * 4ULL;
+        if ((hdr.token_ids_offset & 3ULL) != 0ULL ||
+            hdr.token_ids_offset < hdr.stripe_crc_offset + crc_table_bytes ||
+            hdr.token_ids_offset > fsize ||
+            tok_bytes > fsize - hdr.token_ids_offset) {
+            munmap(base, (size_t)fsize);
+            return SIOQ_ERR_INVALID_ARG;
+        }
+        const uint32_t got_tcrc = sioq_crc32c((const uint8_t *)base + hdr.token_ids_offset,
+                                              (size_t)tok_bytes, 0u);
+        if (got_tcrc != hdr.token_ids_crc32c) {
+            munmap(base, (size_t)fsize);
+            return SIOQ_ERR_BAD_CRC;
+        }
+    }
+
     sioq_kv_reader_t *r = (sioq_kv_reader_t *)calloc(1u, sizeof(sioq_kv_reader_t));
     if (!r) {
         munmap(base, (size_t)fsize);
@@ -294,6 +337,18 @@ sioq_status_t sioq_kv_cache_open_checked(const char *file_path,
     r->hdr = hdr;
     *out_reader = r;
     return SIOQ_OK;
+}
+
+sioq_status_t sioq_kv_cache_open_checked(const char *file_path,
+                                         const sioq_kv_key_t *expected_key,
+                                         sioq_kv_reader_t **out_reader) {
+    return kv_cache_open_internal(file_path, expected_key, true, out_reader);
+}
+
+sioq_status_t sioq_kv_cache_open_for_lcp(const char *file_path,
+                                         const sioq_kv_key_t *expected_model_key,
+                                         sioq_kv_reader_t **out_reader) {
+    return kv_cache_open_internal(file_path, expected_model_key, false, out_reader);
 }
 
 const sioq_kv_file_header_t *sioq_kv_reader_header(const sioq_kv_reader_t *r) {
@@ -309,6 +364,113 @@ const void *sioq_kv_reader_payload(const sioq_kv_reader_t *r, uint64_t *out_byte
     return (r->hdr.payload_bytes > 0ULL)
                ? (const void *)((const uint8_t *)r->base + r->hdr.payload_offset)
                : NULL;
+}
+
+const uint32_t *sioq_kv_reader_token_ids(const sioq_kv_reader_t *r, uint32_t *out_count) {
+    if (!r || r->hdr.token_ids_count == 0u || r->hdr.token_ids_offset == 0ULL) {
+        if (out_count) *out_count = 0u;
+        return NULL;
+    }
+    if (out_count) *out_count = r->hdr.token_ids_count;
+    return (const uint32_t *)((const uint8_t *)r->base + r->hdr.token_ids_offset);
+}
+
+uint32_t sioq_kv_compute_lcp(const uint32_t *prompt_ids, uint32_t prompt_len,
+                             const uint32_t *cached_ids, uint32_t cached_len) {
+    if (!prompt_ids || !cached_ids || prompt_len <= 1u || cached_len == 0u) {
+        return 0u;
+    }
+    /* Cap LCP at prompt_len - 1 so at least 1 token is always prefilled for final logits. */
+    const uint32_t cap = ((prompt_len - 1u) < cached_len) ? (prompt_len - 1u) : cached_len;
+    uint32_t lcp = 0u;
+    while (lcp < cap && prompt_ids[lcp] == cached_ids[lcp]) {
+        ++lcp;
+    }
+    return lcp;
+}
+
+static bool has_sioq_kv_suffix(const char *name);
+
+sioq_status_t sioq_kv_find_best_lcp(const char *dir_path,
+                                    const sioq_kv_key_t *expected_model_key,
+                                    const uint32_t *prompt_ids,
+                                    uint32_t prompt_len,
+                                    uint32_t min_lcp,
+                                    sioq_kv_lcp_match_t *out_match) {
+    if (!dir_path || dir_path[0] == '\0' || !prompt_ids || prompt_len <= 1u || !out_match) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    memset(out_match, 0, sizeof(*out_match));
+
+    DIR *dp = opendir(dir_path);
+    if (!dp) return SIOQ_ERR_IO;
+
+    bool found = false;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (!has_sioq_kv_suffix(de->d_name)) continue;
+        char full[1024];
+        int n = snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
+        if (n < 0 || (size_t)n >= sizeof(full)) continue;
+
+        sioq_kv_reader_t *r = NULL;
+        if (sioq_kv_cache_open_for_lcp(full, expected_model_key, &r) != SIOQ_OK || !r) {
+            continue;
+        }
+        uint32_t tcnt = 0u;
+        const uint32_t *tids = sioq_kv_reader_token_ids(r, &tcnt);
+        if (tids && tcnt > 0u) {
+            const uint32_t seq_cap = (r->hdr.seq_len > 0u && r->hdr.seq_len < tcnt) ? r->hdr.seq_len : tcnt;
+            const uint32_t lcp = sioq_kv_compute_lcp(prompt_ids, prompt_len, tids, seq_cap);
+            if (lcp >= min_lcp && lcp > 0u) {
+                const bool exact = (lcp == r->hdr.seq_len);
+                const bool better =
+                    !found ||
+                    (lcp > out_match->lcp_len) ||
+                    (lcp == out_match->lcp_len && exact && !out_match->exact_hit) ||
+                    (lcp == out_match->lcp_len && exact == out_match->exact_hit && r->hdr.seq_len < out_match->cached_seq_len);
+                if (better) {
+                    found = true;
+                    memcpy(out_match->file_path, full, (size_t)n + 1u);
+                    out_match->lcp_len = lcp;
+                    out_match->cached_seq_len = r->hdr.seq_len;
+                    out_match->exact_hit = exact;
+                    if (!exact && r->hdr.swa_window > 0u) {
+                        out_match->swa_replay_len = (lcp < r->hdr.swa_window) ? lcp : r->hdr.swa_window;
+                    } else {
+                        out_match->swa_replay_len = 0u;
+                    }
+                }
+            }
+        }
+        sioq_kv_cache_close(r);
+    }
+    closedir(dp);
+    return found ? SIOQ_OK : SIOQ_ERR_NOT_FOUND;
+}
+
+sioq_status_t sioq_kv_reader_slice_fp4_side_contig(const sioq_kv_reader_t *r,
+                                                   uint32_t lcp_len,
+                                                   const void **out_codes,
+                                                   uint64_t *out_codes_bytes,
+                                                   const void **out_scales,
+                                                   uint64_t *out_scales_bytes) {
+    if (!r || lcp_len == 0u || lcp_len > r->hdr.seq_len ||
+        r->hdr.layout_kind != SIOQ_KV_LAYOUT_SIDE_CONTIG_FP4) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    sioq_kv_fp4_side_contig_layout_t full_lay;
+    sioq_status_t st = sioq_kv_fp4_side_contig_compute(
+        r->hdr.seq_len, r->hdr.num_layers, r->hdr.num_kv_heads, r->hdr.head_dim, &full_lay);
+    if (st != SIOQ_OK || r->hdr.payload_bytes < full_lay.total_bytes) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    const uint8_t *p = (const uint8_t *)r->base + r->hdr.payload_offset;
+    if (out_codes)        *out_codes        = p + full_lay.codes_offset;
+    if (out_codes_bytes)  *out_codes_bytes  = (uint64_t)lcp_len * full_lay.token_codes_stride;
+    if (out_scales)       *out_scales       = p + full_lay.scales_offset;
+    if (out_scales_bytes) *out_scales_bytes = (uint64_t)lcp_len * full_lay.token_scale_stride;
+    return SIOQ_OK;
 }
 
 sioq_status_t sioq_kv_cache_verify_stripe(const sioq_kv_reader_t *r, uint32_t stripe_idx) {

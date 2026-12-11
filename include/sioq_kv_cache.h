@@ -30,6 +30,7 @@ extern "C" {
 #define SIOQ_KV_HEADER_BYTES        4096u
 #define SIOQ_KV_STRIPE_BYTES        (256u * 1024u)        /* 256 KiB per CRC32C stripe */
 #define SIOQ_KV_FILE_MODE           0600u                 /* Owner-only permissions */
+#define SIOQ_KV_FLAG_HAS_TOKEN_IDS  (1u << 0)             /* Stores uint32_t[token_ids_count] for arbitrary LCP slicing */
 
 typedef enum {
     SIOQ_KV_LAYOUT_STANDARD         = 0,  /* Engine-native contiguous K/V payload */
@@ -92,7 +93,11 @@ typedef struct __attribute__((packed)) {
     uint64_t          payload_offset;              /* 4096 (4 KiB aligned) */
     uint64_t          payload_bytes;               /* Total payload bytes */
     uint64_t          stripe_crc_offset;           /* Offset of uint32_t[stripe_count] table */
-    uint8_t           reserved[3880];              /* Zero-filled padding to exact 4096 bytes */
+    uint64_t          token_ids_offset;            /* 4B-aligned offset of uint32_t[token_ids_count] (0 if none) */
+    uint32_t          token_ids_count;             /* Number of stored prompt token IDs for LCP slicing */
+    uint32_t          token_ids_crc32c;            /* CRC32C over uint32_t[token_ids_count] (0 if none) */
+    uint32_t          swa_window;                  /* 0 if pure global attention; >0 (e.g. 513) for SWA replay hint */
+    uint8_t           reserved[3860];              /* Zero-filled padding to exact 4096 bytes */
 } sioq_kv_file_header_t;
 
 /* Side-contiguous per-token FP4 KV layout descriptor (codes followed by per-16 E4M3 scales) */
@@ -118,6 +123,15 @@ sioq_status_t sioq_kv_cache_write_file(const char *file_path,
                                        const void *payload,
                                        size_t payload_bytes);
 
+/* Atomic 0600 file writer storing optional prompt token_ids[] for Arbitrary LCP Slicing (0 extra RAM/SSD!) */
+sioq_status_t sioq_kv_cache_write_file_with_tokens(const char *file_path,
+                                                   const sioq_kv_meta_t *meta,
+                                                   const void *payload,
+                                                   size_t payload_bytes,
+                                                   const uint32_t *token_ids,
+                                                   uint32_t token_count,
+                                                   uint32_t swa_window);
+
 /* Zero-copy mmap reader for .sioq-kv */
 typedef struct sioq_kv_reader sioq_kv_reader_t;
 
@@ -127,8 +141,45 @@ sioq_status_t sioq_kv_cache_open_checked(const char *file_path,
                                          const sioq_kv_key_t *expected_key,
                                          sioq_kv_reader_t **out_reader);
 
+/* Opens and validates header CRC, bounds, token_ids CRC (if present), and the 4 model/ABI/profile/tokenizer
+ * fields of expected_model_key (ignoring prefix_xxh3_128 for arbitrary LCP prefix matching). */
+sioq_status_t sioq_kv_cache_open_for_lcp(const char *file_path,
+                                         const sioq_kv_key_t *expected_model_key,
+                                         sioq_kv_reader_t **out_reader);
+
 const sioq_kv_file_header_t *sioq_kv_reader_header(const sioq_kv_reader_t *r);
 const void *sioq_kv_reader_payload(const sioq_kv_reader_t *r, uint64_t *out_bytes);
+const uint32_t *sioq_kv_reader_token_ids(const sioq_kv_reader_t *r, uint32_t *out_count);
+
+/* Arbitrary Longest-Common-Prefix (LCP) Slicing helpers:
+ * - sioq_kv_compute_lcp(): returns L = longest_common_prefix(prompt, cached), capped at prompt_len - 1
+ *   so at least 1 token is always prefilled for fresh final logits.
+ * - sioq_kv_find_best_lcp(): scans *.sioq-kv in dir_path for best model/ABI-compatible LCP >= min_lcp.
+ * - sioq_kv_reader_slice_fp4_side_contig(): zero-copy in-place prefix view of [0..lcp_len) FP4 KV. */
+typedef struct {
+    char     file_path[1024];
+    uint32_t lcp_len;         /* Matched prefix length L <= min(cached_len, prompt_len - 1) */
+    uint32_t cached_seq_len;  /* Original seq_len of the winning .sioq-kv file */
+    uint32_t swa_replay_len;  /* min(L, swa_window) when L < cached_seq_len && swa_window > 0; 0 on exact hit */
+    bool     exact_hit;       /* true iff L == cached_seq_len */
+} sioq_kv_lcp_match_t;
+
+uint32_t sioq_kv_compute_lcp(const uint32_t *prompt_ids, uint32_t prompt_len,
+                             const uint32_t *cached_ids, uint32_t cached_len);
+
+sioq_status_t sioq_kv_find_best_lcp(const char *dir_path,
+                                    const sioq_kv_key_t *expected_model_key,
+                                    const uint32_t *prompt_ids,
+                                    uint32_t prompt_len,
+                                    uint32_t min_lcp,
+                                    sioq_kv_lcp_match_t *out_match);
+
+sioq_status_t sioq_kv_reader_slice_fp4_side_contig(const sioq_kv_reader_t *r,
+                                                   uint32_t lcp_len,
+                                                   const void **out_codes,
+                                                   uint64_t *out_codes_bytes,
+                                                   const void **out_scales,
+                                                   uint64_t *out_scales_bytes);
 
 /* Verify a single 256 KiB stripe or all stripes via CRC32C */
 sioq_status_t sioq_kv_cache_verify_stripe(const sioq_kv_reader_t *r, uint32_t stripe_idx);
