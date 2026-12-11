@@ -218,6 +218,11 @@ float sioq_f16_to_f32(uint16_t bits) {
  *   - SIOQ_CB_TFQ5_WEYL16       : Weyl Golden-Angle (mul = 0x61C88647, seed = 0x5A5A) Gaussian mix -> fp16
  *   - SIOQ_CB_STQ_SUBNORMAL4096 : Subnormal 1/4096 scaled fp16 codebook (exact *4096.0f epilogue fold) */
 float sioq_codebook_eval(uint16_t state16, sioq_codebook_t cb) {
+    if (cb == SIOQ_CB_POP7_I8) {
+        /* Exact septenary binomial codebook: popcount(mix16(state16) >> 26) - 3 in {-3..+3}.
+         * Exact integer values (0-ULP in fp16/fp32 and direct-int8 for NAX/WMMA/dp4a). */
+        return (float)sioq_pop7_eval_i8(state16);
+    }
     if (cb == SIOQ_CB_TFQ5_WEYL16) {
         uint32_t x = ((uint32_t)(state16 ^ 0x5A5Au) * 0x61C88647u) + 0x9E3779B9u;
         x = (x & 0x8FFF8FFFu) ^ 0x3B603B60u;

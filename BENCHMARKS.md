@@ -102,6 +102,18 @@ Evaluated against unquantized `598.54 GiB` `zai-org/GLM-5.3-Flash-BF16` (`16,778
 - **Trellis & Direct-INT8 Kernels:** `sioq_lane_ring128_300` `106.8 TF` cached (`833 GB/s` at `16r`), `sioq_syav_t3_int8` **`159.8 TOPS`** (`1.48×` vs FP16 trellis), `sioq_split_t4_int8` **`145.1 TOPS`**, `sioq_p3_uniform4_int8_striped` **`181.3 TOPS`** (`1,006 GB/s` at `16r`).
 - **Tier-L0 Lossless Native Kernels:** `sioq_l0_fp8_device_r16` **`108.0 TF`** (`991 GB/s`), `sioq_l0_mxfp4_reg_r64` **`74.0 TF`**, `sioq_l0_nvfp4_reg` **`79.5 TF`** (`765 GB/s`).
 
+### 5.4 NVIDIA Volta (`Tesla V100-PCIE-32GB`, `sm_70`, `900 GB/s` HBM2, `200 W` Cap, Non-P2P PCIe)
+All 6 `sm_70` packs are pure **`SIOQ0001` v0.8.0** (`SIOQ_ABI_NV_SM70 = 6`, `4 KiB`-aligned, `0` `.safetensors` files):
+
+| Model (`SIOQ0001` `sm_70`) | Mode | `T=1.0` Code / Chat (3-seed) | `T=0` Code (Plain → Spec) | `pp2K / pp8K` (`tok/s`) | Concurrent Agg | Long-Ctx Needles | `quality_suite.py` (`228`) |
+|---|---|---:|---:|---:|---:|---|---|
+| **`Flint-1.1-SiOQ-L0-sm70`** + `Flint-DFlash2-SiOQ-5.2bpw-sm70` | TP1 (`1× V100`) | `155.53 / 134.32` | `143.9 → 193.6` | `3,386 / 2,940` | `323.7` (`c=4`) | `65K 3/3` · `250K 3/3` | `142/228` (`62.3%`) |
+| **`Flint-1.1-SiOQ-L0-sm70`** + `Flint-DFlash2-SiOQ-5.2bpw-sm70` | **TP2 (`2× V100`)** | **`165.83 / 142.18`** | `154.7 → 176.5` (`209.6` `VM=4`) | `3,282 /` **`3,012`** | **`376.5`** (`c=4`) | `65K 3/3` (`1,695`) · `250K 1/1` (`702`) | **`148/228`** (`64.9%`) |
+| **`Qwen4-35B-A3B-SiOQ-7.6bpw-sm70`** (built-in MTP) | TP1 (`1× V100`, up to `512K` ctx) | **`36.17 / 30.23`** | `17.6 →` **`50.45`** (`2.87×`) | **`481 / 504`** | `73.2` (`c=4`) | `54K 3/3` (`499 tok/s`) | **`193/228`** (`84.6%`; `97/100` GSM8K, `20/20` IF) |
+| **`Qwen4-35B-A3B-SiOQ-7.6bpw-sm70`** (built-in MTP) | **2× DP (`2× V100`)** | `36.17 / 30.23` / GPU | `50.45` / GPU | `481 / 504` / GPU | **`144.2`** (`c=8`, `1.97×`) | `54K 3/3` | **`193/228`** (`84.6%`) |
+| **`Inkling-2-Mini-SiOQ-L0-sm70`** + `Inkling-2-Mini-DFlash2-SiOQ-L0-sm70` | TP1 (`1× V100`, up to `128K` ctx) | **`19.83 / 19.46`** | `16.7 →` **`21.47`** (`+28.6%`) | **`270 / 276`** | `23.4` (`c=4`) | `55.7K 3/3` (`214 tok/s`) | **`183/228`** (`80.3%`) |
+| **`Inkling-2-Mini-SiOQ-L0-sm70`** + `Inkling-2-Mini-DFlash2-SiOQ-L0-sm70` | **2× DP (`2× V100`)** | `19.83 / 19.46` / GPU | `21.47` / GPU | `270 / 276` / GPU | **`46.4`** (`c=4`, `1.98×`) | `55.7K 3/3` | **`183/228`** (`80.3%`) |
+
 ---
 
 ## 6. Trellis Quantizer SNR, Offline `HINT` Codec Gate & Lossless Packers

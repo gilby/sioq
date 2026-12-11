@@ -23,6 +23,9 @@
 //     wrap (zero serial dependency across all 64 weights!).
 //   - For open_seg (OPEN_CHAIN): sequential shift register seeded from open_seeds[].
 inline half2 sioq_codebook_decode_half2(ushort st0, ushort st1, uint cb_mode) {
+    if (cb_mode == 3u) {
+        return sioq_pop7_to_half2(st0, st1);
+    }
     if (cb_mode == 2u) {
         return sioq_stq_subnormal4096_to_half2(st0, st1);
     }

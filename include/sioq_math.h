@@ -43,8 +43,24 @@ void sioq_fwht128_2d_inverse(float *tile_128x128,
 double sioq_excess_kurtosis(const float *x, size_t n);
 
 /* Procedural 16-bit state -> normalized float codebook value (RMS ~= 1.0)
- * Uses clean-room Irwin-Hall / Gaussian-shaped 16-bit mixing hash. */
+ * Uses clean-room Irwin-Hall / Gaussian-shaped 16-bit mixing hash, or
+ * SIOQ_CB_POP7_I8 septenary popcount(mix16(s) >> 26) - 3 in {-3..+3}. */
 float sioq_codebook_eval(uint16_t state16, sioq_codebook_t cb);
+
+/* Direct-to-INT8 septenary POP7 codebook (SIOQ_CB_POP7_I8):
+ *   m = ((uint32_t)state16 * 0xCBAC1FEDu + 0x9E3779B9u) >> 26u  (6 mixed bits)
+ *   q = popcount(m) - 3 in {-3, -2, -1, 0, +1, +2, +3} (Binomial(6, 0.5) - 3, RMS = sqrt(1.5))
+ * Zero-LUT, 1-IMAD + popcount across Metal, CUDA, HIP, and Vulkan. */
+static inline int8_t sioq_pop7_eval_i8(uint16_t state16) {
+    const uint32_t m = ((uint32_t)state16 * 0xCBAC1FEDu + 0x9E3779B9u) >> 26u;
+#if defined(__GNUC__) || defined(__clang__)
+    return (int8_t)((int)__builtin_popcount(m) - 3);
+#else
+    uint32_t c = m - ((m >> 1u) & 0x55u);
+    c = (c & 0x33u) + ((c >> 2u) & 0x33u);
+    return (int8_t)((int)((c + (c >> 4u)) & 0x0Fu) - 3);
+#endif
+}
 
 /* Fill 65536-entry LUT (or 4096-entry for 12-bit state shifted left by 4) */
 void sioq_codebook_fill_lut16(sioq_codebook_t cb, float *lut_65536);

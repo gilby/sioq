@@ -70,6 +70,9 @@ uint32_t sioq_crc32c(const void *data, size_t len, uint32_t init_crc) {
 
 size_t sioq_ring128_group_bytes(sioq_rate_q4_t rate_q4) {
     switch (rate_q4) {
+        case SIOQ_RATE_075:
+        case SIOQ_RATE_100:
+        case SIOQ_RATE_125:
         case SIOQ_RATE_150:
         case SIOQ_RATE_175:
         case SIOQ_RATE_200:

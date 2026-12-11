@@ -179,12 +179,16 @@ Each `128 × 128` tile is rotated (`W_rot = H_128 D_L W D_R H_128`, kurtosis `42
 - **`SIOQ_CB_EXLR8_E4M3_HASH16` (`1`):** Above rounded to E4M3FN.
 - **`SIOQ_CB_TFQ5_WEYL16` (`2`):** Weyl Golden-Angle (`(state16 ^ 0x5A5A) * 0x61C88647 + 0x9E3779B9`) Gaussian mix matching `TensorFold` `TFQ5`.
 - **`SIOQ_CB_STQ_SUBNORMAL4096` (`3`):** Stores weights scaled by `2^-12` so MMA accumulates without inner-loop `* 4096.0h`, restoring `* 4096.0f` once in the `fp32` epilogue (`0`-ULP exact across all `2,047` subnormal codewords and all `|w| >= 0.25f`).
+- **`SIOQ_CB_POP7_I8` (`7`, `POP7`):** Zero-LUT septenary binomial codebook (`m = (state16 * 0xCBAC1FEDu + 0x9E3779B9u) >> 26u; q = popcount(m) - 3 ∈ {-3, -2, -1, 0, +1, +2, +3}`, exact `Binomial(6, 0.5) - 3`, `RMS = sqrt(1.5) ≈ 1.2247`, scalar Gaussian ceiling `13.39 dB`). Decodes in 1 `IMAD` + 1 `popcount` across Metal, CUDA, HIP, and Vulkan, directly into `int8` (zero FP16 detour for NAX / `iu8` WMMA / `dp4a`) and exact `fp16`/`fp32`. Built for sub-1-bit to `2.00 bpw` ultra-compact cold experts and oversized models (inspired by `@mmastrac`'s septenary `q7x` popcount trellis).
 
-### 3.2 Expanded Quarter-Step Rates (`1.50..6.00 bpw`) & `pair_major` Layout
-`SiOQ` supports coalesced `32 × 128` stripes (`uint4`/`uint2`/`uint`) across `1.50..6.00 bpw` and optional **`pair_major`** tile ordering (`[IT][OT][n] <-> [OT/2][IT][2][n]`) so an output tile pair's full `K` run is contiguous in DRAM:
+### 3.2 Expanded Quarter-Step Rates (`0.75..6.00 bpw`) & `pair_major` Layout
+`SiOQ` supports coalesced `32 × 128` stripes (`uint4`/`uint2`/`uint`) across `0.75..6.00 bpw` and optional **`pair_major`** tile ordering (`[IT][OT][n] <-> [OT/2][IT][2][n]`) so an output tile pair's full `K` run is contiguous in DRAM:
 
 | `rate_q4` | `bpw` | Bit Pattern | Group Bytes | Notes |
 | :---: | :---: | :---: | ---: | :--- |
+| `3` | `0.75` | `{0,1,1,1}` | `384 B` | Sub-1-bit `POP7` tier (`k=0` step uses `s ^ (0xA5A5 & s_mask)`) |
+| `4` | `1.00` | `{1,1,1,1}` | `512 B` | 1-bit `POP7` ultra-compact cold/mega-model tier |
+| `5` | `1.25` | `{1,1,1,2}` | `640 B` | 1.25-bit `POP7` cold expert tier |
 | `6` | `1.50` | `{1,2,1,2}` | `768 B` | Ultra-compact cold/dead tier |
 | `7` | `1.75` | `{1,2,2,2}` | `896 B` | 4-tier ultra-cold tier |
 | `8..14` | `2.00..3.50` | `{2,2,2,2}..{3,4,3,4}` | `1,024..1,792 B` | Core warm/cold tiers (`2.50b` / `3.00b` primary) |

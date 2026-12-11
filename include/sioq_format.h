@@ -166,7 +166,8 @@ typedef enum {
     SIOQ_CB_STQ_SUBNORMAL4096   = 3,   /* Subnormal 1/4096 scaled fp16 codebook (* 4096.0f epilogue) */
     SIOQ_CB_SYAV_U8             = 4,   /* v0.6.3: 3-op V=4 SyAv direct-u8 (t2, t2p5, t3; c256=32347) */
     SIOQ_CB_SPLIT_Q2_U8         = 5,   /* v0.6.3: V=4 split-trellis Q2 coarse + planar fine (t3p5; c256=5376) */
-    SIOQ_CB_SPLIT_Q3_U8         = 6    /* v0.6.3: V=4 split-trellis Q3 coarse + planar fine (t4, t5, t6) */
+    SIOQ_CB_SPLIT_Q3_U8         = 6,   /* v0.6.3: V=4 split-trellis Q3 coarse + planar fine (t4, t5, t6) */
+    SIOQ_CB_POP7_I8             = 7    /* v0.8.0: Septenary popcount(mix16(s) >> 26) - 3 in {-3..+3} (zero-LUT binomial, direct-int8) */
 } sioq_codebook_t;
 
 /* v0.6.3 direct-INT8 trellis code IDs (stored in sioq_tensor_desc_t.reserved[3]) */
@@ -183,6 +184,9 @@ typedef enum {
 
 /* Quarter-step trellis rates (bpw * 4) */
 typedef enum {
+    SIOQ_RATE_075 = 3,   /* 0.75 bpw {0,1,1,1} ->   384 B/group (3  x 128B) (sub-1-bit POP7) */
+    SIOQ_RATE_100 = 4,   /* 1.00 bpw {1,1,1,1} ->   512 B/group (4  x 128B) (1-bit POP7) */
+    SIOQ_RATE_125 = 5,   /* 1.25 bpw {1,1,1,2} ->   640 B/group (5  x 128B) (1.25-bit POP7) */
     SIOQ_RATE_150 = 6,   /* 1.50 bpw {1,2,1,2} ->   768 B/group (6  x 128B) */
     SIOQ_RATE_175 = 7,   /* 1.75 bpw {1,2,2,2} ->   896 B/group (7  x 128B) */
     SIOQ_RATE_200 = 8,   /* 2.00 bpw {2,2,2,2} -> 1,024 B/group (8  x 128B) */

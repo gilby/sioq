@@ -93,6 +93,24 @@ pub const AuxSubtype = enum(u8) {
     ple_table = 2,
 };
 
+pub const Codebook = enum(u32) {
+    exl3_hash16 = 0,
+    exlr8_e4m3_hash16 = 1,
+    tfq5_weyl16 = 2,
+    stq_subnormal4096 = 3,
+    syav_u8 = 4,
+    split_q2_u8 = 5,
+    split_q3_u8 = 6,
+    pop7_i8 = 7,
+};
+
+/// Direct-to-INT8 septenary POP7 codebook (SIOQ_CB_POP7_I8 = 7):
+/// m = (state16 * 0xCBAC1FED + 0x9E3779B9) >> 26; returns popcount(m) - 3 in {-3..+3}.
+pub fn pop7EvalI8(state16: u16) i8 {
+    const m: u32 = (@as(u32, state16) *% 0xCBAC1FED +% 0x9E3779B9) >> 26;
+    return @as(i8, @intCast(@popCount(m))) - 3;
+}
+
 pub const AUX_FLAG_REQUIRED: u8 = 1 << 0;
 pub const AUX_KNOWN_MASK_V8: u32 =
     (@as(u32, 1) << @intFromEnum(AuxSubtype.draft_vocab_map)) |

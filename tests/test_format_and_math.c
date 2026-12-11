@@ -94,8 +94,11 @@ static void test_crc32c_and_rates(void) {
         CHECK(gb == expected_bytes[i], "rate %d: got %zu expected %zu",
               (int)valid_rates[i], gb, expected_bytes[i]);
     }
+    CHECK(sioq_ring128_group_bytes(SIOQ_RATE_075) == 384u, "rate 3 (0.75 bpw) should return 384");
+    CHECK(sioq_ring128_group_bytes(SIOQ_RATE_100) == 512u, "rate 4 (1.00 bpw) should return 512");
+    CHECK(sioq_ring128_group_bytes(SIOQ_RATE_125) == 640u, "rate 5 (1.25 bpw) should return 640");
     CHECK(sioq_ring128_group_bytes((sioq_rate_q4_t)0) == 0u, "rate 0 should return 0");
-    CHECK(sioq_ring128_group_bytes((sioq_rate_q4_t)5) == 0u, "rate 5 should return 0");
+    CHECK(sioq_ring128_group_bytes((sioq_rate_q4_t)2) == 0u, "rate 2 should return 0");
     CHECK(sioq_ring128_group_bytes((sioq_rate_q4_t)15) == 0u, "rate 15 should return 0");
     CHECK(sioq_ring128_group_bytes((sioq_rate_q4_t)17) == 0u, "rate 17 should return 0");
 

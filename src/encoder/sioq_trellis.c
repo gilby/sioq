@@ -18,6 +18,9 @@
 
 static bool trellis_rate_valid(sioq_rate_q4_t rate_q4) {
     switch (rate_q4) {
+        case SIOQ_RATE_075:
+        case SIOQ_RATE_100:
+        case SIOQ_RATE_125:
         case SIOQ_RATE_150:
         case SIOQ_RATE_175:
         case SIOQ_RATE_200:
@@ -43,6 +46,9 @@ static inline size_t trellis_group_bytes(sioq_rate_q4_t rate_q4) {
 void sioq_rate_pattern(sioq_rate_q4_t rate_q4, uint8_t pat[4]) {
     if (!pat) return;
     switch (rate_q4) {
+        case SIOQ_RATE_075: pat[0] = 0; pat[1] = 1; pat[2] = 1; pat[3] = 1; break;
+        case SIOQ_RATE_100: pat[0] = 1; pat[1] = 1; pat[2] = 1; pat[3] = 1; break;
+        case SIOQ_RATE_125: pat[0] = 1; pat[1] = 1; pat[2] = 1; pat[3] = 2; break;
         case SIOQ_RATE_150: pat[0] = 1; pat[1] = 2; pat[2] = 1; pat[3] = 2; break;
         case SIOQ_RATE_175: pat[0] = 1; pat[1] = 2; pat[2] = 2; pat[3] = 2; break;
         case SIOQ_RATE_200: pat[0] = 2; pat[1] = 2; pat[2] = 2; pat[3] = 2; break;
@@ -71,6 +77,7 @@ static void pack_symbols_128(const uint8_t sym[128], const uint8_t pat[4],
     uint32_t end_bit = 0;
     for (uint32_t t = 0; t < 128u; t++) {
         uint32_t k = pat[t & 3u];
+        if (k == 0u) continue;
         uint32_t u = (uint32_t)sym[t] & ((1u << k) - 1u);
         uint32_t bit_pos = reverse_window ? (total_bits - (end_bit + k)) : end_bit;
         uint32_t widx = bit_pos >> 5;
@@ -163,6 +170,16 @@ static void viterbi_step(const float * restrict cost_prev,
                          float wn,
                          uint32_t n_states,
                          uint32_t k) {
+    if (k == 0u) {
+        /* Sub-1-bit (e.g. SIOQ_RATE_075 {0,1,1,1}): 0 bits consumed, state stays prev_s,
+         * codebook evaluated at state ^ (0xA5A5 & s_mask) to decorrelate from adjacent step. */
+        const uint32_t xmask = 0xA5A5u & (n_states - 1u);
+        for (uint32_t s = 0u; s < n_states; s++) {
+            float d = wn - lut[s ^ xmask];
+            cost_curr[s] = cost_prev[s] + d * d;
+        }
+        return;
+    }
     const uint32_t K = 1u << k;
     const uint32_t M = n_states >> k;
 
@@ -322,11 +339,15 @@ static uint32_t backtrack_128_rot(const uint8_t *bp, uint32_t bp_stride,
     for (int step = 127; step >= 0; step--) {
         uint32_t t = (rot_off + (uint32_t)step) & 127u;
         uint32_t k = pat[t & 3u];
-        uint32_t u = cur_s & ((1u << k) - 1u);
-        uint32_t base = cur_s >> k;
-        uint32_t hi = (uint32_t)bp[(size_t)step * bp_stride + base];
-        sym[t] = (uint8_t)u;
-        cur_s = base | (hi << (s_bits - k));
+        if (k == 0u) {
+            sym[t] = 0u;
+        } else {
+            uint32_t u = cur_s & ((1u << k) - 1u);
+            uint32_t base = cur_s >> k;
+            uint32_t hi = (uint32_t)bp[(size_t)step * bp_stride + base];
+            sym[t] = (uint8_t)u;
+            cur_s = base | (hi << (s_bits - k));
+        }
         if (step == 64 && out_mid_state != NULL) {
             *out_mid_state = cur_s;
         }
@@ -497,15 +518,20 @@ sioq_status_t sioq_trellis_decode_128(const uint32_t *words,
     uint8_t pat[4];
     sioq_rate_pattern(cfg->rate_q4, pat);
 
+    const uint32_t xmask = 0xA5A5u & s_mask;
     if (cfg->open_chain) {
         uint32_t s = (uint32_t)init_state & s_mask;
         uint32_t bp = 0;
         for (uint32_t t = 0; t < 128u; t++) {
             uint32_t k = pat[t & 3u];
-            uint32_t u = read_bits(words, bp, k);
-            s = ((s << k) | u) & s_mask;
-            out_w128[t] = lut[s] * scale;
-            bp += k;
+            if (k == 0u) {
+                out_w128[t] = lut[s ^ xmask] * scale;
+            } else {
+                uint32_t u = read_bits(words, bp, k);
+                s = ((s << k) | u) & s_mask;
+                out_w128[t] = lut[s] * scale;
+                bp += k;
+            }
         }
     } else {
         /* Closed ring128: stateless O(1) sliding window matching GPU sioq_lane.metal bit-for-bit! */
@@ -514,8 +540,9 @@ sioq_status_t sioq_trellis_decode_128(const uint32_t *words,
         for (uint32_t t = 0; t < 128u; t++) {
             uint32_t k = pat[t & 3u];
             end_bit += k;
-            uint32_t rev_pos = total_bits - end_bit;
+            uint32_t rev_pos = (end_bit == 0u) ? 0u : (total_bits - end_bit);
             uint32_t s = read_window_ring(words, nw, rev_pos, s_bits);
+            if (k == 0u) s ^= xmask;
             out_w128[t] = lut[s] * scale;
         }
     }

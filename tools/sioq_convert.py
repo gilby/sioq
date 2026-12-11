@@ -146,11 +146,15 @@ SIOQ_CB_STQ_SUBNORMAL4096 = 3
 SIOQ_CB_SYAV_U8 = 4
 SIOQ_CB_SPLIT_Q2_U8 = 5
 SIOQ_CB_SPLIT_Q3_U8 = 6
+SIOQ_CB_POP7_I8 = 7
 
 SIOQ_INT8_K_MAX = 131008
 SIOQ_OK = 0
 
 RATE_BPW_TO_Q4: Dict[float, int] = {
+    0.75: 3,
+    1.00: 4,
+    1.25: 5,
     1.50: 6,
     1.75: 7,
     2.00: 8,
@@ -182,6 +186,7 @@ CODEBOOK_NAME_TO_ENUM: Dict[str, int] = {
     "syav": SIOQ_CB_SYAV_U8,
     "split_q2": SIOQ_CB_SPLIT_Q2_U8,
     "split_q3": SIOQ_CB_SPLIT_Q3_U8,
+    "pop7": SIOQ_CB_POP7_I8,
 }
 
 
