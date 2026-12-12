@@ -1,7 +1,7 @@
-# SiOQ — Silicon-Optimized Quantization (`v0.9.0-beta`)
+# SiOQ — Silicon-Optimized Quantization (`v0.9.1-beta`)
 
 > [!NOTE]
-> **Beta (Pre-1.0):** SiOQ `v0.9.0-beta` (wire container ABI `0.9.0`, magic `"SIOQ0001"`, backward-compatible reader for `v0.5..v0.8`) is currently in beta. The binary container specification, header fields, tier definitions, and reference tooling are subject to change prior to `1.0`.
+> **Beta (Pre-1.0):** SiOQ `v0.9.1-beta` (wire container ABI `0.9.1`, magic `"SIOQ0001"`, backward-compatible reader for `v0.5..v0.9.0`) is currently in beta. The binary container specification, header fields, tier definitions, and reference tooling are subject to change prior to `1.0`.
 
 **SiOQ** *(pronounced "sigh-ock" — **Si**licon-**O**ptimized **Q**uantization)* is **a zero-copy mmap weight format and mixed-precision packaging/kernel** specification designed to stay hardware- and model-agnostic at the container layer while cleanly separating canonical quantization math (`Family H` & `Family T`) from silicon ISA tile ABIs (`layout_abi`) and offline static-graph export targets (`sioq_export.py`).
 
@@ -14,6 +14,11 @@ One shared 256-byte container format produces lean, page-aligned weight packs fo
 - **Pre-Converted Pure-SiOQ Models on Hugging Face (`<Model>-SiOQ-<L0 | X.Ybpw>-<ISA>`):** See the full cross-silicon table in [Pre-Converted Models & Serving Quick Start](#pre-converted-models--serving-quick-start) below (covering Apple Silicon `nax`, NVIDIA Blackwell `sm12x`, and AMD RDNA 3.5 `gfx115x`).
 
 ---
+
+## What's New in SiOQ v0.9.1
+
+- **Compact `nf4_row` Host PLE Encoding (`SIOQ_PLE_ENC_NF4_ROW`, `66 B/row` for `d=128`):** Self-describing `"SIOQPLE1"` 64-byte header + per-row `2 B` BF16 absmax + `(dim/2) B` packed 4-bit NormalFloat4 nibbles under `SIOQ_AUX_SUBTYPE_PLE_TABLE` (`reserved[11]`), cutting host RAM/disk footprint by **`-74.2%`** with **`0 B` GPU VRAM impact** (C + Zig reference codecs & zero-copy `mmap` lookup).
+- **Decoupled Scale-Only Calibration Sidecar Overlay (`"SIOQSC01"`, `.sioq-scales`):** Zero-copy `mmap` sidecar (`128 B` header + `192 B` entries) cryptographically pinned to `target_weights_sha256` that verifies base tensor `CRC32C`, rejects `NaN`/`Inf` across `FP16`/`BF16`/`FP32`/`E4M3`/`UE8M0` and composite `HI4` super-scales, and substitutes **only** `scales` pointers via `sioq_reader_tensor_views_healed()`—enabling `< 50 MB` post-quantization KL calibration patches without re-uploading multi-hundred-GB weight shards.
 
 ## What's New in SiOQ v0.9.0 (Unified Quantization Architecture)
 

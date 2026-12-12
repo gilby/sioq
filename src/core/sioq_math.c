@@ -1763,3 +1763,207 @@ sioq_status_t sioq_hint4_gemm_a8_ref(const int8_t *A_i8, const float *act_row_sc
     return sioq_hi4_gemm_i8_ref(A_i8, act_row_scales, codes, subscales, super_f16,
                                 scale_mode, M, N, K, out_C);
 }
+
+/* =========================================================================
+ * SIOQ v0.9.1: nf4_row Host PLE Table Codec (66 B/row for dim=128)
+ * ========================================================================= */
+
+const float SIOQ_NF4_LUT[16] = {
+    -1.0000000000000000f,
+    -0.6961928009986877f,
+    -0.5250730514526367f,
+    -0.39491748809814453f,
+    -0.28444138169288635f,
+    -0.18477343022823334f,
+    -0.09105003625154495f,
+     0.0000000000000000f,
+     0.07958029955625534f,
+     0.16093020141124725f,
+     0.24611230194568634f,
+     0.33791524171829224f,
+     0.44070982933044434f,
+     0.5626170039176941f,
+     0.7229568362236023f,
+     1.0000000000000000f
+};
+
+static inline uint16_t ple_f32_to_bf16_rne(float x) {
+    uint32_t u = 0u;
+    memcpy(&u, &x, sizeof(u));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return (uint16_t)((u >> 16u) | 0x0040u); /* quiet NaN */
+    }
+    const uint32_t lsb = (u >> 16u) & 1u;
+    u += 0x7FFFu + lsb;
+    return (uint16_t)(u >> 16u);
+}
+
+static inline float ple_bf16_to_f32(uint16_t b) {
+    const uint32_t u = ((uint32_t)b) << 16u;
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline uint8_t ple_nf4_nearest(float v) {
+    if (v <= -1.0f) return 0u;
+    if (v >=  1.0f) return 15u;
+    uint8_t best = 7u;
+    float best_err = fabsf(v - SIOQ_NF4_LUT[7]);
+    for (uint8_t i = 0u; i < 16u; ++i) {
+        const float err = fabsf(v - SIOQ_NF4_LUT[i]);
+        if (err < best_err) {
+            best_err = err;
+            best = i;
+        }
+    }
+    return best;
+}
+
+sioq_status_t sioq_ple_nf4_encode_row(const float *row_f32,
+                                      uint32_t dim,
+                                      uint8_t *out_row) {
+    if (!row_f32 || !out_row || dim == 0u || (dim & 1u) != 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    float amax = 0.0f;
+    for (uint32_t i = 0u; i < dim; ++i) {
+        if (!isfinite(row_f32[i])) return SIOQ_ERR_INVALID_ARG;
+        const float a = fabsf(row_f32[i]);
+        if (a > amax) amax = a;
+    }
+    const uint16_t scale_bf16 = (amax > 0.0f) ? ple_f32_to_bf16_rne(amax) : 0u;
+    out_row[0] = (uint8_t)(scale_bf16 & 0xFFu);
+    out_row[1] = (uint8_t)((scale_bf16 >> 8u) & 0xFFu);
+
+    const float scale_f32 = ple_bf16_to_f32(scale_bf16);
+    const float inv = (scale_f32 > 0.0f) ? (1.0f / scale_f32) : 0.0f;
+    uint8_t *nibbles = out_row + 2u;
+    for (uint32_t j = 0u; j < (dim >> 1u); ++j) {
+        const uint8_t q0 = (inv > 0.0f) ? ple_nf4_nearest(row_f32[2u * j] * inv) : 7u;
+        const uint8_t q1 = (inv > 0.0f) ? ple_nf4_nearest(row_f32[2u * j + 1u] * inv) : 7u;
+        nibbles[j] = (uint8_t)((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4u));
+    }
+    return SIOQ_OK;
+}
+
+sioq_status_t sioq_ple_nf4_decode_row(const uint8_t *enc_row,
+                                      uint32_t dim,
+                                      float *out_f32) {
+    if (!enc_row || !out_f32 || dim == 0u || (dim & 1u) != 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    const uint16_t scale_bf16 = (uint16_t)enc_row[0] | ((uint16_t)enc_row[1] << 8u);
+    if ((scale_bf16 & 0x7F80u) == 0x7F80u) return SIOQ_ERR_INVALID_ARG;
+    const float scale = ple_bf16_to_f32(scale_bf16);
+    const uint8_t *nibbles = enc_row + 2u;
+    for (uint32_t j = 0u; j < (dim >> 1u); ++j) {
+        const uint8_t b = nibbles[j];
+        out_f32[2u * j]      = scale * SIOQ_NF4_LUT[b & 0x0Fu];
+        out_f32[2u * j + 1u] = scale * SIOQ_NF4_LUT[(b >> 4u) & 0x0Fu];
+    }
+    return SIOQ_OK;
+}
+
+sioq_status_t sioq_ple_nf4_decode_row_bf16(const uint8_t *enc_row,
+                                           uint32_t dim,
+                                           uint16_t *out_bf16) {
+    if (!enc_row || !out_bf16 || dim == 0u || (dim & 1u) != 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    const uint16_t scale_bf16 = (uint16_t)enc_row[0] | ((uint16_t)enc_row[1] << 8u);
+    if ((scale_bf16 & 0x7F80u) == 0x7F80u) return SIOQ_ERR_INVALID_ARG;
+    const float scale = ple_bf16_to_f32(scale_bf16);
+    const uint8_t *nibbles = enc_row + 2u;
+    for (uint32_t j = 0u; j < (dim >> 1u); ++j) {
+        const uint8_t b = nibbles[j];
+        out_bf16[2u * j]      = ple_f32_to_bf16_rne(scale * SIOQ_NF4_LUT[b & 0x0Fu]);
+        out_bf16[2u * j + 1u] = ple_f32_to_bf16_rne(scale * SIOQ_NF4_LUT[(b >> 4u) & 0x0Fu]);
+    }
+    return SIOQ_OK;
+}
+
+sioq_status_t sioq_ple_table_init_header(sioq_ple_table_header_t *hdr,
+                                         sioq_ple_enc_t enc,
+                                         uint64_t num_rows,
+                                         uint32_t row_dim,
+                                         uint32_t row_stride_bytes,
+                                         uint64_t data_offset) {
+    if (!hdr || num_rows == 0ULL || (uint32_t)enc > (uint32_t)SIOQ_PLE_ENC_MAX) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    const uint32_t min_stride = sioq_ple_row_bytes(enc, row_dim);
+    if (min_stride == 0u) return SIOQ_ERR_INVALID_ARG;
+    const uint32_t eff_stride = (row_stride_bytes == 0u) ? min_stride : row_stride_bytes;
+    if (eff_stride < min_stride) return SIOQ_ERR_INVALID_ARG;
+    const uint64_t eff_off = (data_offset == 0ULL) ? (uint64_t)sizeof(sioq_ple_table_header_t) : data_offset;
+    if (eff_off < (uint64_t)sizeof(sioq_ple_table_header_t) || (eff_off & 63ULL) != 0ULL) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    memset(hdr, 0, sizeof(*hdr));
+    hdr->magic = SIOQ_PLE_MAGIC;
+    hdr->version = SIOQ_PLE_HEADER_VERSION;
+    hdr->encoding = (uint32_t)enc;
+    hdr->num_rows = num_rows;
+    hdr->row_dim = row_dim;
+    hdr->row_stride_bytes = eff_stride;
+    hdr->data_offset = eff_off;
+    hdr->flags = 0u;
+    hdr->header_crc32 = 0u;
+    hdr->header_crc32 = sioq_crc32c(hdr, sizeof(*hdr), 0u);
+    return SIOQ_OK;
+}
+
+bool sioq_ple_table_validate(const void *blob,
+                             size_t blob_bytes,
+                             sioq_ple_table_header_t *out_hdr) {
+    if (!blob || blob_bytes < sizeof(sioq_ple_table_header_t)) return false;
+    sioq_ple_table_header_t hdr;
+    memcpy(&hdr, blob, sizeof(hdr));
+    if (hdr.magic != SIOQ_PLE_MAGIC || hdr.version != SIOQ_PLE_HEADER_VERSION) return false;
+    if (hdr.encoding > (uint32_t)SIOQ_PLE_ENC_MAX) return false;
+    const uint32_t stored_crc = hdr.header_crc32;
+    hdr.header_crc32 = 0u;
+    if (sioq_crc32c(&hdr, sizeof(hdr), 0u) != stored_crc) return false;
+    hdr.header_crc32 = stored_crc;
+
+    const uint32_t min_stride = sioq_ple_row_bytes((sioq_ple_enc_t)hdr.encoding, hdr.row_dim);
+    if (min_stride == 0u || hdr.num_rows == 0ULL || hdr.row_stride_bytes < min_stride) return false;
+    if (hdr.data_offset < (uint64_t)sizeof(hdr) || (hdr.data_offset & 63ULL) != 0ULL) return false;
+    if (hdr.data_offset > (uint64_t)blob_bytes) return false;
+    if (hdr.num_rows > ((uint64_t)blob_bytes - hdr.data_offset) / (uint64_t)hdr.row_stride_bytes) {
+        return false;
+    }
+    if (out_hdr) *out_hdr = hdr;
+    return true;
+}
+
+sioq_status_t sioq_ple_table_lookup_f32(const void *blob,
+                                        size_t blob_bytes,
+                                        uint64_t row_idx,
+                                        float *out_f32) {
+    if (!blob || !out_f32) return SIOQ_ERR_INVALID_ARG;
+    sioq_ple_table_header_t hdr;
+    if (!sioq_ple_table_validate(blob, blob_bytes, &hdr)) return SIOQ_ERR_BAD_MAGIC;
+    if (row_idx >= hdr.num_rows) return SIOQ_ERR_INVALID_ARG;
+
+    const uint8_t *row_ptr = (const uint8_t *)blob + hdr.data_offset + row_idx * (uint64_t)hdr.row_stride_bytes;
+    switch ((sioq_ple_enc_t)hdr.encoding) {
+        case SIOQ_PLE_ENC_NF4_ROW:
+            return sioq_ple_nf4_decode_row(row_ptr, hdr.row_dim, out_f32);
+        case SIOQ_PLE_ENC_BF16:
+            for (uint32_t i = 0u; i < hdr.row_dim; ++i) {
+                const uint16_t b = (uint16_t)row_ptr[2u * i] | ((uint16_t)row_ptr[2u * i + 1u] << 8u);
+                out_f32[i] = ple_bf16_to_f32(b);
+            }
+            return SIOQ_OK;
+        case SIOQ_PLE_ENC_FP16:
+            for (uint32_t i = 0u; i < hdr.row_dim; ++i) {
+                const uint16_t h = (uint16_t)row_ptr[2u * i] | ((uint16_t)row_ptr[2u * i + 1u] << 8u);
+                out_f32[i] = sioq_f16_to_f32(h);
+            }
+            return SIOQ_OK;
+        default:
+            return SIOQ_ERR_UNSUPPORTED;
+    }
+}

@@ -466,6 +466,43 @@ sioq_status_t sioq_hint4_gemm_a8_ref(const int8_t *A_i8, const float *act_row_sc
                                      uint32_t M, uint32_t N, uint32_t K,
                                      float *out_C);
 
+/* =========================================================================
+ * SIOQ v0.9.1: nf4_row Host PLE Table Codec (66 B/row for dim=128)
+ * -------------------------------------------------------------------------
+ * Per-row 2 B BF16 absmax scale + (dim / 2) B packed 4-bit NormalFloat4
+ * nibbles (low nibble = even element, high nibble = odd element).
+ * ========================================================================= */
+
+extern const float SIOQ_NF4_LUT[16];
+
+sioq_status_t sioq_ple_nf4_encode_row(const float *row_f32,
+                                      uint32_t dim,
+                                      uint8_t *out_row);
+
+sioq_status_t sioq_ple_nf4_decode_row(const uint8_t *enc_row,
+                                      uint32_t dim,
+                                      float *out_f32);
+
+sioq_status_t sioq_ple_nf4_decode_row_bf16(const uint8_t *enc_row,
+                                           uint32_t dim,
+                                           uint16_t *out_bf16);
+
+sioq_status_t sioq_ple_table_init_header(sioq_ple_table_header_t *hdr,
+                                         sioq_ple_enc_t enc,
+                                         uint64_t num_rows,
+                                         uint32_t row_dim,
+                                         uint32_t row_stride_bytes,
+                                         uint64_t data_offset);
+
+bool sioq_ple_table_validate(const void *blob,
+                             size_t blob_bytes,
+                             sioq_ple_table_header_t *out_hdr);
+
+sioq_status_t sioq_ple_table_lookup_f32(const void *blob,
+                                        size_t blob_bytes,
+                                        uint64_t row_idx,
+                                        float *out_f32);
+
 #ifdef __cplusplus
 }
 #endif

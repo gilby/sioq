@@ -308,3 +308,27 @@ Version `0.9.0` consolidates all new packs onto two canonical mathematical famil
    - `sioq_compute_weights_sha256()` computes a deterministic FIPS 180-4 SHA-256 over `"SIOQ-WEIGHTS-V9\0"` + lexicographically sorted weight descriptors/payloads + sorted `REQUIRED` `AUX_BLOB`s (excluding `layout_abi`, offsets, alignment padding, and optional `AUX_BLOB`s).
    - `sioq_repack_abi()` performs single-pass lossless ABI repack preserving `weights_sha256` and `0-ULP` dequant parity across all runtime ABIs (`APPLE_NAX`, `NV_SM12X`, `AMD_GFX115X`, `INTEL_XE2`, `NV_SM90`, `AMD_CDNA3`, etc.), automatically applying the `AMD_CDNA3` (`gfx942`) `FP8 E4M3FN -> E4M3FNUZ` (`0x80 -> 0x00` scrub + exact `×2` scale re-bias, `SIOQ_ABI_FLAG_CDNA3_FNUZ`) safety guard.
    - Offline static-graph targets (client NPUs & cloud systolic ASICs) are exported from `SIOQ_ABI_CANONICAL` via `tools/sioq_export.py` (`Family H` only; procedural `Family T` trellises fail closed).
+
+---
+
+## 10. `v0.9.1` Compact `nf4_row` Host PLE Tables & `.sioq-scales` Calibration Overlays
+
+Version `0.9.1` (`version_major = 9`, `version_minor = 1`, wire magic `"SIOQ0001"`) adds two backward-compatible container extensions without allocating new container header flags or breaking existing `v0.9.0` readers:
+
+### 10.1 Compact `nf4_row` Host PLE Encoding (`SIOQ_PLE_ENC_NF4_ROW`)
+- **AUX_BLOB Metadata:** Stored inside `SIOQ_TIER_AUX_BLOB (25)` with `reserved[8] = SIOQ_AUX_SUBTYPE_PLE_TABLE (2)`, `reserved[9] = 1`, `reserved[10]` = flags (`required` bit0), and `reserved[11] = sioq_ple_enc_t` (`0 = SIOQ_PLE_ENC_BF16`, `1 = SIOQ_PLE_ENC_FP16`, `2 = SIOQ_PLE_ENC_NF4_ROW`).
+- **Self-Describing 64-Byte Table Header (`sioq_ple_table_header_t`):** Magic `"SIOQPLE1"` (`0x31454C50514F4953` LE), `version = 1`, `encoding`, `num_rows`, `row_dim`, `row_stride_bytes`, 64-byte-aligned `data_offset`, and `header_crc32`.
+- **Per-Row Wire Layout (`2 + dim / 2` bytes; `66 B/row` for `dim = 128`, `-74.2%` vs BF16):**
+  - Bytes `0..1`: little-endian `uint16_t` BF16 per-row absmax scale (`0x0000` for all-zero rows; NaN/Inf rejected).
+  - Bytes `2 .. 1 + dim/2`: packed 4-bit NormalFloat4 indices (`low nibble` = even element `2j`, `high nibble` = odd element `2j + 1`) indexed into the 16-level `SIOQ_NF4_LUT[16]` codebook (`sioq_ple_nf4_encode_row` / `sioq_ple_nf4_decode_row` / `sioq_ple_table_lookup_f32`, mirrored in `zig/sioq_loader.zig`).
+  - Reduces host RAM / disk footprint by `74.2%` with `0 B` GPU VRAM impact.
+
+### 10.2 Decoupled Scale-Only Calibration Sidecar Overlay (`"SIOQSC01"`, `.sioq-scales`)
+Strictly decoupled from immutable `.sioq` weight shards (`include/sioq_format.h`, `src/core/sioq_format.c`, `zig/sioq_loader.zig`), enabling lightweight post-quantization KL calibration patches (`< 50 MB`) on multi-hundred-GB models without re-uploading weight shards:
+- **128-Byte Header (`sioq_scale_overlay_header_t`):** Magic `"SIOQSC01"` (`0x31304353514F4953` LE), `version = 0.9.1`, `entry_count`, `flags` (`SIOQ_SCALE_OVERLAY_FLAG_REQUIRE_BASE_CRC`), `entry_table_offset`, 4 KiB-aligned `payload_offset`, mandatory non-zero `target_weights_sha256[32]`, optional `target_source_sha256[32]`, and `header_crc32`.
+- **192-Byte Per-Tensor Patch Entry (`sioq_scale_overlay_entry_t`):** `name[128]`, `expected_tier` (never `AUX_BLOB`), `expected_scale_mode`, `scale_dtype` (`RAW`, `FP16`, `BF16`, `FP32`, `E4M3`, `UE8M0`), optional `expected_base_scale_crc32`, 64 B-aligned `data_offset`, `data_bytes` (must equal base `scale_bytes > 0`), and `payload_crc32`.
+- **Fail-Closed Safety Contract (`sioq_scale_overlay_validate_against` & `sioq_reader_tensor_views_healed`):**
+  1. Verifies cryptographic binding against base container `weights_sha256` (and optional `source_sha256`) -> `SIOQ_ERR_KEY_MISMATCH` on drift.
+  2. Verifies base tensor payload `CRC32C` (and optional full container `CRC32C`) *before* substituting any scale buffer.
+  3. Rejects any `NaN` or `±Inf` across `FP16`, `BF16`, `FP32`, `E4M3` (`0x7F`/`0xFF`), `UE8M0` (`0xFF`), and composite `HI4` leading `FP16` super-scales.
+  4. Substitutes **only** the zero-copy `mmap` `scales` view; quantized `data` and `aux` pointers remain untouched.

@@ -36,14 +36,14 @@ extern "C" {
 #define SIOQ_MAGIC_V8           SIOQ_MAGIC_V6
 #define SIOQ_MAGIC_V9           SIOQ_MAGIC_V6
 #define SIOQ_MAGIC              SIOQ_MAGIC_V9
-#define SIOQ_VERSION_STR        "0.9.0"               /* Pre-1.0 semantic version (wire header encodes 0.{major}.{minor}) */
+#define SIOQ_VERSION_STR        "0.9.1"               /* Pre-1.0 semantic version (wire header encodes 0.{major}.{minor}) */
 #define SIOQ_VERSION_MAJOR_V5   5u
 #define SIOQ_VERSION_MAJOR_V6   6u
 #define SIOQ_VERSION_MAJOR_V7   7u
 #define SIOQ_VERSION_MAJOR_V8   8u
 #define SIOQ_VERSION_MAJOR_V9   9u
 #define SIOQ_VERSION_MAJOR      SIOQ_VERSION_MAJOR_V9
-#define SIOQ_VERSION_MINOR      0u                    /* v0.9.0: unified HI8/HI6/HI4 + POP25, HI4_ROW_U4, ABI_CANONICAL, weights_sha256, repack */
+#define SIOQ_VERSION_MINOR      1u                    /* v0.9.1: nf4_row Host PLE + scale-only calibration sidecar (.sioq-scales) */
 #define SIOQ_STATE_BITS_DEFAULT_V61 16u               /* Default 16-bit trellis state for Tier-2 v0.6.1 (+0.3-0.4 dB) */
 #define SIOQ_PAGE_ALIGN         16384ULL              /* 16 KiB Apple Silicon VM page */
 #define SIOQ_PAGE_ALIGN_4K      4096ULL               /* 4 KiB Linux/CUDA/ROCm VM page */
@@ -155,6 +155,112 @@ typedef enum {
 #define SIOQ_AUX_KNOWN_MASK_V8  ((1u << SIOQ_AUX_SUBTYPE_DRAFT_VOCAB_MAP) | \
                                  (1u << SIOQ_AUX_SUBTYPE_PLE_TABLE))
 #define SIOQ_AUX_KNOWN_MASK_V9  SIOQ_AUX_KNOWN_MASK_V8
+
+/* v0.9.1 Host PLE table encodings (stored in sioq_tensor_desc_t.reserved[11] when
+ * tier == SIOQ_TIER_AUX_BLOB && aux_subtype == SIOQ_AUX_SUBTYPE_PLE_TABLE, and in
+ * sioq_ple_table_header_t.encoding). */
+typedef enum {
+    SIOQ_PLE_ENC_BF16    = 0,  /* Raw BF16 rows: 2 * dim B/row (256 B/row for dim=128) */
+    SIOQ_PLE_ENC_FP16    = 1,  /* Raw FP16 rows: 2 * dim B/row (256 B/row for dim=128) */
+    SIOQ_PLE_ENC_NF4_ROW = 2   /* v0.9.1: 2 B BF16 per-row absmax + (dim/2) B packed NF4 nibbles (66 B/row for dim=128) */
+} sioq_ple_enc_t;
+
+#define SIOQ_PLE_ENC_MAX        ((uint8_t)SIOQ_PLE_ENC_NF4_ROW)
+#define SIOQ_PLE_MAGIC          0x31454C50514F4953ULL /* "SIOQPLE1" LE */
+#define SIOQ_PLE_HEADER_VERSION 1u
+
+/* Fixed-size 64-byte self-describing header for SIOQ_AUX_SUBTYPE_PLE_TABLE payloads
+ * and standalone host-mmap'd PLE tables. */
+typedef struct __attribute__((packed)) {
+    uint64_t magic;            /* SIOQ_PLE_MAGIC ("SIOQPLE1") */
+    uint32_t version;          /* SIOQ_PLE_HEADER_VERSION (1) */
+    uint32_t encoding;         /* sioq_ple_enc_t (0=BF16, 1=FP16, 2=NF4_ROW) */
+    uint64_t num_rows;         /* total lookup rows */
+    uint32_t row_dim;          /* embedding dimension per row (even for NF4_ROW) */
+    uint32_t row_stride_bytes; /* bytes per row (>= sioq_ple_row_bytes(encoding, row_dim)) */
+    uint64_t data_offset;      /* byte offset from start of blob to row 0 (>= 64, 64B-aligned) */
+    uint32_t flags;            /* reserved (0) */
+    uint32_t header_crc32;     /* CRC32C over 64-byte header with this field zeroed */
+    uint8_t  reserved[16];     /* zero-filled, pads header to exact 64 bytes */
+} sioq_ple_table_header_t;
+
+static inline uint32_t sioq_ple_row_bytes(sioq_ple_enc_t enc, uint32_t row_dim) {
+    if (row_dim == 0u) return 0u;
+    switch (enc) {
+        case SIOQ_PLE_ENC_BF16:
+        case SIOQ_PLE_ENC_FP16:
+            return (row_dim > (UINT32_MAX / 2u)) ? 0u : (row_dim * 2u);
+        case SIOQ_PLE_ENC_NF4_ROW:
+            if ((row_dim & 1u) != 0u) return 0u;
+            return 2u + (row_dim >> 1u);
+        default:
+            return 0u;
+    }
+}
+
+/* v0.9.1 Decoupled Scale-Only Calibration Sidecar Overlay ("SIOQSC01", .sioq-scales)
+ * Replaces ONLY per-channel/per-block/per-row scale buffers of verified immutable
+ * .sioq containers, cryptographically pinned to target_weights_sha256. Never modifies
+ * quantized code payloads or auxiliary blobs. */
+#define SIOQ_SCALE_OVERLAY_MAGIC  0x31304353514F4953ULL /* "SIOQSC01" LE */
+#define SIOQ_SCALE_OVERLAY_ALIGN  4096ULL
+#define SIOQ_SCALE_OVERLAY_ENTRY_ALIGN 64ULL
+#define SIOQ_SCALE_OVERLAY_FLAG_REQUIRE_BASE_CRC (1u << 0) /* Require full base container CRC verification */
+
+typedef enum {
+    SIOQ_SCALE_DTYPE_RAW   = 0,  /* Opaque/composite scales (auto-checks leading FP16 super-scales for HI4) */
+    SIOQ_SCALE_DTYPE_FP16  = 1,  /* IEEE-754 binary16 array: finite values only (no NaN/Inf) */
+    SIOQ_SCALE_DTYPE_BF16  = 2,  /* bfloat16 array: finite values only (no NaN/Inf) */
+    SIOQ_SCALE_DTYPE_FP32  = 3,  /* IEEE-754 binary32 array: finite values only (no NaN/Inf) */
+    SIOQ_SCALE_DTYPE_E4M3  = 4,  /* OCP FP8 E4M3FN array: no 0x7F/0xFF NaN bytes */
+    SIOQ_SCALE_DTYPE_UE8M0 = 5   /* OCP UE8M0 exponent array: no 0xFF NaN bytes */
+} sioq_scale_dtype_t;
+
+#define SIOQ_SCALE_DTYPE_MAX ((uint32_t)SIOQ_SCALE_DTYPE_UE8M0)
+
+/* Fixed-size 128-byte header for .sioq-scales sidecar overlay files */
+typedef struct __attribute__((packed)) {
+    uint64_t magic;                     /* SIOQ_SCALE_OVERLAY_MAGIC ("SIOQSC01") */
+    uint16_t version_major;             /* 9 */
+    uint16_t version_minor;             /* 1 */
+    uint32_t header_bytes;              /* 128 */
+    uint32_t entry_count;               /* number of patched tensors */
+    uint32_t flags;                     /* SIOQ_SCALE_OVERLAY_FLAG_* */
+    uint64_t entry_table_offset;        /* byte offset of sioq_scale_overlay_entry_t[entry_count] */
+    uint64_t payload_offset;            /* 4096-aligned start of replacement scale buffers */
+    uint64_t payload_bytes;             /* total payload bytes */
+    uint8_t  target_weights_sha256[32]; /* REQUIRED non-zero logical identity pin */
+    uint8_t  target_source_sha256[32];  /* OPTIONAL source checkpoint pin (0 if unset) */
+    uint32_t header_crc32;              /* CRC32C over 128-byte header with this field zeroed */
+    uint8_t  reserved[12];              /* zero-filled, pads header to exact 128 bytes */
+} sioq_scale_overlay_header_t;
+
+/* Fixed-size 192-byte per-tensor scale patch entry in .sioq-scales */
+typedef struct __attribute__((packed)) {
+    char     name[SIOQ_MAX_NAME_LEN];   /* Exact base tensor name */
+    uint32_t expected_tier;             /* Must match base desc->tier (never AUX_BLOB) */
+    uint32_t expected_scale_mode;       /* Must match base desc->scale_mode */
+    uint32_t scale_dtype;               /* sioq_scale_dtype_t for finite-value enforcement */
+    uint32_t expected_base_scale_crc32; /* Optional (0=skip, non-zero=must match base scale CRC32C) */
+    uint64_t data_offset;               /* 64B-aligned byte offset within sidecar file */
+    uint64_t data_bytes;                /* Must match base desc->scale_bytes (> 0) */
+    uint32_t payload_crc32;             /* CRC32C of replacement scale payload */
+    uint32_t flags;                     /* reserved (0) */
+    uint8_t  reserved[24];              /* zero-filled, pads entry to exact 192 bytes */
+} sioq_scale_overlay_entry_t;
+
+/* Writer input struct for sioq_scale_overlay_write() */
+typedef struct {
+    const char        *name;
+    uint32_t           expected_tier;
+    uint32_t           expected_scale_mode;
+    sioq_scale_dtype_t scale_dtype;
+    uint32_t           expected_base_scale_crc32;
+    const void        *scales;
+    size_t             scale_bytes;
+} sioq_scale_overlay_patch_t;
+
+typedef struct sioq_scale_overlay sioq_scale_overlay_t;
 
 typedef enum {
     SIOQ_ACT_FP16               = 0,   /* Static FP16 activations */
@@ -661,6 +767,16 @@ static inline bool sioq_desc_aux_is_required(const sioq_tensor_desc_t *d) {
     return d && ((d->reserved[10] & SIOQ_AUX_FLAG_REQUIRED) != 0u);
 }
 
+/* v0.9.1 PLE encoding metadata helpers (stored in reserved[11] for SIOQ_AUX_SUBTYPE_PLE_TABLE) */
+static inline void sioq_desc_set_ple_enc(sioq_tensor_desc_t *d, sioq_ple_enc_t enc) {
+    if (!d) return;
+    d->reserved[11] = (uint8_t)enc;
+}
+
+static inline sioq_ple_enc_t sioq_desc_ple_enc(const sioq_tensor_desc_t *d) {
+    return d ? (sioq_ple_enc_t)d->reserved[11] : SIOQ_PLE_ENC_BF16;
+}
+
 /* v0.6.3 descriptor metadata helpers (stored in reserved[1..7] without moving any v5/v6 fields) */
 static inline void sioq_desc_set_v63_meta(sioq_tensor_desc_t *d,
                                           uint8_t rot_in_log2,
@@ -790,6 +906,46 @@ sioq_status_t sioq_repack_abi(const char *src_dir,
                               uint64_t max_shard_bytes);
 
 void          sioq_reader_close(sioq_reader_t *r);
+
+/* v0.9.1: Scale-Only Calibration Sidecar Overlay ("SIOQSC01", .sioq-scales) API */
+bool          sioq_scale_buffer_is_finite(sioq_scale_dtype_t dtype,
+                                          const void *buf,
+                                          size_t bytes);
+
+sioq_status_t sioq_scale_overlay_write(const char *path,
+                                       const uint8_t target_weights_sha256[32],
+                                       const uint8_t target_source_sha256[32],
+                                       uint32_t flags,
+                                       const sioq_scale_overlay_patch_t *patches,
+                                       uint32_t patch_count);
+
+sioq_status_t sioq_scale_overlay_open(const char *path,
+                                      sioq_scale_overlay_t **out_overlay);
+
+uint32_t      sioq_scale_overlay_entry_count(const sioq_scale_overlay_t *ov);
+const sioq_scale_overlay_entry_t *sioq_scale_overlay_entry_at(const sioq_scale_overlay_t *ov,
+                                                              uint32_t idx);
+const sioq_scale_overlay_entry_t *sioq_scale_overlay_find(const sioq_scale_overlay_t *ov,
+                                                          const char *name);
+bool          sioq_scale_overlay_target_weights_sha256(const sioq_scale_overlay_t *ov,
+                                                       uint8_t out_sha256[32]);
+
+/* Fail-closed verification of overlay against base container:
+ * checks weights_sha256 (and optional source_sha256), base CRC32C integrity,
+ * tensor existence, non-AUX tier/scale_mode/scale_bytes match, optional base-scale CRC,
+ * and strict finiteness of replacement scales (including HI4 leading FP16 super-scales). */
+sioq_status_t sioq_scale_overlay_validate_against(const sioq_scale_overlay_t *ov,
+                                                  const sioq_reader_t *base);
+
+/* Zero-copy mmap view with scale-only overlay substitution (leaves data & aux untouched). */
+sioq_status_t sioq_reader_tensor_views_healed(const sioq_reader_t *r,
+                                              const sioq_scale_overlay_t *ov,
+                                              const sioq_tensor_desc_t *desc,
+                                              const void **out_data,
+                                              const void **out_scales,
+                                              const void **out_aux);
+
+void          sioq_scale_overlay_close(sioq_scale_overlay_t *ov);
 
 #ifdef __cplusplus
 }

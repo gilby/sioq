@@ -577,15 +577,295 @@ static void test_vulkan_host_profiles_and_staging(void) {
     printf("[PASS] Vulkan coop-mat device profiles (Intel Xe2 / AMD RDNA3.5-4 / NV) + 64 MiB staging + SPIR-V check\n");
 }
 
+static void test_v091_nf4_ple_and_scale_overlay(void) {
+    /* 1. nf4_row Host PLE encoding (66 B/row for dim=128, -74.2% vs BF16) */
+    CHECK(sizeof(sioq_ple_table_header_t) == 64u, "sioq_ple_table_header_t must be 64 bytes");
+    CHECK(sizeof(sioq_scale_overlay_header_t) == 128u, "sioq_scale_overlay_header_t must be 128 bytes");
+    CHECK(sizeof(sioq_scale_overlay_entry_t) == 192u, "sioq_scale_overlay_entry_t must be 192 bytes");
+    CHECK(sioq_ple_row_bytes(SIOQ_PLE_ENC_NF4_ROW, 128u) == 66u, "nf4_row(128) != 66 B");
+    CHECK(sioq_ple_row_bytes(SIOQ_PLE_ENC_BF16, 128u) == 256u, "bf16(128) != 256 B");
+    CHECK(sioq_ple_row_bytes(SIOQ_PLE_ENC_NF4_ROW, 127u) == 0u, "odd dim nf4_row must fail");
+
+    const uint32_t dim = 128u;
+    const uint64_t n_rows = 32ULL;
+    const uint32_t stride = sioq_ple_row_bytes(SIOQ_PLE_ENC_NF4_ROW, dim);
+    const size_t ple_blob_bytes = 64u + (size_t)n_rows * (size_t)stride;
+    uint8_t *ple_blob = (uint8_t *)calloc(1u, ple_blob_bytes);
+    CHECK(ple_blob != NULL, "oom ple_blob");
+
+    sioq_ple_table_header_t ple_hdr;
+    CHECK(sioq_ple_table_init_header(&ple_hdr, SIOQ_PLE_ENC_NF4_ROW, n_rows, dim, stride, 64ULL) == SIOQ_OK,
+          "ple init header failed");
+    memcpy(ple_blob, &ple_hdr, sizeof(ple_hdr));
+
+    uint64_t rng = 0xCAFEBABE12345678ULL;
+    double sig_e = 0.0, err_e = 0.0;
+    float row0_ref[128];
+    for (uint64_t r = 0ULL; r < n_rows; ++r) {
+        float row[128];
+        for (uint32_t c = 0u; c < dim; ++c) {
+            if (r == 0ULL) {
+                row[c] = 0.0f; /* exact zero row test */
+            } else {
+                float acc = 0.0f;
+                for (int k = 0; k < 6; ++k) {
+                    rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+                    acc += ((float)((rng >> 40u) & 0xFFFFFFu) / 16777216.0f) - 0.5f;
+                }
+                row[c] = acc * 0.35f;
+            }
+        }
+        if (r == 1ULL) memcpy(row0_ref, row, sizeof(row0_ref));
+        uint8_t *dst = ple_blob + 64u + (size_t)r * (size_t)stride;
+        CHECK(sioq_ple_nf4_encode_row(row, dim, dst) == SIOQ_OK, "ple nf4 encode row failed");
+
+        float dec[128];
+        uint16_t dec_bf16[128];
+        CHECK(sioq_ple_nf4_decode_row(dst, dim, dec) == SIOQ_OK, "ple nf4 decode f32 failed");
+        CHECK(sioq_ple_nf4_decode_row_bf16(dst, dim, dec_bf16) == SIOQ_OK, "ple nf4 decode bf16 failed");
+        if (r == 0ULL) {
+            for (uint32_t c = 0u; c < dim; ++c) {
+                CHECK(dec[c] == 0.0f && dec_bf16[c] == 0u, "zero row must decode to exact 0");
+            }
+        } else {
+            for (uint32_t c = 0u; c < dim; ++c) {
+                sig_e += (double)row[c] * (double)row[c];
+                const double d = (double)row[c] - (double)dec[c];
+                err_e += d * d;
+            }
+        }
+    }
+    const double sqnr_db = 10.0 * log10(sig_e / (err_e + 1e-18));
+    CHECK(sqnr_db >= 19.5, "nf4_row PLE SQNR too low: %.2f dB", sqnr_db);
+
+    /* Reject NaN input to encode_row */
+    float bad_row[128];
+    memset(bad_row, 0, sizeof(bad_row));
+    bad_row[3] = NAN;
+    uint8_t tmp_enc[66];
+    CHECK(sioq_ple_nf4_encode_row(bad_row, dim, tmp_enc) == SIOQ_ERR_INVALID_ARG,
+          "nf4_row must reject NaN");
+
+    /* 2. Store nf4_row PLE AUX_BLOB + HI8 + HI4 in a real v0.9.1 container */
+    const char *base_dir = "/tmp/sioq_v091_base_test";
+    const char *ov_path  = "/tmp/sioq_v091_test.sioq-scales";
+    char rm_cmd[256];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf %s %s", base_dir, ov_path);
+    (void)system(rm_cmd);
+
+    const uint32_t rows = 16u, cols = 128u;
+    float W[16 * 128];
+    for (uint32_t i = 0u; i < rows * cols; ++i) {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        W[i] = (((float)((rng >> 40u) & 0xFFFFFFu) / 16777216.0f) - 0.5f) * 0.5f;
+    }
+
+    int8_t hi8_q[16 * 128];
+    uint16_t hi8_sc[16];
+    CHECK(sioq_hi8_encode(W, rows, cols, SIOQ_SCALE_HI_ROW_F16, SIOQ_ROT_H128, 0x1111ULL,
+                          hi8_q, hi8_sc) == SIOQ_OK, "hi8 encode failed");
+
+    uint8_t hi4_codes[16 * 64];
+    uint8_t hi4_sub[16 * 4];
+    uint16_t hi4_sup[16];
+    CHECK(sioq_hi4_encode(W, rows, cols, SIOQ_SCALE_HI4_ROW_U4, SIOQ_ROT_H128, 0x2222ULL,
+                          true, hi4_codes, hi4_sub, hi4_sup) == SIOQ_OK, "hi4 encode failed");
+    uint8_t hi4_packed_sc[sizeof(hi4_sup) + sizeof(hi4_sub)];
+    memcpy(hi4_packed_sc, hi4_sup, sizeof(hi4_sup));
+    memcpy(hi4_packed_sc + sizeof(hi4_sup), hi4_sub, sizeof(hi4_sub));
+
+    sioq_writer_t *w = NULL;
+    CHECK(sioq_writer_open(base_dir, SIOQ_PROFILE_P3_INT8_EXACT, (64ULL << 20), &w) == SIOQ_OK,
+          "v0.9.1 writer open");
+    CHECK(sioq_writer_set_layout_abi(w, SIOQ_ABI_CANONICAL, 4096u) == SIOQ_OK, "set canonical abi");
+
+    sioq_tensor_desc_t d_hi8;
+    memset(&d_hi8, 0, sizeof(d_hi8));
+    strncpy(d_hi8.name, "layers.0.attn.q_proj", SIOQ_MAX_NAME_LEN - 1u);
+    d_hi8.tier = SIOQ_TIER_HI8;
+    d_hi8.act_mode = SIOQ_ACT_I8_ROT;
+    d_hi8.rotation = SIOQ_ROT_H128;
+    d_hi8.scale_mode = SIOQ_SCALE_HI_ROW_F16;
+    d_hi8.rows = rows;
+    d_hi8.cols = cols;
+    d_hi8.num_experts = 1u;
+    d_hi8.rot_seed_right = 0x1111ULL;
+    CHECK(sioq_writer_add_tensor(w, &d_hi8, hi8_q, sizeof(hi8_q), hi8_sc, sizeof(hi8_sc), NULL, 0u) == SIOQ_OK,
+          "add hi8 tensor");
+
+    sioq_tensor_desc_t d_hi4;
+    memset(&d_hi4, 0, sizeof(d_hi4));
+    strncpy(d_hi4.name, "layers.0.mlp.gate_proj", SIOQ_MAX_NAME_LEN - 1u);
+    d_hi4.tier = SIOQ_TIER_HI4;
+    d_hi4.act_mode = SIOQ_ACT_I8_ROT;
+    d_hi4.rotation = SIOQ_ROT_H128;
+    d_hi4.scale_mode = SIOQ_SCALE_HI4_ROW_U4;
+    d_hi4.rows = rows;
+    d_hi4.cols = cols;
+    d_hi4.num_experts = 1u;
+    d_hi4.rot_seed_right = 0x2222ULL;
+    d_hi4.reserved[0] = SIOQ_TFLAG_MSE_CLIPPED;
+    CHECK(sioq_writer_add_tensor(w, &d_hi4, hi4_codes, sizeof(hi4_codes),
+                                 hi4_packed_sc, sizeof(hi4_packed_sc), NULL, 0u) == SIOQ_OK,
+          "add hi4 tensor");
+
+    sioq_tensor_desc_t d_ple;
+    memset(&d_ple, 0, sizeof(d_ple));
+    strncpy(d_ple.name, "aux.ple_layer1_nf4", SIOQ_MAX_NAME_LEN - 1u);
+    d_ple.tier = SIOQ_TIER_AUX_BLOB;
+    sioq_desc_set_aux_meta(&d_ple, SIOQ_AUX_SUBTYPE_PLE_TABLE, 1u, SIOQ_AUX_FLAG_REQUIRED);
+    sioq_desc_set_ple_enc(&d_ple, SIOQ_PLE_ENC_NF4_ROW);
+    CHECK(sioq_writer_add_tensor(w, &d_ple, ple_blob, ple_blob_bytes, NULL, 0u, NULL, 0u) == SIOQ_OK,
+          "add ple aux blob");
+
+    CHECK(sioq_writer_finalize(w) == SIOQ_OK, "finalize v0.9.1 container");
+    sioq_writer_close(w);
+
+    sioq_reader_t *r = NULL;
+    CHECK(sioq_reader_open(base_dir, &r) == SIOQ_OK, "open v0.9.1 container");
+    CHECK(sioq_reader_verify_all(r) == SIOQ_OK, "verify v0.9.1 container");
+
+    /* Verify PLE AUX_BLOB metadata & row lookup directly from zero-copy mmap */
+    const sioq_tensor_desc_t *r_ple = sioq_reader_find_tensor(r, "aux.ple_layer1_nf4");
+    CHECK(r_ple != NULL && sioq_desc_ple_enc(r_ple) == SIOQ_PLE_ENC_NF4_ROW, "ple_enc metadata lost");
+    const void *ple_map = NULL;
+    CHECK(sioq_reader_tensor_views(r, r_ple, &ple_map, NULL, NULL) == SIOQ_OK && ple_map != NULL,
+          "ple mmap view");
+    float lookup_row1[128];
+    CHECK(sioq_ple_table_lookup_f32(ple_map, (size_t)r_ple->data_bytes, 1ULL, lookup_row1) == SIOQ_OK,
+          "ple table lookup row 1");
+    double r1_sig = 0.0, r1_err = 0.0;
+    for (uint32_t c = 0u; c < dim; ++c) {
+        r1_sig += (double)row0_ref[c] * (double)row0_ref[c];
+        const double diff = (double)row0_ref[c] - (double)lookup_row1[c];
+        r1_err += diff * diff;
+    }
+    CHECK(10.0 * log10(r1_sig / (r1_err + 1e-18)) >= 18.0, "ple mmap lookup row1 SQNR check");
+
+    /* 3. Scale-Only Calibration Sidecar Overlay (.sioq-scales) */
+    uint8_t base_wsha[32];
+    CHECK(sioq_compute_weights_sha256(r, base_wsha) == SIOQ_OK, "compute base weights_sha256");
+
+    /* Perturb scales slightly (simulating post-quantization KL healing) */
+    uint16_t healed_hi8_sc[16];
+    for (uint32_t i = 0u; i < rows; ++i) {
+        healed_hi8_sc[i] = sioq_f32_to_f16(sioq_f16_to_f32(hi8_sc[i]) * 0.985f);
+    }
+    uint8_t healed_hi4_sc[sizeof(hi4_packed_sc)];
+    memcpy(healed_hi4_sc, hi4_packed_sc, sizeof(healed_hi4_sc));
+    for (uint32_t i = 0u; i < rows; ++i) {
+        uint16_t h = sioq_f32_to_f16(sioq_f16_to_f32(hi4_sup[i]) * 1.015f);
+        memcpy(healed_hi4_sc + (size_t)i * 2u, &h, 2u);
+    }
+
+    const uint32_t base_hi8_sc_crc = sioq_crc32c(hi8_sc, sizeof(hi8_sc), 0u);
+    sioq_scale_overlay_patch_t patches[2];
+    memset(patches, 0, sizeof(patches));
+    patches[0].name = "layers.0.attn.q_proj";
+    patches[0].expected_tier = SIOQ_TIER_HI8;
+    patches[0].expected_scale_mode = SIOQ_SCALE_HI_ROW_F16;
+    patches[0].scale_dtype = SIOQ_SCALE_DTYPE_FP16;
+    patches[0].expected_base_scale_crc32 = base_hi8_sc_crc;
+    patches[0].scales = healed_hi8_sc;
+    patches[0].scale_bytes = sizeof(healed_hi8_sc);
+
+    patches[1].name = "layers.0.mlp.gate_proj";
+    patches[1].expected_tier = SIOQ_TIER_HI4;
+    patches[1].expected_scale_mode = SIOQ_SCALE_HI4_ROW_U4;
+    patches[1].scale_dtype = SIOQ_SCALE_DTYPE_RAW;
+    patches[1].expected_base_scale_crc32 = 0u;
+    patches[1].scales = healed_hi4_sc;
+    patches[1].scale_bytes = sizeof(healed_hi4_sc);
+
+    CHECK(sioq_scale_overlay_write(ov_path, base_wsha, NULL,
+                                   SIOQ_SCALE_OVERLAY_FLAG_REQUIRE_BASE_CRC,
+                                   patches, 2u) == SIOQ_OK, "scale overlay write failed");
+
+    sioq_scale_overlay_t *ov = NULL;
+    CHECK(sioq_scale_overlay_open(ov_path, &ov) == SIOQ_OK && ov != NULL, "scale overlay open failed");
+    CHECK(sioq_scale_overlay_entry_count(ov) == 2u, "overlay entry count != 2");
+    CHECK(sioq_scale_overlay_validate_against(ov, r) == SIOQ_OK, "overlay validate_against failed");
+
+    const sioq_tensor_desc_t *r_hi8 = sioq_reader_find_tensor(r, "layers.0.attn.q_proj");
+    const void *b_d = NULL, *b_s = NULL, *b_a = NULL;
+    const void *h_d = NULL, *h_s = NULL, *h_a = NULL;
+    CHECK(sioq_reader_tensor_views(r, r_hi8, &b_d, &b_s, &b_a) == SIOQ_OK, "base view");
+    CHECK(sioq_reader_tensor_views_healed(r, ov, r_hi8, &h_d, &h_s, &h_a) == SIOQ_OK, "healed view");
+    CHECK(h_d == b_d && h_a == b_a, "healed view must leave data & aux untouched");
+    CHECK(h_s != b_s && memcmp(h_s, healed_hi8_sc, sizeof(healed_hi8_sc)) == 0,
+          "healed view must substitute scales cleanly");
+    sioq_scale_overlay_close(ov);
+
+    /* 4. Negative fail-closed overlay checks */
+    /* 4a. Wrong target_weights_sha256 -> KEY_MISMATCH */
+    uint8_t wrong_sha[32];
+    memcpy(wrong_sha, base_wsha, 32u);
+    wrong_sha[0] ^= 0xFFu;
+    CHECK(sioq_scale_overlay_write(ov_path, wrong_sha, NULL, 0u, patches, 1u) == SIOQ_OK, "write wrong-sha");
+    CHECK(sioq_scale_overlay_open(ov_path, &ov) == SIOQ_OK, "open wrong-sha");
+    CHECK(sioq_scale_overlay_validate_against(ov, r) == SIOQ_ERR_KEY_MISMATCH,
+          "wrong weights_sha256 must fail closed with KEY_MISMATCH");
+    sioq_scale_overlay_close(ov);
+
+    /* 4b. NaN FP16 rejected at write time */
+    uint16_t nan_sc[16];
+    memcpy(nan_sc, healed_hi8_sc, sizeof(nan_sc));
+    nan_sc[3] = 0x7E01u; /* FP16 NaN */
+    sioq_scale_overlay_patch_t bad_p = patches[0];
+    bad_p.scales = nan_sc;
+    CHECK(sioq_scale_overlay_write(ov_path, base_wsha, NULL, 0u, &bad_p, 1u) == SIOQ_ERR_INVALID_ARG,
+          "NaN FP16 scale must be rejected");
+
+    /* 4c. NaN smuggled into HI4 leading FP16 super-scale under RAW dtype rejected by validate_against */
+    uint8_t bad_hi4_sc[sizeof(healed_hi4_sc)];
+    memcpy(bad_hi4_sc, healed_hi4_sc, sizeof(bad_hi4_sc));
+    bad_hi4_sc[0] = 0x01u;
+    bad_hi4_sc[1] = 0x7Eu; /* FP16 NaN in super-scale[0] */
+    sioq_scale_overlay_patch_t bad_hi4_p = patches[1];
+    bad_hi4_p.scales = bad_hi4_sc;
+    CHECK(sioq_scale_overlay_write(ov_path, base_wsha, NULL, 0u, &bad_hi4_p, 1u) == SIOQ_OK, "write raw hi4");
+    CHECK(sioq_scale_overlay_open(ov_path, &ov) == SIOQ_OK, "open raw hi4");
+    CHECK(sioq_scale_overlay_validate_against(ov, r) == SIOQ_ERR_INVALID_ARG,
+          "NaN in HI4 super-scale must fail closed during validate_against");
+    sioq_scale_overlay_close(ov);
+
+    /* 4d. Wrong expected_base_scale_crc32 -> BAD_CRC */
+    sioq_scale_overlay_patch_t bad_crc_p = patches[0];
+    bad_crc_p.expected_base_scale_crc32 = base_hi8_sc_crc ^ 1u;
+    CHECK(sioq_scale_overlay_write(ov_path, base_wsha, NULL, 0u, &bad_crc_p, 1u) == SIOQ_OK, "write bad-base-crc");
+    CHECK(sioq_scale_overlay_open(ov_path, &ov) == SIOQ_OK, "open bad-base-crc");
+    CHECK(sioq_scale_overlay_validate_against(ov, r) == SIOQ_ERR_BAD_CRC,
+          "base scale CRC mismatch must fail closed");
+    sioq_scale_overlay_close(ov);
+
+    /* 4e. Finite checks across BF16, FP32, E4M3, UE8M0 */
+    const uint16_t inf_bf16[2] = { 0x3F80u, 0x7F80u };
+    const float inf_f32[2] = { 1.0f, INFINITY };
+    const uint8_t nan_e4m3[2] = { 0x38u, 0xFFu };
+    const uint8_t nan_ue8m0[2] = { 0x7Fu, 0xFFu };
+    CHECK(!sioq_scale_buffer_is_finite(SIOQ_SCALE_DTYPE_BF16, inf_bf16, sizeof(inf_bf16)), "BF16 Inf");
+    CHECK(!sioq_scale_buffer_is_finite(SIOQ_SCALE_DTYPE_FP32, inf_f32, sizeof(inf_f32)), "FP32 Inf");
+    CHECK(!sioq_scale_buffer_is_finite(SIOQ_SCALE_DTYPE_E4M3, nan_e4m3, sizeof(nan_e4m3)), "E4M3 NaN");
+    CHECK(!sioq_scale_buffer_is_finite(SIOQ_SCALE_DTYPE_UE8M0, nan_ue8m0, sizeof(nan_ue8m0)), "UE8M0 NaN");
+
+    sioq_reader_close(r);
+    free(ple_blob);
+    (void)system(rm_cmd);
+
+    printf("[PASS] v0.9.1 nf4_row Host PLE (66 B/row, %.2f dB SQNR) + .sioq-scales Scale-Only Overlay (fail-closed)\n",
+           sqnr_db);
+}
+
 int main(void) {
-    printf("=== SIOQ v0.9 Unified Quantization & Cross-ABI Repack Unit Tests ===\n");
+    printf("=== SIOQ v0.9.1 Unified Quantization & Cross-ABI Repack Unit Tests ===\n");
     test_sha256_nist_vectors();
     test_pop25_codebook_and_trellis();
     test_hi8_hi6_hi4_and_hwide();
     test_v09_canonical_weights_sha256_and_repack();
     test_vulkan_host_profiles_and_staging();
+    test_v091_nf4_ple_and_scale_overlay();
     if (g_failures == 0) {
-        printf("=== ALL SIOQ v0.9 UNIFIED TESTS PASSED ===\n");
+        printf("=== ALL SIOQ v0.9.1 UNIFIED TESTS PASSED ===\n");
         return 0;
     }
     fprintf(stderr, "FAILED with %d errors\n", g_failures);

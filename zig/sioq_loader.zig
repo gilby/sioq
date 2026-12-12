@@ -27,7 +27,7 @@ pub const VERSION_MAJOR_V6: u16 = 6;
 pub const VERSION_MAJOR_V7: u16 = 7;
 pub const VERSION_MAJOR_V8: u16 = 8;
 pub const VERSION_MAJOR_V9: u16 = 9;
-pub const VERSION_MINOR: u16 = 0;
+pub const VERSION_MINOR: u16 = 1;
 
 pub const MAX_NAME_LEN: usize = 128;
 pub const MAX_SHARDS: usize = 64;
@@ -130,6 +130,239 @@ pub const AuxSubtype = enum(u8) {
     draft_vocab_map = 1,
     ple_table = 2,
 };
+
+pub const PleEncoding = enum(u8) {
+    bf16 = 0,
+    fp16 = 1,
+    nf4_row = 2,
+};
+
+pub const PLE_MAGIC: u64 = 0x31454C50514F4953; // "SIOQPLE1" LE
+pub const PLE_HEADER_VERSION: u32 = 1;
+
+pub const NF4_LUT: [16]f32 = .{
+    -1.0000000000000000,
+    -0.6961928009986877,
+    -0.5250730514526367,
+    -0.39491748809814453,
+    -0.28444138169288635,
+    -0.18477343022823334,
+    -0.09105003625154495,
+    0.0000000000000000,
+    0.07958029955625534,
+    0.16093020141124725,
+    0.24611230194568634,
+    0.33791524171829224,
+    0.44070982933044434,
+    0.5626170039176941,
+    0.7229568362236023,
+    1.0000000000000000,
+};
+
+pub const PleTableHeader = extern struct {
+    magic: u64,
+    version: u32,
+    encoding: u32,
+    num_rows: u64,
+    row_dim: u32,
+    row_stride_bytes: u32,
+    data_offset: u64,
+    flags: u32,
+    header_crc32: u32,
+    reserved: [16]u8,
+};
+
+pub fn pleRowBytes(enc: PleEncoding, row_dim: u32) u32 {
+    if (row_dim == 0) return 0;
+    return switch (enc) {
+        .bf16, .fp16 => if (row_dim > std.math.maxInt(u32) / 2) 0 else row_dim * 2,
+        .nf4_row => if ((row_dim & 1) != 0) 0 else 2 + (row_dim >> 1),
+    };
+}
+
+fn f32ToBf16Rne(x: f32) u16 {
+    var u: u32 = @bitCast(x);
+    if ((u & 0x7FFFFFFF) > 0x7F800000) return @intCast((u >> 16) | 0x0040);
+    const lsb: u32 = (u >> 16) & 1;
+    u +%= 0x7FFF + lsb;
+    return @intCast(u >> 16);
+}
+
+fn bf16ToF32(b: u16) f32 {
+    return @bitCast(@as(u32, b) << 16);
+}
+
+fn nf4Nearest(v: f32) u4 {
+    if (v <= -1.0) return 0;
+    if (v >= 1.0) return 15;
+    var best: u4 = 7;
+    var best_err: f32 = @abs(v - NF4_LUT[7]);
+    var i: usize = 0;
+    while (i < 16) : (i += 1) {
+        const err = @abs(v - NF4_LUT[i]);
+        if (err < best_err) {
+            best_err = err;
+            best = @intCast(i);
+        }
+    }
+    return best;
+}
+
+pub fn pleNf4EncodeRow(row_f32: []const f32, out_row: []u8) LoaderError!void {
+    if (row_f32.len == 0 or (row_f32.len & 1) != 0) return error.InvalidArg;
+    const need: usize = 2 + (row_f32.len >> 1);
+    if (out_row.len < need) return error.InvalidArg;
+    var amax: f32 = 0.0;
+    for (row_f32) |x| {
+        if (!std.math.isFinite(x)) return error.InvalidArg;
+        const a = @abs(x);
+        if (a > amax) amax = a;
+    }
+    const scale_bf16: u16 = if (amax > 0.0) f32ToBf16Rne(amax) else 0;
+    out_row[0] = @intCast(scale_bf16 & 0xFF);
+    out_row[1] = @intCast((scale_bf16 >> 8) & 0xFF);
+    const scale = bf16ToF32(scale_bf16);
+    const inv: f32 = if (scale > 0.0) 1.0 / scale else 0.0;
+    var j: usize = 0;
+    while (j < (row_f32.len >> 1)) : (j += 1) {
+        const q0: u8 = if (inv > 0.0) nf4Nearest(row_f32[2 * j] * inv) else 7;
+        const q1: u8 = if (inv > 0.0) nf4Nearest(row_f32[2 * j + 1] * inv) else 7;
+        out_row[2 + j] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
+    }
+}
+
+pub fn pleNf4DecodeRow(enc_row: []const u8, out_f32: []f32) LoaderError!void {
+    if (out_f32.len == 0 or (out_f32.len & 1) != 0) return error.InvalidArg;
+    const need: usize = 2 + (out_f32.len >> 1);
+    if (enc_row.len < need) return error.InvalidArg;
+    const scale_bf16: u16 = @as(u16, enc_row[0]) | (@as(u16, enc_row[1]) << 8);
+    if ((scale_bf16 & 0x7F80) == 0x7F80) return error.InvalidArg;
+    const scale = bf16ToF32(scale_bf16);
+    var j: usize = 0;
+    while (j < (out_f32.len >> 1)) : (j += 1) {
+        const b = enc_row[2 + j];
+        out_f32[2 * j] = scale * NF4_LUT[b & 0x0F];
+        out_f32[2 * j + 1] = scale * NF4_LUT[(b >> 4) & 0x0F];
+    }
+}
+
+pub fn validatePleTable(blob: []const u8) LoaderError!PleTableHeader {
+    if (blob.len < @sizeOf(PleTableHeader)) return error.BadMagic;
+    var hdr: PleTableHeader = undefined;
+    @memcpy(std.mem.asBytes(&hdr), blob[0..@sizeOf(PleTableHeader)]);
+    if (hdr.magic != PLE_MAGIC or hdr.version != PLE_HEADER_VERSION or hdr.encoding > @intFromEnum(PleEncoding.nf4_row)) {
+        return error.BadMagic;
+    }
+    const stored = hdr.header_crc32;
+    hdr.header_crc32 = 0;
+    if (crc32c(std.mem.asBytes(&hdr), 0) != stored) return error.BadCrc;
+    hdr.header_crc32 = stored;
+    const enc: PleEncoding = @enumFromInt(@as(u8, @intCast(hdr.encoding)));
+    const min_stride = pleRowBytes(enc, hdr.row_dim);
+    if (min_stride == 0 or hdr.num_rows == 0 or hdr.row_stride_bytes < min_stride) return error.InvalidArg;
+    if (hdr.data_offset < @sizeOf(PleTableHeader) or (hdr.data_offset & 63) != 0 or hdr.data_offset > blob.len) {
+        return error.InvalidArg;
+    }
+    if (hdr.num_rows > (blob.len - hdr.data_offset) / hdr.row_stride_bytes) return error.InvalidArg;
+    return hdr;
+}
+
+pub const SCALE_OVERLAY_MAGIC: u64 = 0x31304353514F4953; // "SIOQSC01" LE
+pub const SCALE_OVERLAY_ALIGN: u64 = 4096;
+pub const SCALE_OVERLAY_ENTRY_ALIGN: u64 = 64;
+pub const SCALE_OVERLAY_FLAG_REQUIRE_BASE_CRC: u32 = 1 << 0;
+
+pub const ScaleDtype = enum(u32) {
+    raw = 0,
+    fp16 = 1,
+    bf16 = 2,
+    fp32 = 3,
+    e4m3 = 4,
+    ue8m0 = 5,
+};
+
+pub const ScaleOverlayHeader = extern struct {
+    magic: u64,
+    version_major: u16,
+    version_minor: u16,
+    header_bytes: u32,
+    entry_count: u32,
+    flags: u32,
+    entry_table_offset: u64,
+    payload_offset: u64,
+    payload_bytes: u64,
+    target_weights_sha256: [32]u8,
+    target_source_sha256: [32]u8,
+    header_crc32: u32,
+    reserved: [12]u8,
+};
+
+pub const ScaleOverlayEntry = extern struct {
+    name: [MAX_NAME_LEN]u8,
+    expected_tier: u32,
+    expected_scale_mode: u32,
+    scale_dtype: u32,
+    expected_base_scale_crc32: u32,
+    data_offset: u64,
+    data_bytes: u64,
+    payload_crc32: u32,
+    flags: u32,
+    reserved: [24]u8,
+
+    pub fn nameSlice(self: *const ScaleOverlayEntry) []const u8 {
+        const end = std.mem.indexOfScalar(u8, &self.name, 0) orelse MAX_NAME_LEN;
+        return self.name[0..end];
+    }
+};
+
+pub fn scaleBufferIsFinite(dtype: ScaleDtype, buf: []const u8) bool {
+    if (buf.len == 0) return false;
+    switch (dtype) {
+        .raw => return true,
+        .fp16 => {
+            if ((buf.len & 1) != 0) return false;
+            var i: usize = 0;
+            while (i < buf.len) : (i += 2) {
+                const h: u16 = @as(u16, buf[i]) | (@as(u16, buf[i + 1]) << 8);
+                if ((h & 0x7C00) == 0x7C00) return false;
+            }
+            return true;
+        },
+        .bf16 => {
+            if ((buf.len & 1) != 0) return false;
+            var i: usize = 0;
+            while (i < buf.len) : (i += 2) {
+                const b: u16 = @as(u16, buf[i]) | (@as(u16, buf[i + 1]) << 8);
+                if ((b & 0x7F80) == 0x7F80) return false;
+            }
+            return true;
+        },
+        .fp32 => {
+            if ((buf.len & 3) != 0) return false;
+            var i: usize = 0;
+            while (i < buf.len) : (i += 4) {
+                const u: u32 = @as(u32, buf[i]) |
+                    (@as(u32, buf[i + 1]) << 8) |
+                    (@as(u32, buf[i + 2]) << 16) |
+                    (@as(u32, buf[i + 3]) << 24);
+                if ((u & 0x7F800000) == 0x7F800000) return false;
+            }
+            return true;
+        },
+        .e4m3 => {
+            for (buf) |x| {
+                if ((x & 0x7F) == 0x7F) return false;
+            }
+            return true;
+        },
+        .ue8m0 => {
+            for (buf) |x| {
+                if (x == 0xFF) return false;
+            }
+            return true;
+        },
+    }
+}
 
 pub const Codebook = enum(u32) {
     exl3_hash16 = 0,
@@ -341,6 +574,9 @@ comptime {
     if (@sizeOf(KvProfile) != 16) @compileError("KvProfile must be exact 16 bytes");
     if (@sizeOf(ExpertTierEntry) != 32) @compileError("ExpertTierEntry must be exact 32 bytes");
     if (@sizeOf(RowblkRateEntry) != 16) @compileError("RowblkRateEntry must be exact 16 bytes");
+    if (@sizeOf(PleTableHeader) != 64) @compileError("PleTableHeader must be exact 64 bytes");
+    if (@sizeOf(ScaleOverlayHeader) != 128) @compileError("ScaleOverlayHeader must be exact 128 bytes");
+    if (@sizeOf(ScaleOverlayEntry) != 192) @compileError("ScaleOverlayEntry must be exact 192 bytes");
 }
 
 /// Reflected Castagnoli CRC32C (0x82F63B78), bit-exact to `sioq_crc32c`.
@@ -365,6 +601,8 @@ pub const LoaderError = error{
     Unsupported,
     Overflow,
     OutOfMemory,
+    NotFound,
+    KeyMismatch,
 };
 
 pub const ShardMapping = struct {
@@ -568,6 +806,169 @@ pub const SioqLoader = struct {
         }
         return false;
     }
+
+    pub fn tensorViewsHealed(
+        self: *const SioqLoader,
+        ov: ?*const ScaleOverlay,
+        d: *const TensorDesc,
+    ) LoaderError!TensorViews {
+        var v = try self.tensorViews(d);
+        const overlay = ov orelse return v;
+        const e = overlay.find(d.nameSlice()) orelse return v;
+        if (d.tier == @intFromEnum(Tier.aux_blob) or
+            d.tier != e.expected_tier or
+            d.scale_mode != e.expected_scale_mode or
+            d.scale_bytes != e.data_bytes)
+        {
+            return error.InvalidArg;
+        }
+        v.scales = overlay.mem[@intCast(e.data_offset)..@intCast(e.data_offset + e.data_bytes)];
+        return v;
+    }
+};
+
+pub const ScaleOverlay = struct {
+    mem: []align(std.heap.page_size_min) const u8,
+    header: ScaleOverlayHeader,
+    entries: []const ScaleOverlayEntry,
+
+    pub fn open(path: []const u8) LoaderError!ScaleOverlay {
+        if (path.len == 0 or path.len >= 1024) return error.InvalidArg;
+        var path_buf: [1024]u8 = undefined;
+        @memcpy(path_buf[0..path.len], path);
+        path_buf[path.len] = 0;
+        const path_z: [:0]const u8 = path_buf[0..path.len :0];
+        const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        if (fd < 0) return error.IoError;
+        defer _ = std.c.close(fd);
+
+        var sb: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &sb) != 0 or sb.size < @sizeOf(ScaleOverlayHeader)) return error.BadMagic;
+        const fsize: usize = @intCast(sb.size);
+
+        const mapped = posix.mmap(
+            null,
+            fsize,
+            .{ .READ = true },
+            .{ .TYPE = .PRIVATE },
+            fd,
+            0,
+        ) catch return error.IoError;
+        errdefer posix.munmap(mapped);
+
+        var hdr: ScaleOverlayHeader = undefined;
+        @memcpy(std.mem.asBytes(&hdr), mapped[0..@sizeOf(ScaleOverlayHeader)]);
+        if (hdr.magic != SCALE_OVERLAY_MAGIC or
+            hdr.header_bytes != @sizeOf(ScaleOverlayHeader) or
+            hdr.entry_count == 0 or
+            isAllZero(&hdr.target_weights_sha256))
+        {
+            return error.BadMagic;
+        }
+        const stored_crc = hdr.header_crc32;
+        hdr.header_crc32 = 0;
+        if (crc32c(std.mem.asBytes(&hdr), 0) != stored_crc) return error.BadCrc;
+        hdr.header_crc32 = stored_crc;
+
+        const tbl_bytes: u64 = @as(u64, hdr.entry_count) * @sizeOf(ScaleOverlayEntry);
+        if (hdr.entry_table_offset < @sizeOf(ScaleOverlayHeader) or
+            hdr.entry_table_offset > fsize or
+            tbl_bytes > fsize - hdr.entry_table_offset or
+            hdr.payload_offset < hdr.entry_table_offset + tbl_bytes or
+            (hdr.payload_offset & (SCALE_OVERLAY_ALIGN - 1)) != 0 or
+            hdr.payload_offset > fsize or
+            hdr.payload_bytes > fsize - hdr.payload_offset)
+        {
+            return error.InvalidArg;
+        }
+
+        const raw_ptr: [*]const ScaleOverlayEntry = @ptrCast(@alignCast(mapped.ptr + @as(usize, @intCast(hdr.entry_table_offset))));
+        const entries = raw_ptr[0..hdr.entry_count];
+        for (entries, 0..) |e, idx| {
+            if (e.name[0] == 0 or e.name[MAX_NAME_LEN - 1] != 0 or
+                e.expected_tier == @intFromEnum(Tier.aux_blob) or
+                e.expected_tier > TIER_MAX or
+                e.expected_scale_mode > @intFromEnum(ScaleMode.hi4_row_u4) or
+                e.scale_dtype > @intFromEnum(ScaleDtype.ue8m0) or
+                e.data_bytes == 0 or
+                (e.data_offset & (SCALE_OVERLAY_ENTRY_ALIGN - 1)) != 0 or
+                e.data_offset < hdr.payload_offset or
+                e.data_offset > fsize or
+                e.data_bytes > fsize - e.data_offset)
+            {
+                return error.InvalidArg;
+            }
+            var j: usize = 0;
+            while (j < idx) : (j += 1) {
+                if (std.mem.eql(u8, entries[j].nameSlice(), e.nameSlice())) return error.InvalidArg;
+            }
+            const slice = mapped[@intCast(e.data_offset)..@intCast(e.data_offset + e.data_bytes)];
+            if (crc32c(slice, 0) != e.payload_crc32) return error.BadCrc;
+            const dt: ScaleDtype = @enumFromInt(e.scale_dtype);
+            if (!scaleBufferIsFinite(dt, slice)) return error.InvalidArg;
+        }
+
+        return .{ .mem = mapped, .header = hdr, .entries = entries };
+    }
+
+    pub fn close(self: *ScaleOverlay) void {
+        posix.munmap(self.mem);
+        self.entries = &.{};
+    }
+
+    pub fn find(self: *const ScaleOverlay, name: []const u8) ?*const ScaleOverlayEntry {
+        for (self.entries) |*e| {
+            if (std.mem.eql(u8, e.nameSlice(), name)) return e;
+        }
+        return null;
+    }
+
+    pub fn validateAgainst(self: *const ScaleOverlay, base: *const SioqLoader) LoaderError!void {
+        if (isAllZero(&base.header.weights_sha256) or
+            !std.mem.eql(u8, &self.header.target_weights_sha256, &base.header.weights_sha256))
+        {
+            return error.KeyMismatch;
+        }
+        if (!isAllZero(&self.header.target_source_sha256) and
+            !std.mem.eql(u8, &self.header.target_source_sha256, &base.header.source_sha256))
+        {
+            return error.KeyMismatch;
+        }
+        if ((self.header.flags & SCALE_OVERLAY_FLAG_REQUIRE_BASE_CRC) != 0) {
+            try base.verifyAll();
+        }
+        for (self.entries) |e| {
+            const d = base.findTensor(e.nameSlice()) orelse return error.NotFound;
+            if (d.tier == @intFromEnum(Tier.aux_blob)) return error.Unsupported;
+            if (d.tier != e.expected_tier or
+                d.scale_mode != e.expected_scale_mode or
+                d.scale_bytes == 0 or
+                d.scale_bytes != e.data_bytes)
+            {
+                return error.InvalidArg;
+            }
+            const bv = try base.tensorViews(d);
+            var base_crc: u32 = 0;
+            if (bv.data) |b| base_crc = crc32c(b, base_crc);
+            if (bv.scales) |b| base_crc = crc32c(b, base_crc);
+            if (bv.aux) |b| base_crc = crc32c(b, base_crc);
+            if (base_crc != d.payload_crc32) return error.BadCrc;
+            if (e.expected_base_scale_crc32 != 0) {
+                if (crc32c(bv.scales.?, 0) != e.expected_base_scale_crc32) return error.BadCrc;
+            }
+            if (d.tier == @intFromEnum(Tier.hi4) and e.scale_dtype == @intFromEnum(ScaleDtype.raw)) {
+                const need_super: u64 = if (d.scale_mode == @intFromEnum(ScaleMode.hi4_row_u4) or
+                    d.scale_mode == @intFromEnum(ScaleMode.hi_row_f16))
+                    @as(u64, d.rows) * 2
+                else
+                    @as(u64, d.rows) * @as(u64, d.cols >> 7) * 2;
+                const ov_slice = self.mem[@intCast(e.data_offset)..@intCast(e.data_offset + e.data_bytes)];
+                if (need_super > ov_slice.len or !scaleBufferIsFinite(.fp16, ov_slice[0..@intCast(need_super)])) {
+                    return error.InvalidArg;
+                }
+            }
+        }
+    }
 };
 
 fn isAllZero(buf: []const u8) bool {
@@ -757,4 +1158,45 @@ test "sioq_loader v0.8 roundtrip, kv_profile, and fail-closed aux_blob" {
         _ = std.c.pwrite(fd, &buf, buf.len, 0);
     }
     try std.testing.expectError(error.Unsupported, SioqLoader.open(dir));
+}
+
+test "sioq_loader v0.9.1 nf4_row PLE codec and scale-only overlay" {
+    try std.testing.expectEqual(@as(u32, 66), pleRowBytes(.nf4_row, 128));
+    try std.testing.expectEqual(@as(u32, 256), pleRowBytes(.bf16, 128));
+
+    // Roundtrip a 128-dim Gaussian-like row through nf4_row and verify SQNR > 19 dB
+    var src: [128]f32 = undefined;
+    var state: u32 = 0x12345678;
+    for (&src) |*v| {
+        var acc: f32 = 0.0;
+        var k: usize = 0;
+        while (k < 6) : (k += 1) {
+            state = state *% 1664525 +% 1013904223;
+            acc += (@as(f32, @floatFromInt(state >> 8)) / 16777216.0) - 0.5;
+        }
+        v.* = acc * 0.4;
+    }
+    var enc: [66]u8 = undefined;
+    try pleNf4EncodeRow(&src, &enc);
+    var dec: [128]f32 = undefined;
+    try pleNf4DecodeRow(&enc, &dec);
+    var sig: f64 = 0.0;
+    var err_e: f64 = 0.0;
+    for (src, dec) |a, b| {
+        sig += @as(f64, a) * @as(f64, a);
+        const d = @as(f64, a) - @as(f64, b);
+        err_e += d * d;
+    }
+    const sqnr_db = 10.0 * @log10(sig / err_e);
+    try std.testing.expect(sqnr_db > 19.0);
+
+    // Verify finite scale checks reject NaN/Inf across all dtypes
+    const ok_fp16 = [_]u8{ 0x00, 0x3C, 0x00, 0xBC }; // 1.0, -1.0
+    const nan_fp16 = [_]u8{ 0x01, 0x7E, 0x00, 0x3C }; // NaN, 1.0
+    try std.testing.expect(scaleBufferIsFinite(.fp16, &ok_fp16));
+    try std.testing.expect(!scaleBufferIsFinite(.fp16, &nan_fp16));
+    const ok_e4m3 = [_]u8{ 0x38, 0x40 };
+    const nan_e4m3 = [_]u8{ 0x38, 0x7F };
+    try std.testing.expect(scaleBufferIsFinite(.e4m3, &ok_e4m3));
+    try std.testing.expect(!scaleBufferIsFinite(.e4m3, &nan_e4m3));
 }
