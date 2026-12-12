@@ -81,10 +81,13 @@ SIOQ_ACT_INT8_ROT = 2
 
 SIOQ_ROT_NONE = 0
 SIOQ_ROT_FWHT128_2D_SIGNS = 1
+SIOQ_ROT_HWIDE = 2
 
 SIOQ_SCALE_NONE = 0
+SIOQ_SCALE_HI_ROW_F16 = 11
 SIOQ_SCALE_G128_FP16_HINT = 12
 SIOQ_SCALE_G128_U4_SUB16 = 13
+SIOQ_SCALE_HI4_ROW_U4 = 15
 
 # Canonical deterministic SplitMix64 sign seed shared across input-side FWHT-128 projections
 SIOQ_HINT_SEED_RIGHT = 0x510C000800000001
@@ -211,23 +214,49 @@ def splitmix_signs_np(seed: int, n: int) -> np.ndarray:
     return out
 
 
-def make_h128_np() -> np.ndarray:
+def make_h_pow2_np(w: int) -> np.ndarray:
     h = np.array([[1.0]], dtype=np.float32)
-    while h.shape[0] < 128:
+    while h.shape[0] < w:
         h = np.block([[h, h], [h, -h]])
-    return (h / math.sqrt(128.0)).astype(np.float32)
+    return (h / math.sqrt(float(w))).astype(np.float32)
+
+
+def make_h128_np() -> np.ndarray:
+    return make_h_pow2_np(128)
+
+
+def rot_wide_width(cols: int) -> int:
+    w = 4096
+    while w > 128 and (w > cols or (cols % w) != 0):
+        w >>= 1
+    return w
 
 
 class HintQuantizer:
     def __init__(self, use_mlx: bool = True, max_k: int = 16384) -> None:
         self.use_mlx = bool(use_mlx and mx is not None)
         self.h128_np = make_h128_np()
+        self._hwide_np: Dict[int, np.ndarray] = {128: self.h128_np}
+        self._hwide_mx: Dict[int, Any] = {}
         self.signs_np = splitmix_signs_np(SIOQ_HINT_SEED_RIGHT, max_k)
         if self.use_mlx:
             self.h128_mx = mx.array(self.h128_np, dtype=mx.float32)
+            self._hwide_mx[128] = self.h128_mx
             self.signs_mx = mx.array(self.signs_np, dtype=mx.float32)
             self.m16_mx = mx.arange(1, 17, dtype=mx.float32).reshape(1, 1, 1, 1, 16)
             mx.eval(self.h128_mx, self.signs_mx, self.m16_mx)
+
+    def _get_hwide_np(self, w: int) -> np.ndarray:
+        if w not in self._hwide_np:
+            self._hwide_np[w] = make_h_pow2_np(w)
+        return self._hwide_np[w]
+
+    def _get_hwide_mx(self, w: int):
+        if w not in self._hwide_mx:
+            arr = mx.array(self._get_hwide_np(w), dtype=mx.float32)
+            mx.eval(arr)
+            self._hwide_mx[w] = arr
+        return self._hwide_mx[w]
 
     def _to_f32_mx(self, raw_bytes: memoryview, dtype: str, shape: Tuple[int, ...]):
         if dtype == "BF16":
@@ -309,6 +338,164 @@ class HintQuantizer:
         subs = c_u4[..., 0] | (c_u4[..., 1] << 4)
         return codes.tobytes(), sup_f16.squeeze(-1).tobytes(), subs.tobytes()
 
+    def quant_hi4_row_u4(
+        self, raw_bytes: memoryview, dtype: str, rows: int, cols: int, mse_clip: bool = True
+    ) -> Tuple[bytes, bytes, bytes]:
+        """SiOQ v0.9.0 HI4_ROW_U4: MSE-clipped per-row FP16 super + per-16 U4 sub.
+        Returns (codes_u8 [R, K/2], super_f16 [R], subs_u8 [R, K/32])."""
+        assert cols % 128 == 0
+        nb = cols // 128
+        alphas = (1.00, 0.94, 0.88, 0.82, 0.76, 0.70, 0.64) if mse_clip else (1.00,)
+        if self.use_mlx:
+            w = self._to_f32_mx(raw_bytes, dtype, (rows, cols))
+            x = ((w * self.signs_mx[:cols]).reshape(rows, nb, 128) @ self.h128_mx).reshape(rows, cols)
+            amax = mx.max(mx.abs(x), axis=-1, keepdims=True)  # [R, 1]
+            sup0 = mx.where(amax > 1e-12, amax / 112.0, 1.0)
+            sub = x.reshape(rows, cols // 16, 16)  # [R, K/16, 16]
+            m16 = self.m16_mx.reshape(1, 1, 1, 16)
+
+            def _eval_alpha(sup_cand_f16):
+                sup_f32 = sup_cand_f16.astype(mx.float32)[:, :, None, None]  # [R, 1, 1, 1]
+                step = sup_f32 * m16
+                inv_step = mx.where(step > 1e-20, 1.0 / step, 0.0)
+                q = mx.clip(mx.round(sub[..., None] * inv_step), -7.0, 7.0)
+                err_sb = mx.sum((sub[..., None] - q * step) ** 2, axis=-2)  # [R, K/16, 16]
+                return mx.sum(mx.min(err_sb, axis=-1), axis=-1)  # [R]
+
+            best_sup_f16 = sup0.astype(mx.float16)
+            if mse_clip:
+                best_err = mx.full((rows,), 1e30, dtype=mx.float32)
+                best_al = mx.ones((rows, 1), dtype=mx.float32)
+                for al in alphas:
+                    cand = (sup0 * al).astype(mx.float16)
+                    cand_ok = cand.astype(mx.float32) > 1e-12
+                    err = mx.where(cand_ok.squeeze(-1), _eval_alpha(cand), 1e30)
+                    better = err < best_err
+                    best_err = mx.where(better, err, best_err)
+                    best_sup_f16 = mx.where(better[:, None], cand, best_sup_f16)
+                    best_al = mx.where(better[:, None], al, best_al)
+                for delta in (-0.03, 0.03):
+                    al_r = mx.clip(best_al + delta, 0.55, 1.00)
+                    cand = (sup0 * al_r).astype(mx.float16)
+                    cand_ok = cand.astype(mx.float32) > 1e-12
+                    err = mx.where(cand_ok.squeeze(-1), _eval_alpha(cand), 1e30)
+                    better = err < best_err
+                    best_err = mx.where(better, err, best_err)
+                    best_sup_f16 = mx.where(better[:, None], cand, best_sup_f16)
+
+            sup_f32 = best_sup_f16.astype(mx.float32)[:, :, None, None]
+            step = sup_f32 * m16
+            inv_step = mx.where(step > 1e-20, 1.0 / step, 0.0)
+            q = mx.clip(mx.round(sub[..., None] * inv_step), -7.0, 7.0)
+            err_sb = mx.sum((sub[..., None] - q * step) ** 2, axis=-2)
+            best_c = mx.argmin(err_sb, axis=-1).astype(mx.uint8)  # [R, K/16]
+            best_m = (best_c.astype(mx.float32) + 1.0)[..., None]
+            best_step = best_sup_f16.astype(mx.float32)[:, :, None] * best_m
+            best_inv = mx.where(best_step > 1e-20, 1.0 / best_step, 0.0)
+            best_q = mx.clip(mx.round(sub * best_inv), -7.0, 7.0).astype(mx.int8)
+            q_u4 = (best_q + 8).astype(mx.uint8).reshape(rows, cols // 2, 2)
+            codes = q_u4[..., 0] | (q_u4[..., 1] << 4)
+            c_u4 = best_c.reshape(rows, cols // 32, 2)
+            subs = c_u4[..., 0] | (c_u4[..., 1] << 4)
+            sup_1d = best_sup_f16.squeeze(-1)
+            mx.eval(codes, sup_1d, subs)
+            return (
+                np.array(codes, copy=False).tobytes(),
+                np.array(sup_1d, copy=False).tobytes(),
+                np.array(subs, copy=False).tobytes(),
+            )
+
+        w = self._to_f32_np(raw_bytes, dtype, (rows, cols))
+        x = ((w * self.signs_np[:cols]).reshape(rows, nb, 128) @ self.h128_np).reshape(rows, cols)
+        amax = np.max(np.abs(x), axis=-1, keepdims=True)
+        sup0 = np.where(amax > 1e-12, amax / 112.0, 1.0)
+        sub = x.reshape(rows, cols // 16, 16)
+        m16 = np.arange(1, 17, dtype=np.float32).reshape(1, 1, 1, 16)
+
+        def _eval_np(cand_f16):
+            sf = cand_f16.astype(np.float32)[:, :, None, None]
+            st = sf * m16
+            inv = np.where(st > 1e-20, 1.0 / st, 0.0)
+            qv = np.clip(np.rint(sub[..., None] * inv), -7.0, 7.0)
+            er = np.sum((sub[..., None] - qv * st) ** 2, axis=-2)
+            return np.sum(np.min(er, axis=-1), axis=-1)
+
+        best_sup_f16 = sup0.astype(np.float16)
+        if mse_clip:
+            best_err = np.full((rows,), 1e30, dtype=np.float64)
+            best_al = np.ones((rows, 1), dtype=np.float32)
+            for al in alphas:
+                cand = (sup0 * al).astype(np.float16)
+                err = np.where(cand.astype(np.float32).squeeze(-1) > 1e-12, _eval_np(cand), 1e30)
+                better = err < best_err
+                best_err = np.where(better, err, best_err)
+                best_sup_f16 = np.where(better[:, None], cand, best_sup_f16)
+                best_al = np.where(better[:, None], al, best_al)
+            for delta in (-0.03, 0.03):
+                cand = (sup0 * np.clip(best_al + delta, 0.55, 1.00)).astype(np.float16)
+                err = np.where(cand.astype(np.float32).squeeze(-1) > 1e-12, _eval_np(cand), 1e30)
+                better = err < best_err
+                best_err = np.where(better, err, best_err)
+                best_sup_f16 = np.where(better[:, None], cand, best_sup_f16)
+
+        sf = best_sup_f16.astype(np.float32)[:, :, None, None]
+        st = sf * m16
+        inv = np.where(st > 1e-20, 1.0 / st, 0.0)
+        qv = np.clip(np.rint(sub[..., None] * inv), -7.0, 7.0)
+        er = np.sum((sub[..., None] - qv * st) ** 2, axis=-2)
+        best_c = np.argmin(er, axis=-1).astype(np.uint8)
+        best_m = (best_c.astype(np.float32) + 1.0)[..., None]
+        best_step = best_sup_f16.astype(np.float32)[:, :, None] * best_m
+        best_inv = np.where(best_step > 1e-20, 1.0 / best_step, 0.0)
+        best_q = np.clip(np.rint(sub * best_inv), -7.0, 7.0).astype(np.int8)
+        q_u4 = (best_q + 8).astype(np.uint8).reshape(rows, cols // 2, 2)
+        codes = q_u4[..., 0] | (q_u4[..., 1] << 4)
+        c_u4 = best_c.reshape(rows, cols // 32, 2)
+        subs = c_u4[..., 0] | (c_u4[..., 1] << 4)
+        return codes.tobytes(), best_sup_f16.squeeze(-1).tobytes(), subs.tobytes()
+
+    def quant_hi8_row(
+        self, raw_bytes: memoryview, dtype: str, rows: int, cols: int, wide: bool = False
+    ) -> Tuple[bytes, bytes, int]:
+        """SiOQ v0.9.0 HI8_ROW: ROT_H128 or ROT_HWIDE + per-row FP16 scale.
+        Returns (data_i8 [R, K], scales_f16 [R], rot_mode)."""
+        assert cols % 128 == 0
+        rw = rot_wide_width(cols) if wide else 128
+        rot_mode = SIOQ_ROT_HWIDE if rw > 128 else SIOQ_ROT_FWHT128_2D_SIGNS
+        nb = cols // rw
+        chunk_rows = 4096 if rows > 4096 else rows
+        row_stride = cols * (2 if dtype in ("BF16", "F16") else 4)
+        data_parts: List[bytes] = []
+        scale_parts: List[bytes] = []
+        for r0 in range(0, rows, chunk_rows):
+            rc = min(chunk_rows, rows - r0)
+            sub_mv = raw_bytes[r0 * row_stride : (r0 + rc) * row_stride]
+            if self.use_mlx:
+                w = self._to_f32_mx(sub_mv, dtype, (rc, cols))
+                hmat = self._get_hwide_mx(rw)
+                x = ((w * self.signs_mx[:cols]).reshape(rc, nb, rw) @ hmat).reshape(rc, cols)
+                amax = mx.max(mx.abs(x), axis=-1, keepdims=True)
+                s_f16 = mx.where(amax > 1e-12, amax / 127.0, 1.0).astype(mx.float16)
+                s_f32 = s_f16.astype(mx.float32)
+                inv_s = mx.where(s_f32 > 1e-20, 1.0 / s_f32, 0.0)
+                q = mx.clip(mx.round(x * inv_s), -127.0, 127.0).astype(mx.int8)
+                sc = s_f16.squeeze(-1)
+                mx.eval(q, sc)
+                data_parts.append(np.array(q, copy=False).tobytes())
+                scale_parts.append(np.array(sc, copy=False).tobytes())
+            else:
+                w = self._to_f32_np(sub_mv, dtype, (rc, cols))
+                hmat = self._get_hwide_np(rw)
+                x = ((w * self.signs_np[:cols]).reshape(rc, nb, rw) @ hmat).reshape(rc, cols)
+                amax = np.max(np.abs(x), axis=-1, keepdims=True)
+                s_f16 = np.where(amax > 1e-12, amax / 127.0, 1.0).astype(np.float16)
+                s_f32 = s_f16.astype(np.float32)
+                inv_s = np.where(s_f32 > 1e-20, 1.0 / s_f32, 0.0)
+                q = np.clip(np.rint(x * inv_s), -127.0, 127.0).astype(np.int8)
+                data_parts.append(q.tobytes())
+                scale_parts.append(s_f16.squeeze(-1).tobytes())
+        return b"".join(data_parts), b"".join(scale_parts), rot_mode
+
     def quant_hint8(
         self, raw_bytes: memoryview, dtype: str, rows: int, cols: int, rotate: bool
     ) -> Tuple[bytes, bytes]:
@@ -367,10 +554,11 @@ def align_up(v: int, a: int = SIOQ_PAGE_ALIGN) -> int:
 
 
 class SioqMultiShardWriter:
-    def __init__(self, out_dir: Path, max_shard_bytes: int = 15 * (1 << 30)) -> None:
+    def __init__(self, out_dir: Path, max_shard_bytes: int = 15 * (1 << 30), version_major: int = SIOQ_VERSION_MAJOR) -> None:
         self.out_dir = out_dir
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.max_shard_bytes = max_shard_bytes
+        self.version_major = version_major
         self.shard_files: List[Path] = []
         self.shard_payload_bytes: List[int] = []
         self.cur_shard: int = -1
@@ -579,7 +767,7 @@ class SioqMultiShardWriter:
         for si, sh_path in enumerate(self.shard_files):
             hdr_no_crc = _HDR_STRUCT.pack(
                 SIOQ_MAGIC_V8,
-                SIOQ_VERSION_MAJOR,
+                self.version_major,
                 SIOQ_VERSION_MINOR,
                 SIOQ_HEADER_BYTES,
                 SIOQ_PROFILE_P3_INT8_EXACT,
@@ -606,7 +794,7 @@ class SioqMultiShardWriter:
             hcrc = crc32c(hdr_no_crc, 0)
             hdr = _HDR_STRUCT.pack(
                 SIOQ_MAGIC_V8,
-                SIOQ_VERSION_MAJOR,
+                self.version_major,
                 SIOQ_VERSION_MINOR,
                 SIOQ_HEADER_BYTES,
                 SIOQ_PROFILE_P3_INT8_EXACT,
@@ -640,7 +828,7 @@ class SioqMultiShardWriter:
 
         summary = {
             "format": "SIOQ0001",
-            "version": "0.8.0",
+            "version": f"0.{self.version_major}.0",
             "layout_abi": "nax",
             "payload_align_bytes": SIOQ_PAGE_ALIGN,
             "shard_count": shard_count,
@@ -691,7 +879,7 @@ def verify_sioq_dir(out_dir: Path) -> Tuple[int, int, str]:
         hdr0 = _HDR_STRUCT.unpack_from(mm0, 0)
         magic, vmaj, vmin, hbytes, prof, si, scnt, tcnt, msh, toff, poff, pbytes, flags, hcrc = hdr0[:14]
         assert magic == SIOQ_MAGIC_V8, f"Bad magic: {hex(magic)}"
-        assert vmaj == SIOQ_VERSION_MAJOR and hbytes == 256
+        assert vmaj in (8, 9) and hbytes == 256
         tmp = bytearray(mm0[:256])
         struct.pack_into("<I", tmp, 68, 0)
         assert crc32c(tmp, 0) == hcrc, "Shard 0 header CRC mismatch"
@@ -823,7 +1011,11 @@ def run_streaming_pack(args: argparse.Namespace) -> int:
     )
 
     quantizer = HintQuantizer(use_mlx=not args.cpu)
-    writer = SioqMultiShardWriter(out_dir, max_shard_bytes=int(args.max_shard_gib * (1 << 30)))
+    writer = SioqMultiShardWriter(
+        out_dir,
+        max_shard_bytes=int(args.max_shard_gib * (1 << 30)),
+        version_major=9 if args.v09 else 8,
+    )
 
     # Parallel streaming downloader writing shards directly to scratch_dir in order
     tok = get_token()
@@ -913,7 +1105,10 @@ def run_streaming_pack(args: argparse.Namespace) -> int:
                         if kind == "moe_expert":
                             L, E, proj = parse_moe_key(tname)
                             R, K = shape[0], shape[1]
-                            c_b, s_b, a_b = quantizer.quant_hint4(raw, dtype, R, K)
+                            if args.v09:
+                                c_b, s_b, a_b = quantizer.quant_hi4_row_u4(raw, dtype, R, K, mse_clip=True)
+                            else:
+                                c_b, s_b, a_b = quantizer.quant_hint4(raw, dtype, R, K)
                             key = (L, proj)
                             st = moe_bufs.get(key)
                             if st is None:
@@ -933,49 +1128,96 @@ def run_streaming_pack(args: argparse.Namespace) -> int:
                                 exp_ids = sorted(st["data"].keys())
                                 n_exp = len(exp_ids)
                                 stacked_data = b"".join(st["data"][e] for e in exp_ids)
-                                stacked_scales = b"".join(st["scales"][e] for e in exp_ids)
-                                stacked_aux = b"".join(st["aux"][e] for e in exp_ids)
+                                stacked_sup = b"".join(st["scales"][e] for e in exp_ids)
+                                stacked_sub = b"".join(st["aux"][e] for e in exp_ids)
                                 del moe_bufs[key]
-                                writer.add_tensor(
-                                    name=f"model.language_model.layers.{L}.mlp.experts.{proj}",
-                                    tier=SIOQ_TIER_HINT4_G16,
-                                    act_mode=SIOQ_ACT_INT8_ROT,
-                                    rotation=SIOQ_ROT_FWHT128_2D_SIGNS,
-                                    scale_mode=SIOQ_SCALE_G128_U4_SUB16,
-                                    rate_q4=16,
-                                    rows=n_exp * R,
-                                    cols=K,
-                                    num_experts=n_exp,
-                                    rot_seed_right=SIOQ_HINT_SEED_RIGHT,
-                                    data=stacked_data,
-                                    scales=stacked_scales,
-                                    aux=stacked_aux,
-                                    orig_dtype=dtype,
-                                    orig_shape=[n_exp, R, K],
-                                    params=n_exp * R * K,
-                                )
-                                del stacked_data, stacked_scales, stacked_aux
+                                if args.v09:
+                                    # v0.9.0 packs [hi_super_f16 | hi4_sub_u4] contiguously inside scales (aux_bytes == 0)
+                                    writer.add_tensor(
+                                        name=f"model.language_model.layers.{L}.mlp.experts.{proj}",
+                                        tier=SIOQ_TIER_HINT4_G16,
+                                        act_mode=SIOQ_ACT_INT8_ROT,
+                                        rotation=SIOQ_ROT_FWHT128_2D_SIGNS,
+                                        scale_mode=SIOQ_SCALE_HI4_ROW_U4,
+                                        rate_q4=17,
+                                        rows=n_exp * R,
+                                        cols=K,
+                                        num_experts=n_exp,
+                                        rot_seed_right=SIOQ_HINT_SEED_RIGHT,
+                                        data=stacked_data,
+                                        scales=stacked_sup + stacked_sub,
+                                        aux=b"",
+                                        orig_dtype=dtype,
+                                        orig_shape=[n_exp, R, K],
+                                        params=n_exp * R * K,
+                                    )
+                                else:
+                                    writer.add_tensor(
+                                        name=f"model.language_model.layers.{L}.mlp.experts.{proj}",
+                                        tier=SIOQ_TIER_HINT4_G16,
+                                        act_mode=SIOQ_ACT_INT8_ROT,
+                                        rotation=SIOQ_ROT_FWHT128_2D_SIGNS,
+                                        scale_mode=SIOQ_SCALE_G128_U4_SUB16,
+                                        rate_q4=16,
+                                        rows=n_exp * R,
+                                        cols=K,
+                                        num_experts=n_exp,
+                                        rot_seed_right=SIOQ_HINT_SEED_RIGHT,
+                                        data=stacked_data,
+                                        scales=stacked_sup,
+                                        aux=stacked_sub,
+                                        orig_dtype=dtype,
+                                        orig_shape=[n_exp, R, K],
+                                        params=n_exp * R * K,
+                                    )
+                                del stacked_data, stacked_sup, stacked_sub
                                 stacked_flushed += 1
                         elif kind == "hint8":
                             R, K = shape[0], shape[1]
-                            d_b, s_b = quantizer.quant_hint8(raw, dtype, R, K, rotate=True)
-                            writer.add_tensor(
-                                name=tname,
-                                tier=SIOQ_TIER_A8_PREFILL,
-                                act_mode=SIOQ_ACT_INT8_ROT,
-                                rotation=SIOQ_ROT_FWHT128_2D_SIGNS,
-                                scale_mode=SIOQ_SCALE_G128_FP16_HINT,
-                                rate_q4=32,
-                                rows=R,
-                                cols=K,
-                                num_experts=1,
-                                rot_seed_right=SIOQ_HINT_SEED_RIGHT,
-                                data=d_b,
-                                scales=s_b,
-                                orig_dtype=dtype,
-                                orig_shape=shape,
-                                params=params,
-                            )
+                            if args.v09:
+                                # Selective ROT_HWIDE on o_proj and dense (non-shared) mlp.down_proj;
+                                # keep shared_experts.down_proj & lm_head on ROT_H128 for fused dual FWHT & draft_head_q4.
+                                use_wide = (
+                                    tname.endswith(".self_attn.o_proj.weight")
+                                    or (tname.endswith(".mlp.down_proj.weight") and ".shared_experts." not in tname)
+                                )
+                                d_b, s_b, rot_mode = quantizer.quant_hi8_row(raw, dtype, R, K, wide=use_wide)
+                                writer.add_tensor(
+                                    name=tname,
+                                    tier=SIOQ_TIER_A8_PREFILL,
+                                    act_mode=SIOQ_ACT_INT8_ROT,
+                                    rotation=rot_mode,
+                                    scale_mode=SIOQ_SCALE_HI_ROW_F16,
+                                    rate_q4=32,
+                                    rows=R,
+                                    cols=K,
+                                    num_experts=1,
+                                    rot_seed_right=SIOQ_HINT_SEED_RIGHT,
+                                    data=d_b,
+                                    scales=s_b,
+                                    orig_dtype=dtype,
+                                    orig_shape=shape,
+                                    params=params,
+                                )
+                            else:
+                                d_b, s_b = quantizer.quant_hint8(raw, dtype, R, K, rotate=True)
+                                writer.add_tensor(
+                                    name=tname,
+                                    tier=SIOQ_TIER_A8_PREFILL,
+                                    act_mode=SIOQ_ACT_INT8_ROT,
+                                    rotation=SIOQ_ROT_FWHT128_2D_SIGNS,
+                                    scale_mode=SIOQ_SCALE_G128_FP16_HINT,
+                                    rate_q4=32,
+                                    rows=R,
+                                    cols=K,
+                                    num_experts=1,
+                                    rot_seed_right=SIOQ_HINT_SEED_RIGHT,
+                                    data=d_b,
+                                    scales=s_b,
+                                    orig_dtype=dtype,
+                                    orig_shape=shape,
+                                    params=params,
+                                )
                         elif kind == "int8_unrot":
                             R, K = shape[0], shape[1]
                             d_b, s_b = quantizer.quant_hint8(raw, dtype, R, K, rotate=False)
@@ -1170,6 +1412,7 @@ def main() -> int:
     p.add_argument("--max-shards", type=int, default=0, help="Limit shards for smoke tests (0=all)")
     p.add_argument("--keep-bf16", action="store_true", help="Do not delete downloaded BF16 shards")
     p.add_argument("--cpu", action="store_true", help="Force NumPy CPU quantizer instead of MLX GPU")
+    p.add_argument("--v09", action="store_true", help="Pack SiOQ v0.9.0 zero-drain HI8_ROW + HI4_ROW_U4 (MSE-clipped, ROT_HWIDE)")
     p.add_argument("--verify", action="store_true", default=True, help="Verify all CRC32C after finalize")
     p.add_argument("--self-test", action="store_true", help="Run roundtrip and container self-test")
     args = p.parse_args()

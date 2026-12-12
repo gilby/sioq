@@ -30,6 +30,7 @@ constant uint SIOQ_FLAG_FUSED_SV_FWHT     = (1u << 11u); // v6.1: fused sv * FWH
 constant uint SIOQ_FLAG_PER_ROWBLK_RATE   = (1u << 12u); // v6.1: per-128-row-block mixed rates
 constant uint SIOQ_FLAG_SWIGLU_CLAMP      = (1u << 13u); // v6.2: clamp SwiGLU gate/up to +/-params.global_scale
 constant uint SIOQ_FLAG_CB_POP7_I8        = (1u << 14u); // v0.8: Septenary POP7 popcount6 binomial codebook (-3..+3)
+constant uint SIOQ_FLAG_CB_POP25          = (1u << 15u); // v0.9: Universal 25-level POP25 popcount24 binomial codebook (-12..+12)
 
 // Matches include/sioq_format.h / sioq_format.zig: Tier enum values
 constant ushort SIOQ_TIER_NATIVE_MXFP4     = 4u;
@@ -114,6 +115,21 @@ inline half sioq_pop7_to_half(ushort state16) {
 
 inline half2 sioq_pop7_to_half2(ushort s0, ushort s1) {
     return half2(sioq_pop7_to_half(s0), sioq_pop7_to_half(s1));
+}
+
+// SIOQ v0.9 Universal 25-level POP25 popcount24 binomial codebook (matches sioq_math.h:sioq_pop25_eval_i8)
+// Decodes directly to signed int8 in {-12..+12} (RMS = sqrt(6), zero extra ops vs POP7).
+inline char sioq_pop25_eval_i8(ushort state16) {
+    uint m = (uint(state16) * 0xCBAC1FEDu + 0x9E3779B9u) >> 8u;
+    return char(int(popcount(m)) - 12);
+}
+
+inline half sioq_pop25_to_half(ushort state16) {
+    return half(sioq_pop25_eval_i8(state16));
+}
+
+inline half2 sioq_pop25_to_half2(ushort s0, ushort s1) {
+    return half2(sioq_pop25_to_half(s0), sioq_pop25_to_half(s1));
 }
 
 // ============================================================================

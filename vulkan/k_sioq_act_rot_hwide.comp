@@ -1,0 +1,113 @@
+#version 450
+/*
+ * SiOQ v0.9.0 Vulkan Compute Shader: k_sioq_act_rot_hwide
+ * Selective Wide-FWHT (rot_width <= 4096) + per-token symmetric INT8 quantization.
+ */
+#extension GL_EXT_shader_explicit_arithmetic_types_int8  : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint K;
+    uint rot_width;
+    uint flags;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly buffer XBuf {
+    float X[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer RotSignsBuf {
+    float rot_signs[];
+};
+
+layout(set = 0, binding = 2, std430) writeonly buffer ActI8Buf {
+    int8_t act_i8[];
+};
+
+layout(set = 0, binding = 3, std430) writeonly buffer ActScaleBuf {
+    float act_scale[];
+};
+
+shared float smBuf[4096];
+shared float smMax[256];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    if (row >= pc.M) return;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint rw = pc.rot_width;
+    const float inv_sqrt = inversesqrt(float(rw));
+    const uint base_row = row * pc.K;
+
+    float local_max = 0.0;
+    for (uint base = 0u; base < pc.K; base += rw) {
+        for (uint i = tid; i < rw; i += 256u) {
+            smBuf[i] = X[base_row + base + i] * rot_signs[base + i];
+        }
+        barrier();
+
+        for (uint h = 1u; h < rw; h <<= 1u) {
+            const uint half_n = rw >> 1u;
+            for (uint idx = tid; idx < half_n; idx += 256u) {
+                const uint blk = idx / h;
+                const uint j = idx - blk * h;
+                const uint i0 = blk * (h << 1u) + j;
+                const float u = smBuf[i0];
+                const float v = smBuf[i0 + h];
+                smBuf[i0] = u + v;
+                smBuf[i0 + h] = u - v;
+            }
+            barrier();
+        }
+        for (uint i = tid; i < rw; i += 256u) {
+            local_max = max(local_max, abs(smBuf[i] * inv_sqrt));
+        }
+        barrier();
+    }
+
+    smMax[tid] = local_max;
+    barrier();
+    for (uint off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) {
+            smMax[tid] = max(smMax[tid], smMax[tid + off]);
+        }
+        barrier();
+    }
+
+    const float amax = smMax[0];
+    const float sc = (amax > 0.0) ? (amax / 127.0) : 1.0;
+    const float inv_sc = (amax > 0.0) ? (127.0 / amax) : 0.0;
+    if (tid == 0u) {
+        act_scale[row] = sc;
+    }
+
+    for (uint base = 0u; base < pc.K; base += rw) {
+        for (uint i = tid; i < rw; i += 256u) {
+            smBuf[i] = X[base_row + base + i] * rot_signs[base + i];
+        }
+        barrier();
+
+        for (uint h = 1u; h < rw; h <<= 1u) {
+            const uint half_n = rw >> 1u;
+            for (uint idx = tid; idx < half_n; idx += 256u) {
+                const uint blk = idx / h;
+                const uint j = idx - blk * h;
+                const uint i0 = blk * (h << 1u) + j;
+                const float u = smBuf[i0];
+                const float v = smBuf[i0 + h];
+                smBuf[i0] = u + v;
+                smBuf[i0 + h] = u - v;
+            }
+            barrier();
+        }
+        for (uint i = tid; i < rw; i += 256u) {
+            float v = round(smBuf[i] * inv_sqrt * inv_sc);
+            v = clamp(v, -127.0, 127.0);
+            act_i8[base_row + base + i] = int8_t(int32_t(v));
+        }
+        barrier();
+    }
+}

@@ -1,0 +1,157 @@
+#version 450
+/*
+ * SiOQ v0.9.0 Vulkan Compute Shader: k_sioq_hi4_prefill_row (Zero-Drain HI4_ROW_U4)
+ *
+ * Packed hi4_scales layout (aux_bytes == 0):
+ *   Bytes [0 .. N*2): hi_super_f16[N]
+ *   Bytes [N*2 ..):   hi4_sub_u4[N * (K/16) / 2] (low nibble = even sub-group, high = odd)
+ *
+ * Exact zero-drain reconstruction:
+ *   q_s4 = int(nibble) - 8  (in [-7..+7])
+ *   m_g  = int(sub_u4) + 1  (in [1..16])
+ *   q_i8 = q_s4 * m_g       (in [-112..+112] exact int8!)
+ */
+#extension GL_EXT_shader_explicit_arithmetic_types_int8  : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_memory_scope_semantics : require
+
+#ifndef USE_COOP_MAT
+#define USE_COOP_MAT 0
+#endif
+
+#if USE_COOP_MAT
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(constant_id = 0) const uint COOP_M = 16u;
+layout(constant_id = 1) const uint COOP_N = 16u;
+layout(constant_id = 2) const uint COOP_K = 16u;
+layout(local_size_x_id = 3, local_size_y = 1, local_size_z = 1) in;
+#else
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+#endif
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint N;
+    uint K;
+    uint flags;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly buffer ActI8Buf {
+    int8_t act_i8[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer ActScaleBuf {
+    float act_scale[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer Hi4CodesBuf {
+    uint8_t hi_codes[];
+};
+
+layout(set = 0, binding = 3, std430) readonly buffer Hi4ScalesBuf {
+    uint8_t hi4_scales[];
+};
+
+layout(set = 0, binding = 4, std430) writeonly buffer OutCBuf {
+    float out_C[];
+};
+
+float f16_bits_to_f32(uint h) {
+    return unpackHalf2x16(h & 0xFFFFu).x;
+}
+
+float load_super_f16(uint row_n) {
+    uint lo = uint(hi4_scales[row_n * 2u]);
+    uint hi = uint(hi4_scales[row_n * 2u + 1u]);
+    return f16_bits_to_f32(lo | (hi << 8u));
+}
+
+int8_t unpack_hi4_weight_i8(uint row_n, uint k) {
+    const uint byte_idx = row_n * (pc.K >> 1u) + (k >> 1u);
+    const uint b = uint(hi_codes[byte_idx]);
+    const uint nib = ((k & 1u) != 0u) ? (b >> 4u) : (b & 0xFu);
+    const int32_t q_s4 = int32_t(nib) - 8;
+
+    const uint n_sub = pc.K >> 4u;
+    const uint sg = k >> 4u;
+    const uint sub_base = pc.N * 2u;
+    const uint sub_byte = uint(hi4_scales[sub_base + row_n * (n_sub >> 1u) + (sg >> 1u)]);
+    const uint sub_nib = ((sg & 1u) != 0u) ? (sub_byte >> 4u) : (sub_byte & 0xFu);
+    const int32_t m_g = int32_t(sub_nib) + 1;
+    return int8_t(q_s4 * m_g);
+}
+
+#if USE_COOP_MAT
+shared int8_t  shA[16 * 32];
+shared int8_t  shB[32 * 16];
+shared int32_t shC[16 * 16];
+
+void main() {
+    const uint bm = gl_WorkGroupID.y * COOP_M;
+    const uint bn = gl_WorkGroupID.x * COOP_N;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint wg_sz = gl_WorkGroupSize.x;
+
+    coopmat<int32_t, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> acc =
+        coopmat<int32_t, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0);
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += COOP_K) {
+        const uint a_elems = COOP_M * COOP_K;
+        for (uint idx = tid; idx < a_elems; idx += wg_sz) {
+            const uint r = idx / COOP_K;
+            const uint k = idx - r * COOP_K;
+            shA[idx] = ((bm + r) < pc.M && (k0 + k) < pc.K)
+                ? act_i8[(bm + r) * pc.K + (k0 + k)]
+                : int8_t(0);
+        }
+        const uint b_elems = COOP_K * COOP_N;
+        for (uint idx = tid; idx < b_elems; idx += wg_sz) {
+            const uint k = idx / COOP_N;
+            const uint c = idx - k * COOP_N;
+            shB[idx] = ((bn + c) < pc.N && (k0 + k) < pc.K)
+                ? unpack_hi4_weight_i8(bn + c, k0 + k)
+                : int8_t(0);
+        }
+        barrier();
+
+        coopmat<int8_t, gl_ScopeSubgroup, COOP_M, COOP_K, gl_MatrixUseA> matA;
+        coopmat<int8_t, gl_ScopeSubgroup, COOP_K, COOP_N, gl_MatrixUseB> matB;
+        coopMatLoad(matA, shA, 0u, COOP_K, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB, shB, 0u, COOP_N, gl_CooperativeMatrixLayoutRowMajor);
+        acc = coopMatMulAdd(matA, matB, acc);
+        barrier();
+    }
+
+    coopMatStore(acc, shC, 0u, COOP_N, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    const uint c_elems = COOP_M * COOP_N;
+    for (uint idx = tid; idx < c_elems; idx += wg_sz) {
+        const uint r = idx / COOP_N;
+        const uint c = idx - r * COOP_N;
+        if ((bm + r) < pc.M && (bn + c) < pc.N) {
+            precise float prod_a = float(shC[idx]) * act_scale[bm + r];
+            precise float val = prod_a * load_super_f16(bn + c);
+            out_C[(bm + r) * pc.N + (bn + c)] = val;
+        }
+    }
+}
+#else
+void main() {
+    const uint col = gl_GlobalInvocationID.x;
+    const uint row = gl_GlobalInvocationID.y;
+    if (row >= pc.M || col >= pc.N) return;
+
+    int32_t acc = 0;
+    const uint a_base = row * pc.K;
+    for (uint k = 0u; k < pc.K; ++k) {
+        acc += int32_t(act_i8[a_base + k]) * int32_t(unpack_hi4_weight_i8(col, k));
+    }
+    precise float prod_a = float(acc) * act_scale[row];
+    precise float val = prod_a * load_super_f16(col);
+    out_C[row * pc.N + col] = val;
+}
+#endif

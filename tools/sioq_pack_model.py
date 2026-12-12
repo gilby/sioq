@@ -1,23 +1,22 @@
 #!/usr/bin/env python3
 """
-SiOQ v0.8.1 Streaming Multi-ABI Safetensors -> .sioq Model Packer.
+SiOQ v0.9.0 Streaming Multi-ABI & Canonical Safetensors -> .sioq Model Packer.
 
 Zero-copy mmap weight format and mixed-precision packaging/kernel packer supporting:
-  - layout_abi = 1 (nax)     : Apple Silicon M5+ (16,384 B alignment)
-  - layout_abi = 2 (msimd)   : Apple Silicon M1-M4 (16,384 B alignment)
-  - layout_abi = 3 (sm12x)   : NVIDIA Blackwell Edge/Workstation sm_121a/sm_120 (4,096 B alignment)
-  - layout_abi = 4 (gfx115x) : AMD RDNA 3.5 Strix Halo gfx1151 (4,096 B alignment)
+  - layout_abi = 16 (canonical) : Portable unswizzled canonical distribution ABI (4,096 B)
+  - layout_abi = 1  (nax)       : Apple Silicon M5+ Metal 4.1 NAX (16,384 B)
+  - layout_abi = 2  (msimd)     : Apple Silicon M1-M4 Metal 3.2 SIMD (16,384 B)
+  - layout_abi = 3  (sm12x)     : NVIDIA Blackwell Edge/WS sm_121a/sm_120 (4,096 B)
+  - layout_abi = 4  (gfx115x)   : AMD RDNA 3.5 Strix Halo gfx1151 (4,096 B)
+  - layout_abi = 5..12          : NVIDIA sm8x/sm70/sm100/sm90, AMD CDNA3/4/RDNA4, Intel Xe2 (4,096 B)
 
-Supported weight tiers:
-  - NVFP4  (tier 5)  : OCP E2M1 nibbles + per-16 E4M3FN scales + FP32 tensor scale (4.50 bpw)
-  - E2M3   (tier 20) : OCP 6-bit FP6 E2M3 + per-32 UE8M0 scales (6.25 bpw)
-  - Q4_g64 (tier 21) : 4-bit unsigned affine s*q+b + per-64 fp16 (scale, bias) pairs (4.50 bpw)
-  - Q6_g64 (tier 22) : 6-bit unsigned affine s*q+b + per-64 fp16 (scale, bias) pairs (6.50 bpw)
-  - MXFP8  (tier 3)  : OCP FP8 E4M3FN + per-32 UE8M0 scales (8.25 bpw)
-  - BF16   (tier 0)  : Lossless BF16 passthrough (norms, routers, sinks, embeddings, 1D tensors)
+Canonical v0.9 recipes (`--recipe hi-i8 | mxfp`):
+  - `hi-i8` : Direct-INT8 Hadamard Family H (`HI8` / `HI6` / MSE-clipped `HI4_ROW_U4` &
+              `HI4_G128_U4` with packed `scales`, `aux_bytes=0`, selective `ROT_HWIDE` on
+              `o_proj`/`shared_down`/`lm_head`, shared per-layer MoE seeds) + `POP25` Family T.
+  - `mxfp`  : Native OCP microscaling Family H (`FP6_E2M3` dense + `MXFP4` or `NVFP4` experts).
 
-Pure Python 3 standard library implementation (zero mandatory third-party deps)
-with CRC32C container verification via libsioq.
+Pure Python 3 standard library + `libsioq` C codecs & library-computed `weights_sha256`.
 """
 
 from __future__ import annotations
@@ -35,7 +34,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 
 # =============================================================================
-# Constants matching include/sioq_format.h (v0.7.0)
+# Constants matching include/sioq_format.h (v0.9.0)
 # =============================================================================
 
 SIOQ_ABI_DEFAULT = 0
@@ -43,12 +42,30 @@ SIOQ_ABI_APPLE_NAX = 1
 SIOQ_ABI_APPLE_MSIMD = 2
 SIOQ_ABI_NV_SM12X = 3
 SIOQ_ABI_AMD_GFX115X = 4
+SIOQ_ABI_NV_SM8X = 5
+SIOQ_ABI_NV_SM70 = 6
+SIOQ_ABI_NV_SM100 = 7
+SIOQ_ABI_NV_SM90 = 8
+SIOQ_ABI_AMD_CDNA3 = 9
+SIOQ_ABI_AMD_CDNA4 = 10
+SIOQ_ABI_AMD_RDNA4 = 11
+SIOQ_ABI_INTEL_XE2 = 12
+SIOQ_ABI_CANONICAL = 16
 
 ABI_NAME_TO_ENUM: Dict[str, int] = {
+    "canonical": SIOQ_ABI_CANONICAL,
     "nax": SIOQ_ABI_APPLE_NAX,
     "msimd": SIOQ_ABI_APPLE_MSIMD,
     "sm12x": SIOQ_ABI_NV_SM12X,
     "gfx115x": SIOQ_ABI_AMD_GFX115X,
+    "sm8x": SIOQ_ABI_NV_SM8X,
+    "sm70": SIOQ_ABI_NV_SM70,
+    "sm100": SIOQ_ABI_NV_SM100,
+    "sm90": SIOQ_ABI_NV_SM90,
+    "cdna3": SIOQ_ABI_AMD_CDNA3,
+    "cdna4": SIOQ_ABI_AMD_CDNA4,
+    "rdna4": SIOQ_ABI_AMD_RDNA4,
+    "xe2": SIOQ_ABI_INTEL_XE2,
 }
 
 ABI_DEFAULT_ALIGN: Dict[int, int] = {
@@ -57,36 +74,94 @@ ABI_DEFAULT_ALIGN: Dict[int, int] = {
     SIOQ_ABI_APPLE_MSIMD: 16384,
     SIOQ_ABI_NV_SM12X: 4096,
     SIOQ_ABI_AMD_GFX115X: 4096,
+    SIOQ_ABI_NV_SM8X: 4096,
+    SIOQ_ABI_NV_SM70: 4096,
+    SIOQ_ABI_NV_SM100: 4096,
+    SIOQ_ABI_NV_SM90: 4096,
+    SIOQ_ABI_AMD_CDNA3: 4096,
+    SIOQ_ABI_AMD_CDNA4: 4096,
+    SIOQ_ABI_AMD_RDNA4: 4096,
+    SIOQ_ABI_INTEL_XE2: 4096,
+    SIOQ_ABI_CANONICAL: 4096,
 }
 
 SIOQ_PROFILE_L0_LOSSLESS = 0
+SIOQ_PROFILE_P3_INT8_EXACT = 3
 SIOQ_HDR_FLAG_WEIGHTS_SHA256 = 1 << 20
+SIOQ_HDR_FLAG_CANONICAL = 1 << 24
+
+SIOQ_TFLAG_CLASS_B_A16_DECODE = 1 << 0
+SIOQ_TFLAG_MSE_CLIPPED = 1 << 1
+SIOQ_TFLAG_SHARED_MOE_SEED = 1 << 2
 
 SIOQ_TIER_NATIVE_BF16 = 0
-SIOQ_TIER_NATIVE_FP8_E4M3 = 3
-SIOQ_TIER_NATIVE_MXFP4 = 4
-SIOQ_TIER_NATIVE_NVFP4 = 5
-SIOQ_TIER_NATIVE_FP6_E2M3 = 20
+SIOQ_TIER_FP8_E4M3 = 3
+SIOQ_TIER_MXFP4 = 4
+SIOQ_TIER_NVFP4 = 5
+SIOQ_TIER_TRELLIS_I8 = 6
+SIOQ_TIER_HI8 = 17
+SIOQ_TIER_FP6_E2M3 = 20
 SIOQ_TIER_AFFINE_Q4_G64 = 21
 SIOQ_TIER_AFFINE_Q6_G64 = 22
+SIOQ_TIER_HI6 = 23
+SIOQ_TIER_HI4 = 24
+# Legacy aliases
+SIOQ_TIER_NATIVE_FP8_E4M3 = SIOQ_TIER_FP8_E4M3
+SIOQ_TIER_NATIVE_MXFP4 = SIOQ_TIER_MXFP4
+SIOQ_TIER_NATIVE_NVFP4 = SIOQ_TIER_NVFP4
+SIOQ_TIER_NATIVE_FP6_E2M3 = SIOQ_TIER_FP6_E2M3
 
+SIOQ_ACT_FP16 = 0
 SIOQ_ACT_BF16 = 1
+SIOQ_ACT_I8_ROT = 2
+
 SIOQ_ROT_NONE = 0
+SIOQ_ROT_H128 = 1
+SIOQ_ROT_HWIDE = 2
 
 SIOQ_SCALE_NONE = 0
+SIOQ_SCALE_TILE128_FP16 = 1
 SIOQ_SCALE_UE8M0_RAW = 2
 SIOQ_SCALE_G16_E4M3_TENSOR = 9
 SIOQ_SCALE_G64_AFFINE_SB16 = 10
+SIOQ_SCALE_HI_ROW_F16 = 11
+SIOQ_SCALE_HI_G128_F16 = 12
+SIOQ_SCALE_HI4_G128_U4 = 13
+SIOQ_SCALE_HI4_ROW_U4 = 15
 
-SUPPORTED_TIERS = ("NVFP4", "E2M3", "Q6_g64", "Q4_g64", "MXFP8", "BF16")
+SIOQ_CB_POP25 = 8
+
+SUPPORTED_TIERS = (
+    "HI8", "HI6", "HI4_ROW_U4", "HI4_G128_U4",
+    "POP25_200", "POP25_250", "POP25_300",
+    "MXFP4", "NVFP4", "E2M3", "Q6_g64", "Q4_g64", "MXFP8", "BF16",
+)
+
+RECIPE_DEFAULTS: Dict[str, Tuple[str, str]] = {
+    "hi-i8": ("HI8", "HI4_ROW_U4"),
+    "mxfp": ("E2M3", "MXFP4"),
+}
 
 DEFAULT_ABI_RECIPE: Dict[str, Tuple[str, str]] = {
     # (dense_trunk_and_lm_head_tier, routed_expert_tier)
+    "canonical": ("HI8", "HI4_ROW_U4"),
     "sm12x": ("E2M3", "NVFP4"),
+    "sm100": ("E2M3", "MXFP4"),
+    "cdna4": ("E2M3", "MXFP4"),
     "gfx115x": ("Q6_g64", "Q4_g64"),
+    "rdna4": ("HI8", "HI4_ROW_U4"),
+    "cdna3": ("HI8", "HI4_ROW_U4"),
+    "xe2": ("HI8", "HI4_ROW_U4"),
+    "sm8x": ("HI8", "HI4_ROW_U4"),
+    "sm90": ("HI8", "HI4_ROW_U4"),
+    "sm70": ("E2M3", "NVFP4"),
     "nax": ("Q6_g64", "Q4_g64"),
     "msimd": ("Q6_g64", "Q4_g64"),
 }
+
+_HWIDE_TENSOR_RE = re.compile(r"(?:o_proj|shared_down|down_proj_shared|lm_head)", re.IGNORECASE)
+_LAYER_IDX_RE = re.compile(r"(?:layers|blocks)\.(\d+)\.")
+SIOQ_V09_SEED_BASE = 0x5109000900000001
 
 # =============================================================================
 # Bit-Exact OCP FP4 E2M1, FP6 E2M3, FP8 E4M3FN, UE8M0, FP16, BF16 Codecs
@@ -550,6 +625,132 @@ def dequant_mxfp8(codes: bytes, scales: bytes, rows: int, cols: int) -> List[flo
     return out
 
 
+def pack_mxfp4(vals: Sequence[float], rows: int, cols: int) -> Tuple[bytes, bytes]:
+    """Pack [rows, cols] (cols % 32 == 0) into portable OCP MXFP4 (4.25 bpw):
+    data = packed E2M1 nibbles [rows, cols/2],
+    scales = per-32 UE8M0 bytes [rows, cols/32]."""
+    if cols % 32 != 0:
+        raise ValueError(f"MXFP4 requires cols % 32 == 0, got {cols}")
+    n_blk = cols // 32
+    codes = bytearray(rows * (cols // 2))
+    scales = bytearray(rows * n_blk)
+    for r in range(rows):
+        row_base = r * cols
+        c_row = r * (cols // 2)
+        s_row = r * n_blk
+        for b in range(n_blk):
+            k0 = row_base + b * 32
+            bmax = 0.0
+            for i in range(32):
+                av = abs(vals[k0 + i])
+                if math.isfinite(av) and av > bmax:
+                    bmax = av
+            e_byte, sc_eff = _ue8m0_from_scale(bmax / 6.0) if bmax > 0.0 else (127, 1.0)
+            scales[s_row + b] = e_byte
+            inv_sc = 1.0 / sc_eff
+            c_off = c_row + b * 16
+            for i in range(16):
+                n0 = _quant_e2m1_nib(vals[k0 + 2 * i] * inv_sc)
+                n1 = _quant_e2m1_nib(vals[k0 + 2 * i + 1] * inv_sc)
+                codes[c_off + i] = n0 | (n1 << 4)
+    return bytes(codes), bytes(scales)
+
+
+def dequant_mxfp4(codes: bytes, scales: bytes, rows: int, cols: int) -> List[float]:
+    n_blk = cols // 32
+    out = [0.0] * (rows * cols)
+    for r in range(rows):
+        for b in range(n_blk):
+            sc = math.ldexp(1.0, scales[r * n_blk + b] - 127)
+            c_off = r * (cols // 2) + b * 16
+            o_off = r * cols + b * 32
+            for i in range(16):
+                by = codes[c_off + i]
+                out[o_off + 2 * i] = _E2M1_TABLE[by & 0xF] * sc
+                out[o_off + 2 * i + 1] = _E2M1_TABLE[by >> 4] * sc
+    return out
+
+
+def _pack_hi_via_c(
+    lib: ctypes.CDLL,
+    vals: Sequence[float],
+    rows: int,
+    cols: int,
+    tier_name: str,
+    rot_mode: int,
+    rot_seed: int,
+) -> Tuple[bytes, bytes]:
+    n_el = rows * cols
+    f_arr = (ctypes.c_float * n_el)(*vals)
+    if tier_name == "HI8":
+        codes_buf = (ctypes.c_int8 * n_el)()
+        sc_buf = (ctypes.c_uint16 * rows)()
+        rc = lib.sioq_hi8_encode(
+            f_arr, rows, cols, SIOQ_SCALE_HI_ROW_F16, rot_mode, rot_seed, codes_buf, sc_buf
+        )
+        if rc != 0:
+            raise RuntimeError(f"sioq_hi8_encode failed: {rc}")
+        return ctypes.string_at(codes_buf, n_el), ctypes.string_at(sc_buf, rows * 2)
+    if tier_name == "HI6":
+        code_bytes = rows * ((cols // 4) * 3)
+        codes_buf = (ctypes.c_uint8 * code_bytes)()
+        sc_buf = (ctypes.c_uint16 * rows)()
+        rc = lib.sioq_hi6_encode(
+            f_arr, rows, cols, SIOQ_SCALE_HI_ROW_F16, rot_mode, rot_seed, codes_buf, sc_buf
+        )
+        if rc != 0:
+            raise RuntimeError(f"sioq_hi6_encode failed: {rc}")
+        return ctypes.string_at(codes_buf, code_bytes), ctypes.string_at(sc_buf, rows * 2)
+    if tier_name in ("HI4_ROW_U4", "HI4_G128_U4"):
+        sm = SIOQ_SCALE_HI4_ROW_U4 if tier_name == "HI4_ROW_U4" else SIOQ_SCALE_HI4_G128_U4
+        code_bytes = rows * (cols // 2)
+        sup_count = rows if sm == SIOQ_SCALE_HI4_ROW_U4 else (rows * (cols // 128))
+        scale_bytes = sup_count * 2 + rows * (cols // 32)
+        codes_buf = (ctypes.c_uint8 * code_bytes)()
+        sc_buf = (ctypes.c_uint8 * scale_bytes)()
+        rc = lib.sioq_hi4_encode_packed(
+            f_arr, rows, cols, sm, rot_mode, rot_seed, True, codes_buf, sc_buf
+        )
+        if rc != 0:
+            raise RuntimeError(f"sioq_hi4_encode_packed({tier_name}) failed: {rc}")
+        return ctypes.string_at(codes_buf, code_bytes), ctypes.string_at(sc_buf, scale_bytes)
+    raise ValueError(f"Unsupported HI tier: {tier_name}")
+
+
+def _pack_pop25_via_c(
+    lib: ctypes.CDLL,
+    conv_mod: Any,
+    vals: Sequence[float],
+    rows: int,
+    cols: int,
+    rate_q4: int,
+    seed_l: int,
+    seed_r: int,
+) -> Tuple[bytes, bytes]:
+    n_el = rows * cols
+    f_arr = (ctypes.c_float * n_el)(*vals)
+    cfg = conv_mod.SioqTrellisCfg(
+        rate_q4=rate_q4,
+        state_bits=12,
+        codebook=SIOQ_CB_POP25,
+        open_chain=False,
+        max_closures=3,
+        scale_override=0.0,
+    )
+    grp_bytes = int(lib.sioq_ring128_group_bytes(rate_q4))
+    out_bytes = (rows // 32) * (cols // 128) * grp_bytes
+    n_tiles = (rows // 128) * (cols // 128)
+    striped = (ctypes.c_uint8 * out_bytes)()
+    scales = (ctypes.c_uint16 * n_tiles)()
+    stats = conv_mod.SioqTrellisStats()
+    rc = lib.sioq_trellis_encode_matrix(
+        f_arr, rows, cols, ctypes.byref(cfg), seed_l, seed_r, striped, scales, None, ctypes.byref(stats)
+    )
+    if rc != 0:
+        raise RuntimeError(f"sioq_trellis_encode_matrix(POP25, rate_q4={rate_q4}) failed: {rc}")
+    return ctypes.string_at(striped, out_bytes), ctypes.string_at(scales, n_tiles * 2)
+
+
 # =============================================================================
 # Sensitivity-Aware Tier Selection & Streaming Safetensors -> .sioq Packer
 # =============================================================================
@@ -570,18 +771,28 @@ def classify_tensor_tier(
     dense_tier: str,
     expert_tier: str,
 ) -> str:
-    """Enforce SiOQ packaging rules:
+    """Enforce SiOQ v0.9 packaging rules:
     - 1D tensors, norms, routers, sinks, biases, embeddings -> BF16 passthrough.
-    - Routed MoE experts -> expert_tier (if cols divisible by group size).
-    - Dense linear projections & lm_head -> dense_tier (if cols divisible by group size).
+    - lm_head -> >= 6 bpw floor (never < 6 bpw).
+    - Routed MoE experts -> expert_tier (if shape divisible by block size).
+    - Dense linear projections -> dense_tier (if shape divisible by block size).
     """
     if len(shape) < 2 or _SENSITIVE_RE.search(name):
         return "BF16"
+    rows = 1
+    for d in shape[:-1]:
+        rows *= int(d)
     cols = int(shape[-1])
     target = expert_tier if _EXPERT_RE.search(name) else dense_tier
+    if "lm_head" in name.lower() and target in ("HI4_ROW_U4", "HI4_G128_U4", "NVFP4", "MXFP4", "Q4_g64", "POP25_200", "POP25_250", "POP25_300"):
+        target = "HI8" if target.startswith(("HI", "POP")) else "E2M3"
+    if target in ("HI8", "HI6", "HI4_ROW_U4", "HI4_G128_U4") and (cols % 128 != 0):
+        return "BF16"
+    if target.startswith("POP25_") and (rows % 128 != 0 or cols % 128 != 0):
+        return "BF16"
     if target in ("Q4_g64", "Q6_g64") and (cols % 64 != 0):
         return "BF16"
-    if target in ("E2M3", "MXFP8") and (cols % 32 != 0):
+    if target in ("E2M3", "MXFP8", "MXFP4") and (cols % 32 != 0):
         return "BF16"
     if target == "NVFP4" and (cols % 16 != 0):
         return "BF16"
@@ -632,6 +843,7 @@ def pack_safetensors_model_to_sioq(
     input_path: Union[str, Path],
     output_dir: Union[str, Path],
     abi: str = "sm12x",
+    recipe: Optional[str] = None,
     dense_tier: Optional[str] = None,
     expert_tier: Optional[str] = None,
     shard_gib: float = 16.0,
@@ -639,14 +851,20 @@ def pack_safetensors_model_to_sioq(
     lib_path: Optional[Union[str, Path]] = None,
     quiet: bool = False,
 ) -> Dict[str, Any]:
-    """Stream one or more safetensors files into a page-aligned v0.7 .sioq container
-    for target silicon ABI (`nax`, `sm12x`, `gfx115x`) with CRC32C verification."""
+    """Stream one or more safetensors files into a page-aligned v0.9.0 .sioq container
+    for target silicon ABI (`canonical`, `nax`, `sm12x`, `gfx115x`, ...) with
+    library-computed `weights_sha256` and CRC32C verification."""
     import sioq_convert as conv
 
     if abi not in ABI_NAME_TO_ENUM:
         raise ValueError(f"Unsupported ABI '{abi}'. Choose from {sorted(ABI_NAME_TO_ENUM.keys())}")
     abi_enum = ABI_NAME_TO_ENUM[abi]
-    def_dense, def_expert = DEFAULT_ABI_RECIPE[abi]
+    if recipe is not None:
+        if recipe not in RECIPE_DEFAULTS:
+            raise ValueError(f"Unsupported recipe '{recipe}'. Choose from {sorted(RECIPE_DEFAULTS)}")
+        def_dense, def_expert = RECIPE_DEFAULTS[recipe]
+    else:
+        def_dense, def_expert = DEFAULT_ABI_RECIPE[abi]
     d_tier = dense_tier or def_dense
     e_tier = expert_tier or def_expert
     for tname in (d_tier, e_tier):
@@ -659,10 +877,11 @@ def pack_safetensors_model_to_sioq(
     out_path.mkdir(parents=True, exist_ok=True)
 
     max_shard_bytes = int(shard_gib * (1024 ** 3))
+    profile = SIOQ_PROFILE_P3_INT8_EXACT if (d_tier.startswith("HI") or e_tier.startswith("HI")) else SIOQ_PROFILE_L0_LOSSLESS
     writer = ctypes.c_void_p()
     rc = lib.sioq_writer_open(
         str(out_path).encode("utf-8"),
-        ctypes.c_int(SIOQ_PROFILE_L0_LOSSLESS),
+        ctypes.c_int(profile),
         ctypes.c_uint64(max_shard_bytes),
         ctypes.byref(writer),
     )
@@ -674,7 +893,6 @@ def pack_safetensors_model_to_sioq(
         lib.sioq_writer_close(writer)
         raise RuntimeError(f"sioq_writer_set_layout_abi({abi}) failed: {rc}")
 
-    weights_hasher = hashlib.sha256()
     source_hasher = hashlib.sha256()
     tensor_summaries: List[Dict[str, Any]] = []
 
@@ -721,14 +939,67 @@ def pack_safetensors_model_to_sioq(
                         data_b = raw
                 else:
                     vals = _raw_to_f32_list(dtype, raw)
-                    if tier_name == "NVFP4":
+                    is_expert = bool(_EXPERT_RE.search(name))
+                    lm = _LAYER_IDX_RE.search(name)
+                    layer_id = int(lm.group(1)) if lm else 0
+                    # Shared per-layer MoE seed (zero extra FWHT across top-k active experts)
+                    rot_seed = (SIOQ_V09_SEED_BASE ^ ((layer_id + 1) * 0x9E3779B97F4A7C15)) & ((1 << 64) - 1)
+                    if not is_expert:
+                        name_h = int.from_bytes(hashlib.sha256(name.encode("utf-8")).digest()[:8], "little")
+                        rot_seed = (rot_seed ^ name_h) | 1
+
+                    if tier_name in ("HI8", "HI6", "HI4_ROW_U4", "HI4_G128_U4"):
+                        use_hwide = bool(_HWIDE_TENSOR_RE.search(name))
+                        rot_mode = SIOQ_ROT_HWIDE if use_hwide else SIOQ_ROT_H128
+                        data_b, scale_b = _pack_hi_via_c(lib, vals, rows, cols, tier_name, rot_mode, rot_seed)
+                        desc.act_mode = SIOQ_ACT_I8_ROT
+                        desc.rotation = rot_mode
+                        desc.rot_seed_right = rot_seed
+                        tflags = 0
+                        if is_expert:
+                            tflags |= SIOQ_TFLAG_SHARED_MOE_SEED
+                        if tier_name == "HI8":
+                            desc.tier = SIOQ_TIER_HI8
+                            desc.scale_mode = SIOQ_SCALE_HI_ROW_F16
+                            desc.rate_q4 = 32
+                        elif tier_name == "HI6":
+                            desc.tier = SIOQ_TIER_HI6
+                            desc.scale_mode = SIOQ_SCALE_HI_ROW_F16
+                            desc.rate_q4 = 24
+                        else:
+                            desc.tier = SIOQ_TIER_HI4
+                            desc.scale_mode = SIOQ_SCALE_HI4_ROW_U4 if tier_name == "HI4_ROW_U4" else SIOQ_SCALE_HI4_G128_U4
+                            desc.rate_q4 = 17
+                            tflags |= SIOQ_TFLAG_MSE_CLIPPED
+                        desc.reserved[0] = tflags
+                    elif tier_name.startswith("POP25_"):
+                        rate_q4 = {"POP25_200": 8, "POP25_250": 10, "POP25_300": 12}[tier_name]
+                        seed_l = (rot_seed ^ 0xA5A5A5A5A5A5A5A5) | 1
+                        data_b, scale_b = _pack_pop25_via_c(lib, conv, vals, rows, cols, rate_q4, seed_l, rot_seed)
+                        desc.tier = SIOQ_TIER_TRELLIS_I8
+                        desc.act_mode = SIOQ_ACT_I8_ROT
+                        desc.rotation = SIOQ_ROT_H128
+                        desc.scale_mode = SIOQ_SCALE_TILE128_FP16
+                        desc.codebook = SIOQ_CB_POP25
+                        desc.rate_q4 = rate_q4
+                        desc.state_bits = 12
+                        desc.rot_seed_left = seed_l
+                        desc.rot_seed_right = rot_seed
+                        if is_expert:
+                            desc.reserved[0] = SIOQ_TFLAG_SHARED_MOE_SEED
+                    elif tier_name == "MXFP4":
+                        data_b, scale_b = pack_mxfp4(vals, rows, cols)
+                        desc.tier = SIOQ_TIER_MXFP4
+                        desc.scale_mode = SIOQ_SCALE_UE8M0_RAW
+                        desc.rate_q4 = 17
+                    elif tier_name == "NVFP4":
                         data_b, scale_b, aux_b = pack_nvfp4(vals, rows, cols)
-                        desc.tier = SIOQ_TIER_NATIVE_NVFP4
+                        desc.tier = SIOQ_TIER_NVFP4
                         desc.scale_mode = SIOQ_SCALE_G16_E4M3_TENSOR
                         desc.rate_q4 = 18
                     elif tier_name == "E2M3":
                         data_b, scale_b = pack_fp6_e2m3(vals, rows, cols)
-                        desc.tier = SIOQ_TIER_NATIVE_FP6_E2M3
+                        desc.tier = SIOQ_TIER_FP6_E2M3
                         desc.scale_mode = SIOQ_SCALE_UE8M0_RAW
                         desc.rate_q4 = 25
                     elif tier_name == "Q4_g64":
@@ -743,16 +1014,11 @@ def pack_safetensors_model_to_sioq(
                         desc.rate_q4 = 26
                     elif tier_name == "MXFP8":
                         data_b, scale_b = pack_mxfp8(vals, rows, cols)
-                        desc.tier = SIOQ_TIER_NATIVE_FP8_E4M3
+                        desc.tier = SIOQ_TIER_FP8_E4M3
                         desc.scale_mode = SIOQ_SCALE_UE8M0_RAW
                         desc.rate_q4 = 33
                     else:
                         raise ValueError(f"Unhandled tier: {tier_name}")
-
-                weights_hasher.update(name.encode("utf-8"))
-                weights_hasher.update(data_b)
-                weights_hasher.update(scale_b)
-                weights_hasher.update(aux_b)
 
                 d_ptr = ctypes.c_char_p(data_b) if data_b else None
                 s_ptr = ctypes.c_char_p(scale_b) if scale_b else None
@@ -774,33 +1040,65 @@ def pack_safetensors_model_to_sioq(
                     "name": name,
                     "tier": tier_name,
                     "shape": shape,
+                    "rotation": desc.rotation,
                     "data_bytes": len(data_b),
                     "scale_bytes": len(scale_b),
                     "aux_bytes": len(aux_b),
                 })
 
         src_sha = source_hasher.digest()
-        wt_sha = weights_hasher.digest()
-        lib.sioq_writer_set_flags(writer, ctypes.c_uint32(SIOQ_HDR_FLAG_WEIGHTS_SHA256))
+        hdr_flags = SIOQ_HDR_FLAG_CANONICAL if abi_enum == SIOQ_ABI_CANONICAL else 0
+        lib.sioq_writer_set_flags(writer, ctypes.c_uint32(hdr_flags))
         lib.sioq_writer_set_source_sha256(writer, ctypes.c_char_p(src_sha))
-        lib.sioq_writer_set_weights_sha256(writer, ctypes.c_char_p(wt_sha))
         rc = lib.sioq_writer_finalize(writer)
         if rc != 0:
             raise RuntimeError(f"sioq_writer_finalize failed: {rc}")
     finally:
         lib.sioq_writer_close(writer)
 
+    # Compute authoritative library-computed canonical weights_sha256 and stamp shard headers in-place
+    wt_sha_bytes = b"\x00" * 32
+    shard_count = 0
+    reader = ctypes.c_void_p()
+    rc = lib.sioq_reader_open(str(out_path).encode("utf-8"), ctypes.byref(reader))
+    if rc != 0:
+        raise RuntimeError(f"sioq_reader_open post-pack failed: {rc}")
+    try:
+        sha_buf = (ctypes.c_uint8 * 32)()
+        rc = lib.sioq_compute_weights_sha256(reader, sha_buf)
+        if rc != 0:
+            raise RuntimeError(f"sioq_compute_weights_sha256 failed: {rc}")
+        wt_sha_bytes = bytes(sha_buf)
+        shard_count = int(lib.sioq_reader_shard_count(reader))
+    finally:
+        lib.sioq_reader_close(reader)
+
+    # Stamp weights_sha256 + SIOQ_HDR_FLAG_WEIGHTS_SHA256 + recomputed header_crc32 into each 256B header
+    for s_idx in range(shard_count):
+        sp = out_path / f"model-{s_idx:05d}.sioq"
+        with open(sp, "r+b") as fh:
+            hdr = bytearray(fh.read(256))
+            old_flags = struct.unpack_from("<I", hdr, 64)[0]
+            struct.pack_into("<I", hdr, 64, old_flags | SIOQ_HDR_FLAG_WEIGHTS_SHA256)
+            hdr[104:136] = wt_sha_bytes
+            struct.pack_into("<I", hdr, 68, 0)
+            crc = int(lib.sioq_crc32c(ctypes.c_char_p(bytes(hdr)), ctypes.c_size_t(256), ctypes.c_uint32(0)))
+            struct.pack_into("<I", hdr, 68, crc)
+            fh.seek(0)
+            fh.write(hdr)
+
     result: Dict[str, Any] = {
         "abi": abi,
         "layout_abi": abi_enum,
         "payload_align_bytes": ABI_DEFAULT_ALIGN[abi_enum],
+        "recipe": recipe or "abi-default",
         "dense_tier": d_tier,
         "expert_tier": e_tier,
         "tensor_count": len(tensor_summaries),
         "tensors": tensor_summaries,
-        "weights_sha256": wt_sha.hex(),
+        "weights_sha256": wt_sha_bytes.hex(),
         "verified": False,
-        "shard_count": 0,
+        "shard_count": shard_count,
     }
 
     if verify:
@@ -819,6 +1117,9 @@ def pack_safetensors_model_to_sioq(
                     f"ABI/align verification mismatch: got ({got_abi}, {got_align}) "
                     f"want ({abi_enum}, {ABI_DEFAULT_ALIGN[abi_enum]})"
                 )
+            hdr_sha = (ctypes.c_uint8 * 32)()
+            if not lib.sioq_reader_weights_sha256(reader, hdr_sha) or bytes(hdr_sha) != wt_sha_bytes:
+                raise RuntimeError("Stamped weights_sha256 verification failed")
             result["verified"] = True
             result["shard_count"] = int(lib.sioq_reader_shard_count(reader))
             result["verified_tensor_count"] = int(lib.sioq_reader_tensor_count(reader))
@@ -827,36 +1128,43 @@ def pack_safetensors_model_to_sioq(
 
     if not quiet:
         print(
-            f"[SiOQ v0.8.1] Packed {len(tensor_summaries)} tensors -> {out_path} "
+            f"[SiOQ v0.9.0] Packed {len(tensor_summaries)} tensors -> {out_path} "
             f"(abi={abi} [{abi_enum}], align={result['payload_align_bytes']} B, "
-            f"dense={d_tier}, expert={e_tier}, verified={result['verified']})"
+            f"dense={d_tier}, expert={e_tier}, weights_sha256={wt_sha_bytes.hex()[:16]}..., "
+            f"verified={result['verified']})"
         )
     return result
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="SiOQ v0.8.1 Streaming Multi-ABI Safetensors -> .sioq Model Packer"
+        description="SiOQ v0.9.0 Streaming Multi-ABI & Canonical Safetensors -> .sioq Model Packer"
     )
     parser.add_argument("--input", required=True, help="Input .safetensors file or checkpoint directory")
     parser.add_argument("--output", required=True, help="Output directory for page-aligned .sioq shards")
     parser.add_argument(
         "--abi",
         choices=sorted(ABI_NAME_TO_ENUM.keys()),
-        default="sm12x",
-        help="Target silicon layout_abi (default: sm12x)",
+        default="canonical",
+        help="Target silicon layout_abi (default: canonical)",
+    )
+    parser.add_argument(
+        "--recipe",
+        choices=sorted(RECIPE_DEFAULTS.keys()),
+        default=None,
+        help="Unified v0.9 canonical recipe (hi-i8 or mxfp)",
     )
     parser.add_argument(
         "--dense-tier",
         choices=list(SUPPORTED_TIERS),
         default=None,
-        help="Override dense/trunk/lm_head tier (defaults to ABI recipe)",
+        help="Override dense/trunk/lm_head tier (defaults to recipe/ABI)",
     )
     parser.add_argument(
         "--expert-tier",
         choices=list(SUPPORTED_TIERS),
         default=None,
-        help="Override routed MoE expert tier (defaults to ABI recipe)",
+        help="Override routed MoE expert tier (defaults to recipe/ABI)",
     )
     parser.add_argument(
         "--shard-gib",
@@ -873,7 +1181,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--lib",
         default=None,
-        help="Optional path to libsioq shared library (defaults to build/libsioq.dylib)",
+        help="Optional path to libsioq shared library (defaults to build/libsioq.{dylib,so})",
     )
     parser.add_argument("--quiet", action="store_true", help="Suppress progress summary")
     args = parser.parse_args(argv)
@@ -886,6 +1194,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         input_path=args.input,
         output_dir=args.output,
         abi=args.abi,
+        recipe=args.recipe,
         dense_tier=args.dense_tier,
         expert_tier=args.expert_tier,
         shard_gib=args.shard_gib,

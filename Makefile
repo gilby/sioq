@@ -28,6 +28,7 @@ MAKE_V6  := $(BUILD)/make_dsv41_l0_v6
 
 TESTS    := $(BUILD)/test_format_and_math \
             $(BUILD)/test_v08_and_kv \
+            $(BUILD)/test_v09_unified \
             $(BUILD)/test_trellis_and_hessian \
             $(BUILD)/test_packers \
             $(BUILD)/test_scheduler \
@@ -35,6 +36,7 @@ TESTS    := $(BUILD)/test_format_and_math \
 
 BENCH    := $(BUILD)/bench_cpu_suite
 GPUBENCH := $(BUILD)/sioq_gpu_bench
+V09NAX   := $(BUILD)/sioq_v09_nax_bench
 
 .PHONY: all lib test check-privacy bench gpu-host gpu-enc make_dsv41_l0_v6 clean
 
@@ -60,6 +62,10 @@ $(LIBA_ASAN): $(CORE_OBJ_ASAN)
 $(LIBDYLIB): $(CORE_OBJ)
 	$(CC) -shared -o $@ $^ $(LDFLAGS)
 
+$(BUILD)/test_v09_unified: tests/test_v09_unified.c vulkan/sioq_vulkan.c vulkan/sioq_vulkan.h $(LIBA_ASAN)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS_TEST) -Ivulkan tests/test_v09_unified.c vulkan/sioq_vulkan.c $(LIBA_ASAN) -o $@ $(LDFLAGS_TEST)
+
 $(BUILD)/test_%: tests/test_%.c $(LIBA_ASAN)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS_TEST) $< $(LIBA_ASAN) -o $@ $(LDFLAGS_TEST)
@@ -74,7 +80,11 @@ $(BENCH): bench/bench_cpu_suite.c $(LIBA)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $< $(LIBA) -o $@ $(LDFLAGS)
 
-gpu-host: $(GPUBENCH)
+gpu-host: $(GPUBENCH) $(V09NAX)
+
+$(V09NAX): metal/host/sioq_v09_nax_bench.m $(LIBA)
+	@mkdir -p $(BUILD)
+	$(CC) $(OBJCFLAGS) $< $(LIBA) -o $@ $(METAL_LD) $(LDFLAGS)
 
 $(GPUBENCH): metal/host/sioq_gpu_bench.m $(LIBA)
 	@mkdir -p $(BUILD)
@@ -94,6 +104,7 @@ test: $(TESTS) $(LIBDYLIB)
 	@echo "=== Running SIOQ C Test Suite (ASan + UBSan) ==="
 	$(BUILD)/test_format_and_math
 	$(BUILD)/test_v08_and_kv
+	$(BUILD)/test_v09_unified
 	$(BUILD)/test_trellis_and_hessian
 	$(BUILD)/test_packers
 	$(BUILD)/test_scheduler

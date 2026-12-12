@@ -94,6 +94,67 @@ hipError_t sioq_gfx115x_fwht128_quant_i8(
     uint32_t     K,
     hipStream_t  stream);
 
+/* =========================================================================
+ * SiOQ v0.9.0 Standardized Zero-Drain RDNA 3.5 iu8 WMMA & POP25 Kernels
+ * ========================================================================= */
+
+/* 6. Wide-FWHT (rot_width <= 4096) + per-token symmetric INT8 quantization */
+hipError_t sioq_gfx115x_act_rot_hwide_i8_tok(
+    const float *X_in,
+    const float *rot_signs,
+    int8_t      *act_i8,
+    float       *act_scale,
+    uint32_t     M,
+    uint32_t     K,
+    uint32_t     rot_width,
+    hipStream_t  stream);
+
+/* 7. Zero-Drain HI8_ROW iu8 WMMA prefill GEMM (0-ULP) */
+hipError_t sioq_gfx115x_hi8_prefill_row(
+    const int8_t   *act_i8,
+    const float    *act_scale,
+    const int8_t   *hi_codes,
+    const uint16_t *hi_super_f16,
+    float          *out_C,
+    uint32_t        M,
+    uint32_t        N,
+    uint32_t        K,
+    hipStream_t     stream);
+
+/* 8. Zero-Drain HI4_ROW_U4 (SIOQ_SCALE_HI4_ROW_U4=15) iu8 WMMA prefill GEMM (0-ULP) */
+hipError_t sioq_gfx115x_hi4_prefill_row(
+    const int8_t  *act_i8,
+    const float   *act_scale,
+    const uint8_t *hi_codes,
+    const uint8_t *hi4_scales,
+    float         *out_C,
+    uint32_t       M,
+    uint32_t       N,
+    uint32_t       K,
+    hipStream_t    stream);
+
+/* 9. Direct-INT8 POP25 (SIOQ_CB_POP25=8, 2.0b closed ring128) iu8 WMMA prefill & sudot4 decode (0-ULP) */
+hipError_t sioq_gfx115x_pop25_prefill(
+    const int8_t   *act_i8,
+    const float    *act_scale,
+    const uint32_t *w_words,
+    const uint16_t *hi_super_f16,
+    float          *out_C,
+    uint32_t        M,
+    uint32_t        N,
+    uint32_t        K,
+    hipStream_t     stream);
+
+hipError_t sioq_gfx115x_pop25_decode(
+    const int8_t   *act_i8,
+    const float    *act_scale,
+    const uint32_t *w_words,
+    const uint16_t *hi_super_f16,
+    float          *out_y,
+    uint32_t        N,
+    uint32_t        K,
+    hipStream_t     stream);
+
 #ifdef __cplusplus
 }
 #endif

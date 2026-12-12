@@ -106,6 +106,68 @@ cudaError_t sioq_sm12x_fwht128_quant_i8(
     uint32_t     K,
     cudaStream_t stream);
 
+/* =========================================================================
+ * SiOQ v0.9.0 Standardized Zero-Drain INT8 Tensor Core & POP25 Kernels
+ * ========================================================================= */
+
+/* 6. Wide-FWHT (rot_width <= 4096) + per-token symmetric INT8 quantization */
+cudaError_t sioq_sm12x_act_rot_hwide_i8_tok(
+    const float *X_in,
+    const float *rot_signs,
+    int8_t      *act_i8,
+    float       *act_scale,
+    uint32_t     M,
+    uint32_t     K,
+    uint32_t     rot_width,
+    cudaStream_t stream);
+
+/* 7. Zero-Drain HI8_ROW Tensor Core (mma.sync.m16n8k32.s8) prefill GEMM (0-ULP) */
+cudaError_t sioq_sm12x_hi8_prefill_row(
+    const int8_t   *act_i8,
+    const float    *act_scale,
+    const int8_t   *hi_codes,
+    const uint16_t *hi_super_f16,
+    float          *out_C,
+    uint32_t        M,
+    uint32_t        N,
+    uint32_t        K,
+    cudaStream_t    stream);
+
+/* 8. Zero-Drain HI4_ROW_U4 (SIOQ_SCALE_HI4_ROW_U4=15) Tensor Core prefill GEMM (0-ULP)
+ *    hi4_scales = [hi_super_f16 (N*2 B) | hi4_sub_u4 (N*K/32 B)] (aux_bytes = 0) */
+cudaError_t sioq_sm12x_hi4_prefill_row(
+    const int8_t  *act_i8,
+    const float   *act_scale,
+    const uint8_t *hi_codes,
+    const uint8_t *hi4_scales,
+    float         *out_C,
+    uint32_t       M,
+    uint32_t       N,
+    uint32_t       K,
+    cudaStream_t   stream);
+
+/* 9. Direct-INT8 POP25 (SIOQ_CB_POP25=8, 2.0b closed ring128) Tensor Core prefill & dp4a decode (0-ULP) */
+cudaError_t sioq_sm12x_pop25_prefill(
+    const int8_t   *act_i8,
+    const float    *act_scale,
+    const uint32_t *w_words,
+    const uint16_t *hi_super_f16,
+    float          *out_C,
+    uint32_t        M,
+    uint32_t        N,
+    uint32_t        K,
+    cudaStream_t    stream);
+
+cudaError_t sioq_sm12x_pop25_decode(
+    const int8_t   *act_i8,
+    const float    *act_scale,
+    const uint32_t *w_words,
+    const uint16_t *hi_super_f16,
+    float          *out_y,
+    uint32_t        N,
+    uint32_t        K,
+    cudaStream_t    stream);
+
 #ifdef __cplusplus
 }
 #endif

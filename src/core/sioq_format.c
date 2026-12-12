@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "sioq_format.h"
+#include "sioq_math.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -68,6 +69,144 @@ uint32_t sioq_crc32c(const void *data, size_t len, uint32_t init_crc) {
     return ~crc;
 }
 
+/* =========================================================================
+ * Clean-Room Standalone FIPS 180-4 SHA-256
+ * ========================================================================= */
+
+typedef struct {
+    uint32_t state[8];
+    uint64_t bitlen;
+    uint8_t  buf[64];
+    size_t   buflen;
+} sioq_sha256_ctx_t;
+
+static const uint32_t k_sha256_k[64] = {
+    0x428A2F98u, 0x71374491u, 0xB5C0FBCFu, 0xE9B5DBA5u, 0x3956C25Bu, 0x59F111F1u, 0x923F82A4u, 0xAB1C5ED5u,
+    0xD807AA98u, 0x12835B01u, 0x243185BEu, 0x550C7DC3u, 0x72BE5D74u, 0x80DEB1FEu, 0x9BDC06A7u, 0xC19BF174u,
+    0xE49B69C1u, 0xEFBE4786u, 0x0FC19DC6u, 0x240CA1CCu, 0x2DE92C6Fu, 0x4A7484AAu, 0x5CB0A9DCu, 0x76F988DAu,
+    0x983E5152u, 0xA831C66Du, 0xB00327C8u, 0xBF597FC7u, 0xC6E00BF3u, 0xD5A79147u, 0x06CA6351u, 0x14292967u,
+    0x27B70A85u, 0x2E1B2138u, 0x4D2C6DFCu, 0x53380D13u, 0x650A7354u, 0x766A0ABBu, 0x81C2C92Eu, 0x92722C85u,
+    0xA2BFE8A1u, 0xA81A664Bu, 0xC24B8B70u, 0xC76C51A3u, 0xD192E819u, 0xD6990624u, 0xF40E3585u, 0x106AA070u,
+    0x19A4C116u, 0x1E376C08u, 0x2748774Cu, 0x34B0BCB5u, 0x391C0CB3u, 0x4ED8AA4Au, 0x5B9CCA4Fu, 0x682E6FF3u,
+    0x748F82EEu, 0x78A5636Fu, 0x84C87814u, 0x8CC70208u, 0x90BEFFFAu, 0xA4506CEBu, 0xBEF9A3F7u, 0xC67178F2u
+};
+
+static inline uint32_t sha256_rotr(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static void sha256_compress(sioq_sha256_ctx_t *ctx, const uint8_t block[64]) {
+    uint32_t w[64];
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        w[i] = ((uint32_t)block[i * 4u + 0u] << 24u) |
+               ((uint32_t)block[i * 4u + 1u] << 16u) |
+               ((uint32_t)block[i * 4u + 2u] << 8u)  |
+               ((uint32_t)block[i * 4u + 3u]);
+    }
+    for (uint32_t i = 16u; i < 64u; ++i) {
+        uint32_t s0 = sha256_rotr(w[i - 15u], 7u) ^ sha256_rotr(w[i - 15u], 18u) ^ (w[i - 15u] >> 3u);
+        uint32_t s1 = sha256_rotr(w[i - 2u], 17u) ^ sha256_rotr(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
+        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+    }
+    uint32_t a = ctx->state[0], b = ctx->state[1], c = ctx->state[2], d = ctx->state[3];
+    uint32_t e = ctx->state[4], f = ctx->state[5], g = ctx->state[6], h = ctx->state[7];
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        uint32_t S1 = sha256_rotr(e, 6u) ^ sha256_rotr(e, 11u) ^ sha256_rotr(e, 25u);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t temp1 = h + S1 + ch + k_sha256_k[i] + w[i];
+        uint32_t S0 = sha256_rotr(a, 2u) ^ sha256_rotr(a, 13u) ^ sha256_rotr(a, 22u);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t temp2 = S0 + maj;
+        h = g; g = f; f = e; e = d + temp1;
+        d = c; c = b; b = a; a = temp1 + temp2;
+    }
+    ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
+    ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
+}
+
+static void sha256_init(sioq_sha256_ctx_t *ctx) {
+    ctx->state[0] = 0x6A09E667u; ctx->state[1] = 0xBB67AE85u;
+    ctx->state[2] = 0x3C6EF372u; ctx->state[3] = 0xA54FF53Au;
+    ctx->state[4] = 0x510E527Fu; ctx->state[5] = 0x9B05688Cu;
+    ctx->state[6] = 0x1F83D9ABu; ctx->state[7] = 0x5BE0CD19u;
+    ctx->bitlen = 0ULL;
+    ctx->buflen = 0u;
+}
+
+static void sha256_update(sioq_sha256_ctx_t *ctx, const void *data, size_t len) {
+    if (!data || len == 0u) return;
+    const uint8_t *p = (const uint8_t *)data;
+    ctx->bitlen += (uint64_t)len * 8ULL;
+    if (ctx->buflen > 0u) {
+        size_t take = 64u - ctx->buflen;
+        if (take > len) take = len;
+        memcpy(ctx->buf + ctx->buflen, p, take);
+        ctx->buflen += take;
+        p += take;
+        len -= take;
+        if (ctx->buflen == 64u) {
+            sha256_compress(ctx, ctx->buf);
+            ctx->buflen = 0u;
+        }
+    }
+    while (len >= 64u) {
+        sha256_compress(ctx, p);
+        p += 64u;
+        len -= 64u;
+    }
+    if (len > 0u) {
+        memcpy(ctx->buf, p, len);
+        ctx->buflen = len;
+    }
+}
+
+static void sha256_final(sioq_sha256_ctx_t *ctx, uint8_t out_digest[32]) {
+    ctx->buf[ctx->buflen++] = 0x80u;
+    if (ctx->buflen > 56u) {
+        memset(ctx->buf + ctx->buflen, 0, 64u - ctx->buflen);
+        sha256_compress(ctx, ctx->buf);
+        ctx->buflen = 0u;
+    }
+    memset(ctx->buf + ctx->buflen, 0, 56u - ctx->buflen);
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        ctx->buf[56u + i] = (uint8_t)((ctx->bitlen >> (56u - i * 8u)) & 0xFFu);
+    }
+    sha256_compress(ctx, ctx->buf);
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        out_digest[i * 4u + 0u] = (uint8_t)((ctx->state[i] >> 24u) & 0xFFu);
+        out_digest[i * 4u + 1u] = (uint8_t)((ctx->state[i] >> 16u) & 0xFFu);
+        out_digest[i * 4u + 2u] = (uint8_t)((ctx->state[i] >> 8u)  & 0xFFu);
+        out_digest[i * 4u + 3u] = (uint8_t)((ctx->state[i])        & 0xFFu);
+    }
+}
+
+static void sha256_u16_le(sioq_sha256_ctx_t *ctx, uint16_t v) {
+    uint8_t b[2] = {(uint8_t)(v & 0xFFu), (uint8_t)((v >> 8u) & 0xFFu)};
+    sha256_update(ctx, b, 2u);
+}
+
+static void sha256_u32_le(sioq_sha256_ctx_t *ctx, uint32_t v) {
+    uint8_t b[4] = {
+        (uint8_t)(v & 0xFFu), (uint8_t)((v >> 8u) & 0xFFu),
+        (uint8_t)((v >> 16u) & 0xFFu), (uint8_t)((v >> 24u) & 0xFFu)
+    };
+    sha256_update(ctx, b, 4u);
+}
+
+static void sha256_u64_le(sioq_sha256_ctx_t *ctx, uint64_t v) {
+    uint8_t b[8];
+    for (uint32_t i = 0u; i < 8u; ++i) b[i] = (uint8_t)((v >> (i * 8u)) & 0xFFu);
+    sha256_update(ctx, b, 8u);
+}
+
+void sioq_sha256(const void *data, size_t len, uint8_t out_digest[32]) {
+    if (!out_digest) return;
+    sioq_sha256_ctx_t ctx;
+    sha256_init(&ctx);
+    sha256_update(&ctx, data, len);
+    sha256_final(&ctx, out_digest);
+}
+
 size_t sioq_ring128_group_bytes(sioq_rate_q4_t rate_q4) {
     switch (rate_q4) {
         case SIOQ_RATE_075:
@@ -99,7 +238,7 @@ static bool is_valid_profile(uint32_t p) {
 }
 
 static bool is_valid_layout_abi(uint32_t abi) {
-    return abi <= (uint32_t)SIOQ_ABI_NV_SM100;
+    return abi <= (uint32_t)SIOQ_ABI_INTEL_XE2 || abi == (uint32_t)SIOQ_ABI_CANONICAL;
 }
 
 static bool is_valid_align(uint32_t align) {
@@ -119,6 +258,12 @@ static void default_tile_for_abi(sioq_layout_abi_t abi,
         case SIOQ_ABI_NV_SM8X:     *tm = 16u;  *tn = 8u;   *tk = 16u; break;
         case SIOQ_ABI_NV_SM70:     *tm = 8u;   *tn = 8u;   *tk = 4u;  break;
         case SIOQ_ABI_NV_SM100:    *tm = 128u; *tn = 128u; *tk = 64u; break;
+        case SIOQ_ABI_NV_SM90:     *tm = 64u;  *tn = 64u;  *tk = 32u; break;
+        case SIOQ_ABI_AMD_CDNA3:   *tm = 16u;  *tn = 16u;  *tk = 32u; break;
+        case SIOQ_ABI_AMD_CDNA4:   *tm = 16u;  *tn = 16u;  *tk = 64u; break;
+        case SIOQ_ABI_AMD_RDNA4:   *tm = 16u;  *tn = 16u;  *tk = 16u; break;
+        case SIOQ_ABI_INTEL_XE2:   *tm = 8u;   *tn = 16u;  *tk = 32u; break;
+        case SIOQ_ABI_CANONICAL:   *tm = 1u;   *tn = 1u;   *tk = 128u; break;
         case SIOQ_ABI_DEFAULT:
         case SIOQ_ABI_APPLE_NAX:
         default:                   *tm = 8u;   *tn = 8u;   *tk = 64u; break;
@@ -371,7 +516,8 @@ sioq_status_t sioq_writer_set_version(sioq_writer_t *w, uint16_t version_major) 
         (version_major != SIOQ_VERSION_MAJOR_V5 &&
          version_major != SIOQ_VERSION_MAJOR_V6 &&
          version_major != SIOQ_VERSION_MAJOR_V7 &&
-         version_major != SIOQ_VERSION_MAJOR_V8)) {
+         version_major != SIOQ_VERSION_MAJOR_V8 &&
+         version_major != SIOQ_VERSION_MAJOR_V9)) {
         return SIOQ_ERR_INVALID_ARG;
     }
     w->version_major = version_major;
@@ -473,13 +619,24 @@ sioq_status_t sioq_writer_add_tensor(sioq_writer_t *w,
         return SIOQ_ERR_INVALID_ARG;
     }
 
-    /* Reject unknown tiers on write; enforce exact int32 accumulation K-limit guard on INT8 tiers */
+    /* Reject unknown/reserved tiers, codebooks, and deprecated v0.8 scale modes on v0.9 write */
     if (desc_template->tier > SIOQ_TIER_MAX) {
         return SIOQ_ERR_UNSUPPORTED;
     }
+    if (desc_template->codebook >= (uint32_t)SIOQ_CB_RESERVED_9) {
+        return SIOQ_ERR_UNSUPPORTED;
+    }
+    if (w->version_major >= SIOQ_VERSION_MAJOR_V9 &&
+        desc_template->scale_mode == (uint32_t)SIOQ_SCALE_G128_LOG4_SUB16) {
+        return SIOQ_ERR_UNSUPPORTED;
+    }
+    if (desc_template->scale_mode > SIOQ_SCALE_MAX) {
+        return SIOQ_ERR_UNSUPPORTED;
+    }
     if ((desc_template->tier == (uint32_t)SIOQ_TIER_UNIFORM4_INT8_P3 ||
-         desc_template->tier == (uint32_t)SIOQ_TIER_HINT6_G128 ||
-         desc_template->tier == (uint32_t)SIOQ_TIER_HINT4_G16) &&
+         desc_template->tier == (uint32_t)SIOQ_TIER_HI8 ||
+         desc_template->tier == (uint32_t)SIOQ_TIER_HI6 ||
+         desc_template->tier == (uint32_t)SIOQ_TIER_HI4) &&
         desc_template->cols > SIOQ_INT8_K_MAX) {
         return SIOQ_ERR_OVERFLOW;
     }
@@ -601,6 +758,16 @@ sioq_status_t sioq_writer_finalize(sioq_writer_t *w) {
     if (w->has_kv_profile) {
         flags |= SIOQ_HDR_FLAG_HAS_KV_PROFILE;
     }
+    if (w->layout_abi == SIOQ_ABI_CANONICAL) {
+        flags |= SIOQ_HDR_FLAG_CANONICAL;
+    }
+    {
+        uint8_t wsha_acc = 0u;
+        for (size_t i = 0u; i < 32u; ++i) wsha_acc |= w->weights_sha256[i];
+        if (wsha_acc != 0u) {
+            flags |= SIOQ_HDR_FLAG_WEIGHTS_SHA256;
+        }
+    }
     for (uint32_t i = 0u; i < w->tensor_count; ++i) {
         if (w->descs[i].tier == (uint32_t)SIOQ_TIER_AUX_BLOB) {
             if (sioq_desc_aux_is_required(&w->descs[i])) {
@@ -721,7 +888,8 @@ static sioq_status_t validate_shard_header(const void *base,
     const bool is_v6 = (hdr.magic == SIOQ_MAGIC_V6 && hdr.version_major == SIOQ_VERSION_MAJOR_V6);
     const bool is_v7 = (hdr.magic == SIOQ_MAGIC_V7 && hdr.version_major == SIOQ_VERSION_MAJOR_V7);
     const bool is_v8 = (hdr.magic == SIOQ_MAGIC_V8 && hdr.version_major == SIOQ_VERSION_MAJOR_V8);
-    if ((!is_v5 && !is_v6 && !is_v7 && !is_v8) ||
+    const bool is_v9 = (hdr.magic == SIOQ_MAGIC_V9 && hdr.version_major == SIOQ_VERSION_MAJOR_V9);
+    if ((!is_v5 && !is_v6 && !is_v7 && !is_v8 && !is_v9) ||
         hdr.header_bytes != (uint32_t)sizeof(sioq_file_header_t)) {
         return SIOQ_ERR_BAD_MAGIC;
     }
@@ -843,6 +1011,13 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
         sioq_reader_close(r);
         return SIOQ_ERR_UNSUPPORTED;
     }
+    if (eff_max_major <= SIOQ_VERSION_MAJOR_V8) {
+        if (hdr0.layout_abi > (uint32_t)SIOQ_ABI_NV_SM100 ||
+            (hdr0.flags & SIOQ_HDR_FLAG_CANONICAL) != 0u) {
+            sioq_reader_close(r);
+            return SIOQ_ERR_UNSUPPORTED;
+        }
+    }
 
     /* Validate tensor table bounds inside shard 0 */
     uint64_t table_bytes = (uint64_t)hdr0.tensor_count * (uint64_t)sizeof(sioq_tensor_desc_t);
@@ -911,6 +1086,16 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
         sioq_tensor_desc_t d = r->descs[i];
         if (!sioq_tier_supported_by_version(d.tier, eff_max_major) ||
             (hdr0.version_major <= SIOQ_VERSION_MAJOR_V7 && d.tier > SIOQ_TIER_MAX_V7)) {
+            sioq_reader_close(r);
+            return SIOQ_ERR_UNSUPPORTED;
+        }
+        if (d.codebook >= (uint32_t)SIOQ_CB_RESERVED_9) {
+            sioq_reader_close(r);
+            return SIOQ_ERR_UNSUPPORTED;
+        }
+        if (eff_max_major <= SIOQ_VERSION_MAJOR_V8 &&
+            (d.codebook == (uint32_t)SIOQ_CB_POP25 ||
+             d.scale_mode == (uint32_t)SIOQ_SCALE_HI4_ROW_U4)) {
             sioq_reader_close(r);
             return SIOQ_ERR_UNSUPPORTED;
         }
@@ -1060,10 +1245,11 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
                 return SIOQ_ERR_INVALID_ARG;
             }
         }
-        /* SIOQ v0.8.0: validate HINT4_G16 (sym int4 + per-16 4b sub-scale + FP16 super-scale) */
-        if (d.tier == (uint32_t)SIOQ_TIER_HINT4_G16) {
+        /* SIOQ v0.8.0 / v0.9.0: validate HI4 (sym int4 + per-16 4b sub-scale + FP16 super-scale).
+         * Supports both v0.9 contiguous scales=[super_f16 | sub_u4] (aux_bytes=0) and legacy v0.8 split. */
+        if (d.tier == (uint32_t)SIOQ_TIER_HI4) {
             if (d.rows == 0u || d.cols == 0u || (d.cols & 127u) != 0u ||
-                d.act_mode != (uint32_t)SIOQ_ACT_INT8_ROT) {
+                d.act_mode != (uint32_t)SIOQ_ACT_I8_ROT) {
                 sioq_reader_close(r);
                 return SIOQ_ERR_INVALID_ARG;
             }
@@ -1071,18 +1257,22 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
                 sioq_reader_close(r);
                 return SIOQ_ERR_OVERFLOW;
             }
-            if (d.scale_mode != (uint32_t)SIOQ_SCALE_G128_U4_SUB16 &&
+            if (d.scale_mode != (uint32_t)SIOQ_SCALE_HI4_G128_U4 &&
+                d.scale_mode != (uint32_t)SIOQ_SCALE_HI4_ROW_U4 &&
                 d.scale_mode != (uint32_t)SIOQ_SCALE_G128_LOG4_SUB16 &&
-                d.scale_mode != (uint32_t)SIOQ_SCALE_ROW_FP16_HINT) {
+                d.scale_mode != (uint32_t)SIOQ_SCALE_HI_ROW_F16) {
                 sioq_reader_close(r);
                 return SIOQ_ERR_INVALID_ARG;
             }
             const uint64_t need_codes = (uint64_t)d.rows * (uint64_t)(d.cols >> 1u);
             const uint64_t need_subscales = (uint64_t)d.rows * (uint64_t)(d.cols >> 5u);
-            const uint64_t need_super = (d.scale_mode == (uint32_t)SIOQ_SCALE_ROW_FP16_HINT)
+            const uint64_t need_super = (d.scale_mode == (uint32_t)SIOQ_SCALE_HI4_ROW_U4 ||
+                                         d.scale_mode == (uint32_t)SIOQ_SCALE_HI_ROW_F16)
                                             ? ((uint64_t)d.rows * 2ULL)
                                             : ((uint64_t)d.rows * (uint64_t)(d.cols >> 7u) * 2ULL);
-            if (d.data_bytes < need_codes || d.scale_bytes < need_subscales || d.aux_bytes < need_super) {
+            const bool packed_v9 = (d.scale_bytes >= need_super + need_subscales);
+            const bool split_v8  = (d.scale_bytes >= need_subscales && d.aux_bytes >= need_super);
+            if (d.data_bytes < need_codes || (!packed_v9 && !split_v8)) {
                 sioq_reader_close(r);
                 return SIOQ_ERR_INVALID_ARG;
             }
@@ -1366,6 +1556,360 @@ sioq_status_t sioq_reader_verify_all(const sioq_reader_t *r) {
         }
     }
     return SIOQ_OK;
+}
+
+/* =========================================================================
+ * v0.9.0 Library-Computed Logical Identity & Single-Pass Lossless ABI Repack
+ * ========================================================================= */
+
+typedef struct {
+    uint32_t    idx;
+    const char *name;
+    uint8_t     aux_subtype;
+} sioq_sort_entry_t;
+
+static int cmp_weight_entries(const void *a, const void *b) {
+    const sioq_sort_entry_t *ea = (const sioq_sort_entry_t *)a;
+    const sioq_sort_entry_t *eb = (const sioq_sort_entry_t *)b;
+    int c = strncmp(ea->name, eb->name, SIOQ_MAX_NAME_LEN);
+    if (c != 0) return c;
+    return (ea->idx < eb->idx) ? -1 : (ea->idx > eb->idx ? 1 : 0);
+}
+
+static int cmp_req_aux_entries(const void *a, const void *b) {
+    const sioq_sort_entry_t *ea = (const sioq_sort_entry_t *)a;
+    const sioq_sort_entry_t *eb = (const sioq_sort_entry_t *)b;
+    if (ea->aux_subtype != eb->aux_subtype) {
+        return (ea->aux_subtype < eb->aux_subtype) ? -1 : 1;
+    }
+    return cmp_weight_entries(a, b);
+}
+
+/* Canonicalize FP8 E4M3FN byte stream (scrub -0.0 0x80 -> +0.0 0x00) for hash invariance */
+static void sha256_update_fp8_canonical(sioq_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
+    uint8_t tmp[4096];
+    size_t off = 0u;
+    while (off < len) {
+        size_t chunk = (len - off > sizeof(tmp)) ? sizeof(tmp) : (len - off);
+        for (size_t i = 0u; i < chunk; ++i) {
+            uint8_t b = data[off + i];
+            tmp[i] = (b == 0x80u) ? 0x00u : b;
+        }
+        sha256_update(ctx, tmp, chunk);
+        off += chunk;
+    }
+}
+
+/* Re-scale FP8 scale payload by factor (2.0f for E4M3FN -> E4M3FNUZ, 0.5f for inverse) */
+static sioq_status_t fp8_rescale_buffer(uint32_t scale_mode, const uint8_t *src, size_t len,
+                                        bool mul_by_two, uint8_t *dst) {
+    if (len == 0u) return SIOQ_OK;
+    if (scale_mode == (uint32_t)SIOQ_SCALE_UE8M0_RAW) {
+        for (size_t i = 0u; i < len; ++i) {
+            uint8_t e = src[i];
+            if (e == 0xFFu) {
+                dst[i] = e;
+            } else if (mul_by_two) {
+                if (e >= 254u) return SIOQ_ERR_OVERFLOW;
+                dst[i] = (uint8_t)(e + 1u);
+            } else {
+                if (e == 0u) return SIOQ_ERR_OVERFLOW;
+                dst[i] = (uint8_t)(e - 1u);
+            }
+        }
+        return SIOQ_OK;
+    }
+    const float factor = mul_by_two ? 2.0f : 0.5f;
+    if (scale_mode == (uint32_t)SIOQ_SCALE_ROW_FP32) {
+        if ((len & 3u) != 0u) return SIOQ_ERR_INVALID_ARG;
+        for (size_t i = 0u; i < len; i += 4u) {
+            float v;
+            memcpy(&v, src + i, 4u);
+            v *= factor;
+            memcpy(dst + i, &v, 4u);
+        }
+        return SIOQ_OK;
+    }
+    /* Default FP16 scale arrays (TILE128_FP16, G32_FP16_*, HI_*_F16, etc.) */
+    if ((len & 1u) != 0u) return SIOQ_ERR_INVALID_ARG;
+    for (size_t i = 0u; i < len; i += 2u) {
+        uint16_t h;
+        memcpy(&h, src + i, 2u);
+        uint16_t h2 = sioq_f32_to_f16(sioq_f16_to_f32(h) * factor);
+        memcpy(dst + i, &h2, 2u);
+    }
+    return SIOQ_OK;
+}
+
+sioq_status_t sioq_compute_weights_sha256(const sioq_reader_t *r, uint8_t out_sha256[32]) {
+    if (!r || !out_sha256) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    const uint32_t n = r->tensor_count;
+    sioq_sort_entry_t *weights = (n > 0u) ? (sioq_sort_entry_t *)malloc((size_t)n * sizeof(sioq_sort_entry_t)) : NULL;
+    sioq_sort_entry_t *req_aux = (n > 0u) ? (sioq_sort_entry_t *)malloc((size_t)n * sizeof(sioq_sort_entry_t)) : NULL;
+    if (n > 0u && (!weights || !req_aux)) {
+        free(weights);
+        free(req_aux);
+        return SIOQ_ERR_OOM;
+    }
+
+    uint32_t nw = 0u, na = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const sioq_tensor_desc_t *d = &r->descs[i];
+        if (d->tier == (uint32_t)SIOQ_TIER_AUX_BLOB) {
+            if (sioq_desc_aux_is_required(d)) {
+                req_aux[na].idx = i;
+                req_aux[na].name = d->name;
+                req_aux[na].aux_subtype = sioq_desc_aux_subtype(d);
+                na++;
+            }
+        } else {
+            weights[nw].idx = i;
+            weights[nw].name = d->name;
+            weights[nw].aux_subtype = 0u;
+            nw++;
+        }
+    }
+    if (nw > 1u) qsort(weights, nw, sizeof(sioq_sort_entry_t), cmp_weight_entries);
+    if (na > 1u) qsort(req_aux, na, sizeof(sioq_sort_entry_t), cmp_req_aux_entries);
+
+    sioq_sha256_ctx_t ctx;
+    sha256_init(&ctx);
+    static const char k_domain[16] = "SIOQ-WEIGHTS-V9";
+    sha256_update(&ctx, k_domain, 16u); /* includes trailing NUL */
+    sha256_u32_le(&ctx, nw);
+    sha256_u32_le(&ctx, na);
+
+    const bool is_cdna3_fnuz = (r->layout_abi == SIOQ_ABI_AMD_CDNA3 &&
+                                (r->abi_flags & SIOQ_ABI_FLAG_CDNA3_FNUZ) != 0u);
+
+    for (uint32_t k = 0u; k < nw; ++k) {
+        const sioq_tensor_desc_t *d = &r->descs[weights[k].idx];
+        const void *data = NULL, *scales = NULL, *aux = NULL;
+        sioq_status_t st = sioq_reader_tensor_views(r, d, &data, &scales, &aux);
+        if (st != SIOQ_OK) {
+            free(weights);
+            free(req_aux);
+            return st;
+        }
+        const size_t nlen = strnlen(d->name, SIOQ_MAX_NAME_LEN);
+        sha256_u32_le(&ctx, (uint32_t)nlen);
+        sha256_update(&ctx, d->name, nlen);
+        sha256_u32_le(&ctx, d->tier);
+        sha256_u32_le(&ctx, d->act_mode);
+        sha256_u32_le(&ctx, d->rotation);
+        sha256_u32_le(&ctx, d->scale_mode);
+        sha256_u32_le(&ctx, d->codebook);
+        sha256_u16_le(&ctx, d->rate_q4);
+        sha256_u16_le(&ctx, d->state_bits);
+        sha256_u32_le(&ctx, d->rows);
+        sha256_u32_le(&ctx, d->cols);
+        sha256_u32_le(&ctx, d->num_experts);
+        sha256_u32_le(&ctx, d->split_k_groups);
+        sha256_u64_le(&ctx, d->rot_seed_left);
+        sha256_u64_le(&ctx, d->rot_seed_right);
+        sha256_update(&ctx, d->reserved, 8u);
+
+        sha256_u64_le(&ctx, d->data_bytes);
+        if (d->data_bytes > 0ULL) {
+            if (d->tier == (uint32_t)SIOQ_TIER_FP8_E4M3) {
+                sha256_update_fp8_canonical(&ctx, (const uint8_t *)data, (size_t)d->data_bytes);
+            } else {
+                sha256_update(&ctx, data, (size_t)d->data_bytes);
+            }
+        }
+        sha256_u64_le(&ctx, d->scale_bytes);
+        if (d->scale_bytes > 0ULL) {
+            if (is_cdna3_fnuz && d->tier == (uint32_t)SIOQ_TIER_FP8_E4M3) {
+                uint8_t *sc_norm = (uint8_t *)malloc((size_t)d->scale_bytes);
+                if (!sc_norm) {
+                    free(weights);
+                    free(req_aux);
+                    return SIOQ_ERR_OOM;
+                }
+                st = fp8_rescale_buffer(d->scale_mode, (const uint8_t *)scales,
+                                        (size_t)d->scale_bytes, false, sc_norm);
+                if (st != SIOQ_OK) {
+                    free(sc_norm);
+                    free(weights);
+                    free(req_aux);
+                    return st;
+                }
+                sha256_update(&ctx, sc_norm, (size_t)d->scale_bytes);
+                free(sc_norm);
+            } else {
+                sha256_update(&ctx, scales, (size_t)d->scale_bytes);
+            }
+        }
+        sha256_u64_le(&ctx, d->aux_bytes);
+        if (d->aux_bytes > 0ULL) {
+            sha256_update(&ctx, aux, (size_t)d->aux_bytes);
+        }
+    }
+
+    for (uint32_t k = 0u; k < na; ++k) {
+        const sioq_tensor_desc_t *d = &r->descs[req_aux[k].idx];
+        const void *data = NULL, *scales = NULL, *aux = NULL;
+        sioq_status_t st = sioq_reader_tensor_views(r, d, &data, &scales, &aux);
+        if (st != SIOQ_OK) {
+            free(weights);
+            free(req_aux);
+            return st;
+        }
+        const size_t nlen = strnlen(d->name, SIOQ_MAX_NAME_LEN);
+        sha256_u32_le(&ctx, (uint32_t)nlen);
+        sha256_update(&ctx, d->name, nlen);
+        sha256_update(&ctx, &d->reserved[8], 3u); /* subtype, version, flags */
+        sha256_u64_le(&ctx, d->data_bytes);
+        if (d->data_bytes > 0ULL) sha256_update(&ctx, data, (size_t)d->data_bytes);
+        sha256_u64_le(&ctx, d->scale_bytes);
+        if (d->scale_bytes > 0ULL) sha256_update(&ctx, scales, (size_t)d->scale_bytes);
+        sha256_u64_le(&ctx, d->aux_bytes);
+        if (d->aux_bytes > 0ULL) sha256_update(&ctx, aux, (size_t)d->aux_bytes);
+    }
+
+    sha256_final(&ctx, out_sha256);
+    free(weights);
+    free(req_aux);
+    return SIOQ_OK;
+}
+
+sioq_status_t sioq_repack_abi(const char *src_dir,
+                              const char *dst_dir,
+                              sioq_layout_abi_t dst_abi,
+                              uint32_t dst_align_bytes,
+                              uint64_t max_shard_bytes) {
+    if (!src_dir || !dst_dir || !is_valid_layout_abi((uint32_t)dst_abi)) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+
+    sioq_reader_t *r = NULL;
+    sioq_status_t st = sioq_reader_open(src_dir, &r);
+    if (st != SIOQ_OK) return st;
+
+    st = sioq_reader_verify_all(r);
+    if (st != SIOQ_OK) {
+        sioq_reader_close(r);
+        return st;
+    }
+
+    uint8_t digest[32];
+    st = sioq_compute_weights_sha256(r, digest);
+    if (st != SIOQ_OK) {
+        sioq_reader_close(r);
+        return st;
+    }
+
+    sioq_writer_t *w = NULL;
+    st = sioq_writer_open(dst_dir, r->profile, max_shard_bytes, &w);
+    if (st != SIOQ_OK) {
+        sioq_reader_close(r);
+        return st;
+    }
+
+    st = sioq_writer_set_layout_abi(w, dst_abi, dst_align_bytes);
+    if (st != SIOQ_OK) goto fail;
+
+    uint16_t abi_flags = 0u;
+    if (dst_abi == SIOQ_ABI_INTEL_XE2) {
+        abi_flags |= SIOQ_ABI_FLAG_DISCRETE_STAGING;
+    }
+
+    const bool src_is_cdna3_fnuz = (r->layout_abi == SIOQ_ABI_AMD_CDNA3 &&
+                                    (r->abi_flags & SIOQ_ABI_FLAG_CDNA3_FNUZ) != 0u);
+    const bool dst_is_cdna3 = (dst_abi == SIOQ_ABI_AMD_CDNA3);
+    bool touched_cdna3_fp8 = false;
+
+    uint32_t dst_flags = r->flags;
+    if (dst_abi == SIOQ_ABI_CANONICAL) {
+        dst_flags |= SIOQ_HDR_FLAG_CANONICAL;
+    } else {
+        dst_flags &= ~SIOQ_HDR_FLAG_CANONICAL;
+    }
+    dst_flags |= SIOQ_HDR_FLAG_WEIGHTS_SHA256;
+    st = sioq_writer_set_flags(w, dst_flags);
+    if (st != SIOQ_OK) goto fail;
+
+    if (sha256_is_nonzero(r->source_sha256)) {
+        st = sioq_writer_set_source_sha256(w, r->source_sha256);
+        if (st != SIOQ_OK) goto fail;
+    }
+    st = sioq_writer_set_weights_sha256(w, digest);
+    if (st != SIOQ_OK) goto fail;
+
+    if (sha256_is_nonzero(r->drafter_target_sha256)) {
+        st = sioq_writer_set_drafter_target_sha256(w, r->drafter_target_sha256);
+        if (st != SIOQ_OK) goto fail;
+    }
+    if (r->has_kv_profile) {
+        st = sioq_writer_set_kv_profile(w, &r->kv_profile);
+        if (st != SIOQ_OK) goto fail;
+    }
+
+    for (uint32_t i = 0u; i < r->tensor_count; ++i) {
+        const sioq_tensor_desc_t *d = &r->descs[i];
+        const void *data = NULL, *scales = NULL, *aux = NULL;
+        st = sioq_reader_tensor_views(r, d, &data, &scales, &aux);
+        if (st != SIOQ_OK) goto fail;
+
+        sioq_tensor_desc_t out_d = *d;
+        const bool is_fp8 = (d->tier == (uint32_t)SIOQ_TIER_FP8_E4M3);
+        const bool need_fn_to_fnuz = (is_fp8 && !src_is_cdna3_fnuz && dst_is_cdna3);
+        const bool need_fnuz_to_fn = (is_fp8 && src_is_cdna3_fnuz && !dst_is_cdna3);
+
+        if (need_fn_to_fnuz || need_fnuz_to_fn) {
+            uint8_t *buf_data = (d->data_bytes > 0ULL) ? (uint8_t *)malloc((size_t)d->data_bytes) : NULL;
+            uint8_t *buf_sc   = (d->scale_bytes > 0ULL) ? (uint8_t *)malloc((size_t)d->scale_bytes) : NULL;
+            if ((d->data_bytes > 0ULL && !buf_data) || (d->scale_bytes > 0ULL && !buf_sc)) {
+                free(buf_data);
+                free(buf_sc);
+                st = SIOQ_ERR_OOM;
+                goto fail;
+            }
+            if (d->data_bytes > 0ULL) {
+                const uint8_t *src_b = (const uint8_t *)data;
+                for (size_t j = 0u; j < (size_t)d->data_bytes; ++j) {
+                    /* Scrub 0x80 (-0.0 in E4M3FN, NaN in E4M3FNUZ!) -> 0x00 (+0.0) */
+                    buf_data[j] = (src_b[j] == 0x80u) ? 0x00u : src_b[j];
+                }
+            }
+            if (d->scale_bytes > 0ULL) {
+                st = fp8_rescale_buffer(d->scale_mode, (const uint8_t *)scales,
+                                        (size_t)d->scale_bytes, need_fn_to_fnuz, buf_sc);
+                if (st != SIOQ_OK) {
+                    free(buf_data);
+                    free(buf_sc);
+                    goto fail;
+                }
+            }
+            if (need_fn_to_fnuz) touched_cdna3_fp8 = true;
+            st = sioq_writer_add_tensor(w, &out_d, buf_data, (size_t)d->data_bytes,
+                                        buf_sc, (size_t)d->scale_bytes,
+                                        aux, (size_t)d->aux_bytes);
+            free(buf_data);
+            free(buf_sc);
+            if (st != SIOQ_OK) goto fail;
+        } else {
+            st = sioq_writer_add_tensor(w, &out_d, data, (size_t)d->data_bytes,
+                                        scales, (size_t)d->scale_bytes,
+                                        aux, (size_t)d->aux_bytes);
+            if (st != SIOQ_OK) goto fail;
+        }
+    }
+
+    if (touched_cdna3_fp8 || (src_is_cdna3_fnuz && dst_is_cdna3)) {
+        abi_flags |= SIOQ_ABI_FLAG_CDNA3_FNUZ;
+    }
+    st = sioq_writer_set_tile_geometry(w, w->tile_m, w->tile_n, w->tile_k, abi_flags);
+    if (st != SIOQ_OK) goto fail;
+
+    st = sioq_writer_finalize(w);
+
+fail:
+    sioq_writer_close(w);
+    sioq_reader_close(r);
+    return st;
 }
 
 void sioq_reader_close(sioq_reader_t *r) {

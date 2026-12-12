@@ -49,9 +49,9 @@ except ImportError:
 # =============================================================================
 
 SIOQ_MAGIC_V8 = 0x31303030514F4953  # b"SIOQ0001" little-endian
-SIOQ_VERSION_MAJOR = 8
+SIOQ_VERSION_MAJOR = 9
 SIOQ_VERSION_MINOR = 0
-SIOQ_VERSION_STR = "0.8.0"
+SIOQ_VERSION_STR = "0.9.0"
 SIOQ_HEADER_BYTES = 256
 SIOQ_DESC_BYTES = 256
 SIOQ_MAX_NAME_LEN = 128
@@ -140,6 +140,8 @@ _COPY_EXACT = {
     "tiktoken.model",
     "sentencepiece.bpe.model",
     "draft_vocab.json",
+    "engram-token-map.bin",
+    "engram-token-map.bin.json",
 }
 _COPY_PREFIXES = ("tokenizer", "chat_template", "LICENSE", "NOTICE")
 _COPY_SUFFIXES = (".jinja", ".tiktoken")
@@ -636,6 +638,7 @@ def _discover_source_shards(
 def _scan_source_tensors(
     input_dir: Path,
     skip_prefixes: Sequence[str],
+    skip_substrs: Sequence[str],
     exclude_files: Sequence[str],
     prequant_e2m3: bool,
 ) -> Tuple[List[SourceTensor], Dict[str, Any]]:
@@ -658,6 +661,8 @@ def _scan_source_tensors(
                 if listed is not None and listed != rel_str:
                     continue
             if any(name.startswith(pref) for pref in skip_prefixes):
+                continue
+            if any(sub in name for sub in skip_substrs):
                 continue
             if name in by_name:
                 raise ValueError(f"Duplicate tensor {name} in {sp}")
@@ -729,6 +734,13 @@ def copy_checkpoint_metadata(input_dir: Path, output_dir: Path) -> List[str]:
     if input_dir.resolve() == output_dir.resolve():
         return copied
     for item in sorted(input_dir.iterdir()):
+        if item.is_dir() and item.name == "encoding":
+            dst_sub = output_dir / item.name
+            if dst_sub.exists():
+                shutil.rmtree(dst_sub)
+            shutil.copytree(item, dst_sub)
+            copied.append(item.name + "/")
+            continue
         if not item.is_file() or item.is_symlink():
             if item.is_symlink() and item.is_file() and _should_copy_aux_file(item):
                 shutil.copy2(item, output_dir / item.name, follow_symlinks=True)
@@ -1017,7 +1029,7 @@ def verify_sioq_shard(shard_path: Path, expected_align: Optional[int] = None) ->
 
         if magic != SIOQ_MAGIC_V8:
             raise ValueError(f"{shard_path}: bad magic 0x{magic:016x}")
-        if ver_maj != SIOQ_VERSION_MAJOR or ver_min != SIOQ_VERSION_MINOR:
+        if ver_maj not in (8, 9) or ver_min != SIOQ_VERSION_MINOR:
             raise ValueError(f"{shard_path}: unexpected version {ver_maj}.{ver_min}")
         if hdr_bytes != SIOQ_HEADER_BYTES:
             raise ValueError(f"{shard_path}: unexpected header_bytes {hdr_bytes}")
@@ -1124,6 +1136,7 @@ def pack_checkpoint(
     shard_gib: float = 15.5,
     start_shard: int = 0,
     skip_prefixes: Sequence[str] = (),
+    skip_substrs: Sequence[str] = (),
     exclude_files: Sequence[str] = (),
     prequant_e2m3: bool = False,
     in_place_replace: bool = False,
@@ -1142,7 +1155,7 @@ def pack_checkpoint(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.monotonic()
-    tensors, src_meta = _scan_source_tensors(input_dir, skip_prefixes, exclude_files, prequant_e2m3)
+    tensors, src_meta = _scan_source_tensors(input_dir, skip_prefixes, skip_substrs, exclude_files, prequant_e2m3)
     shard_groups = _partition_tensors_into_shards(tensors, max_shard_bytes, align)
     shard_count = start_shard + len(shard_groups)
     if shard_count > SIOQ_MAX_SHARDS:
@@ -1490,6 +1503,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Skip tensors whose names start with PREFIX (repeatable)",
     )
     p.add_argument(
+        "--skip-substr",
+        action="append",
+        default=[],
+        help="Skip tensors whose names contain SUBSTR (repeatable)",
+    )
+    p.add_argument(
         "--exclude-file",
         action="append",
         default=[],
@@ -1530,6 +1549,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         shard_gib=args.shard_gib,
         start_shard=args.start_shard,
         skip_prefixes=args.skip_prefix,
+        skip_substrs=args.skip_substr,
         exclude_files=args.exclude_file,
         prequant_e2m3=args.prequant_e2m3,
         in_place_replace=args.in_place_replace,

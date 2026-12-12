@@ -1,9 +1,9 @@
-# SiOQ v0.8.1 Cross-Silicon Verification & Benchmark Receipts
+# SiOQ v0.9.0 Cross-Silicon Verification & Benchmark Receipts
 
-All measurements below were collected directly on production hardware tiers across **Apple Silicon** (`Apple M5 Ultra 512 GiB` / `256 GiB` Metal 4.1 NAX, `Apple M5 Pro 64 GiB` Metal 4.1 NAX, `Apple M3 Ultra 512 GiB` Metal 3.2 SIMD), **NVIDIA Blackwell Edge** (`NVIDIA DGX Spark GB10 128 GiB`, CUDA `sm_121a`), and **AMD RDNA 3.5** (`AMD Strix Halo 128 GiB`, ROCm/HIP `gfx1151`).
+All measurements below were collected directly on production hardware tiers across **Apple Silicon** (`Apple M5 Ultra 512 GiB` / `256 GiB` Metal 4.1 NAX, `Apple M5 Max` Metal 4.1 NAX, `Apple M5 Pro 64 GiB` Metal 4.1 NAX, `Apple M3 Ultra 512 GiB` Metal 3.2 SIMD), **NVIDIA Blackwell Edge** (`NVIDIA DGX Spark GB10 128 GiB`, CUDA `sm_121a`), **NVIDIA Volta** (`Tesla V100-PCIE-32GB`, `sm_70`), and **AMD RDNA 3.5** (`AMD Strix Halo 128 GiB`, ROCm/HIP `gfx1151` & Vulkan 1.3).
 
 - **Build flags:** `-O3 -std=c11 -Wall -Wextra -Werror` (`0` compiler warnings, `0` linker warnings)
-- **Sanitizers & CI:** All 6 C99 unit test binaries pass `-fsanitize=address,undefined` with `0` errors and `0` leaks; `test_spec_sync.py`, `test_planner_and_convert.py`, all 3 shared Zig modules (`sioq_loader.zig`, `siokv_cache.zig`, `sam_lookup.zig`), and `privacy_check.py` pass with `0` errors.
+- **Sanitizers & CI:** All 7 C11 unit test binaries (including `test_v09_unified` + `vulkan/sioq_vulkan.c`) pass `-fsanitize=address,undefined` with `0` errors and `0` leaks; `test_spec_sync.py`, `test_planner_and_convert.py` (including Gate A5 8-ABI repack parity & 6-target static-graph export), all 3 shared Zig modules (`sioq_loader.zig`, `siokv_cache.zig`, `sam_lookup.zig`), and `privacy_check.py` pass with `0` errors.
 - **Measurement Protocol:** Strict alternating `A-B-B-A` benchmarking with `0`-byte greedy speculative parity (`plain == drafted`, `c=1 == c=N`, `resumed == fresh`), thermal-throttle verification (`0%` capping), and local NVMe serving (`0` network storage reads). Fleet-wide `T=1.0` sweeps use 3 seeds (`101, 202, 303`) with each model card's recommended sampling parameters (`max_tokens=256`); quality accuracy uses TensorFold's `228`-item `quality_suite.py` (`digest=cb6d38c977a7`, `T=0`, breakdown `gsm8k/100`, `mmlu/100`, `instructions/20`, `long_context/8`).
 
 ---
@@ -107,6 +107,20 @@ Evaluated against unquantized `598.54 GiB` `zai-org/GLM-5.3-Flash-BF16` (`16,778
 - **GPU Parity Suite (`6/6 PASS`, `MTLMathModeSafe`):** `0-ULP` (`0/6,144` mismatches) on `P3` SWAR INT8, `c8w` row-slot invariance, L0 FP8 device vs register, and Direct-INT8 `SyAv t3`; E2E CPU encode <-> GPU `ring128_300` `max_abs_err = 7.15e-07`.
 - **Trellis & Direct-INT8 Kernels:** `sioq_lane_ring128_300` `106.8 TF` cached (`833 GB/s` at `16r`), `sioq_syav_t3_int8` **`159.8 TOPS`** (`1.48×` vs FP16 trellis), `sioq_split_t4_int8` **`145.1 TOPS`**, `sioq_p3_uniform4_int8_striped` **`181.3 TOPS`** (`1,006 GB/s` at `16r`).
 - **Tier-L0 Lossless Native Kernels:** `sioq_l0_fp8_device_r16` **`108.0 TF`** (`991 GB/s`), `sioq_l0_mxfp4_reg_r64` **`74.0 TF`**, `sioq_l0_nvfp4_reg` **`79.5 TF`** (`765 GB/s`).
+
+### 5.5 SiOQ v0.9.0 Standardized Zero-Drain Kernels & Gate A5 Receipts (3-Silicon Hardware Verified)
+
+All 5 standardized `v0.9.0` direct-`INT8` kernels (`k_sioq_act_rot_hwide_i8_tok`, `k_sioq_hi8_prefill_row`, zero-drain `k_sioq_hi4_prefill_row`, `k_sioq_pop25_prefill`, `k_sioq_pop25_decode`) were verified live on real silicon at `M=512, N=4096, K=4096` with exact bit-identical `0-ULP` parity (`0/8192` prefill mismatches, `0/128` decode mismatches, `max_i8_diff=0` Wide-FWHT):
+
+| Hardware Tier / Backend | `HWIDE` Parity | `k_sioq_hi8_prefill_row` (`M=512 4096²`) | `k_sioq_hi4_prefill_row` (Zero-Drain) | `k_sioq_pop25_prefill` (`2.0 bpw`) | `POP25` Decode Parity |
+|---|---|---|---|---|---|
+| **Apple M5 Max** (Metal 4.1 NAX, `MTLMathModeSafe`) | `max_i8_diff=0` | `0/8192` (`0-ULP`) · **`62.16 TOPS`** | `0/8192` (`0-ULP`) · **`62.10 TOPS`** (`99.9%` of HI8!) | `0/8192` (`0-ULP`) · **`23.33 TOPS`** | `0/128` (`0-ULP`) |
+| **Apple M5 Ultra** (Metal 4.1 NAX, `MTLMathModeSafe`, shared load) | `max_i8_diff=0` | `0/8192` (`0-ULP`) · **`43.99 TOPS`** | `0/8192` (`0-ULP`) · **`40.94 TOPS`** | `0/8192` (`0-ULP`) · **`41.84 TOPS`** | `0/128` (`0-ULP`) |
+| **NVIDIA DGX Spark GB10** (CUDA `sm_121a` Tensor Core) | `max_i8_diff=0` | `0/8192` (`0-ULP`) · **`28.24 TOPS`** (`0.608 ms`) | `0/8192` (`0-ULP`) · **`10.17 TOPS`** (`1.689 ms`) | `0/8192` (`0-ULP`) · **`7.12 TOPS`** (`2.412 ms`) | `0/128` (`0-ULP`) |
+| **AMD Strix Halo** (ROCm/HIP `gfx1151` `iu8` WMMA) | `max_i8_diff=0` | `0/8192` (`0-ULP`) · **`13.61 TOPS`** (`1.262 ms`) | `0/8192` (`0-ULP`) · **`10.71 TOPS`** (`1.604 ms`, `78.7%` of HI8!) | `0/8192` (`0-ULP`) · **`3.98 TOPS`** (`4.318 ms`) | `0/128` (`0-ULP`) |
+| **Vulkan 1.3 Cooperative Matrix** (`vulkan/*.comp`) | `spirv-val` PASS | `scalar` + `VK_KHR_cooperative_matrix` PASS | `scalar` + `VK_KHR_cooperative_matrix` PASS | `spirv-val` PASS | `sioq_vulkan.c` ASan/UBSan PASS |
+
+- **Gate A5 Cross-ABI Parity Audit (PASSED):** Canonical `-canonical-i8` (`HI8` + `HI4_ROW_U4` + `ROT_HWIDE` + `BF16`) and `-canonical-mxfp` (`FP6_E2M3` + `MXFP4` + `FP8_E4M3` with `0x80` bytes) repacked cleanly via `sioq_repack.py` across all 8 runtime ABIs (`nax`, `sm12x`, `gfx115x`, `xe2`, `sm90`, `cdna3`, `cdna4`, `rdna4`) with **bit-identical `weights_sha256`**, **`0-ULP` float32 dequant parity**, `Class A` static `act_mode` invariance, lossless `CDNA 3` `0x80 → 0x00` `E4M3FNUZ` scrub + exact `×2` scale re-bias, and fail-closed `sioq_export.py` static-graph export across all 6 NPU/ASIC targets (`ane-coreml`, `xdna2-aie`, `intel-npu-ov`, `hexagon-qnn`, `tpu-pallas`, `trainium2-neuron`; strictly rejecting `POP25`).
 
 ### 5.4 NVIDIA Volta (`Tesla V100-PCIE-32GB`, `sm_70`, `900 GB/s` HBM2, `200 W` Cap, Non-P2P PCIe)
 All 6 `sm_70` packs are pure **`SIOQ0001` v0.8.0** (`SIOQ_ABI_NV_SM70 = 6`, `4 KiB`-aligned, `0` `.safetensors` files), after 3 optimization rounds (`V1–V3`):

@@ -41,7 +41,8 @@ def parse_header_flags(text: str) -> dict[int, tuple[str, str]]:
 
 
 def parse_c_enum(text: str, typedef_name: str) -> dict[int, str]:
-    m = re.search(rf"typedef\s+enum\s*\{{([^{{}}]*)\}}\s*{re.escape(typedef_name)}\s*;", text)
+    clean = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    m = re.search(rf"typedef\s+enum\s*\{{([^{{}}]*)\}}\s*{re.escape(typedef_name)}\s*;", clean)
     if not m:
         raise AssertionError(f"Could not locate enum {typedef_name} in sioq_format.h")
     out: dict[int, str] = {}
@@ -92,7 +93,7 @@ class TestSpecSync(unittest.TestCase):
         hdr_flags = parse_header_flags(self.hdr_text)
         spec_flags = parse_spec_flags(self.spec_text)
 
-        self.assertEqual(set(hdr_flags.keys()), set(range(24)), "Header flags must cover bits 0..23 contiguously")
+        self.assertEqual(set(hdr_flags.keys()), set(range(25)), "Header flags must cover bits 0..24 contiguously")
         self.assertEqual(
             {b: v[0] for b, v in hdr_flags.items()},
             {b: v[0] for b, v in spec_flags.items()},
@@ -115,7 +116,8 @@ class TestSpecSync(unittest.TestCase):
     def test_layout_abi_table_matches_header(self) -> None:
         hdr_abis = parse_c_enum(self.hdr_text, "sioq_layout_abi_t")
         spec_abis = parse_spec_abis(self.spec_text)
-        self.assertEqual(set(hdr_abis.keys()), set(range(8)), "Expected layout_abi 0..7 in header")
+        expected_ids = set(range(13)) | {16}
+        self.assertEqual(set(hdr_abis.keys()), expected_ids, "Expected layout_abi 0..12 and 16 in header")
         self.assertEqual(
             hdr_abis,
             {k: v[0] for k, v in spec_abis.items()},
@@ -125,22 +127,31 @@ class TestSpecSync(unittest.TestCase):
             want = 16384 if abi_id in (0, 1, 2) else 4096
             self.assertEqual(align, want, f"ABI {abi_id} default alignment mismatch")
 
-    def test_v08_tiers_and_scale_modes_in_spec(self) -> None:
+    def test_v09_tiers_scale_modes_and_codebooks_in_spec(self) -> None:
         hdr_tiers = parse_c_enum(self.hdr_text, "sioq_tier_t")
         hdr_scales = parse_c_enum(self.hdr_text, "sioq_scale_mode_t")
-        self.assertEqual(hdr_tiers[23], "SIOQ_TIER_HINT6_G128")
-        self.assertEqual(hdr_tiers[24], "SIOQ_TIER_HINT4_G16")
+        hdr_cbs = parse_c_enum(self.hdr_text, "sioq_codebook_t")
+        self.assertEqual(hdr_tiers[17], "SIOQ_TIER_HI8")
+        self.assertEqual(hdr_tiers[23], "SIOQ_TIER_HI6")
+        self.assertEqual(hdr_tiers[24], "SIOQ_TIER_HI4")
         self.assertEqual(hdr_tiers[25], "SIOQ_TIER_AUX_BLOB")
-        self.assertEqual(hdr_scales[11], "SIOQ_SCALE_ROW_FP16_HINT")
-        self.assertEqual(hdr_scales[12], "SIOQ_SCALE_G128_FP16_HINT")
-        self.assertEqual(hdr_scales[13], "SIOQ_SCALE_G128_U4_SUB16")
+        self.assertEqual(hdr_scales[11], "SIOQ_SCALE_HI_ROW_F16")
+        self.assertEqual(hdr_scales[12], "SIOQ_SCALE_HI_G128_F16")
+        self.assertEqual(hdr_scales[13], "SIOQ_SCALE_HI4_G128_U4")
         self.assertEqual(hdr_scales[14], "SIOQ_SCALE_G128_LOG4_SUB16")
+        self.assertEqual(hdr_scales[15], "SIOQ_SCALE_HI4_ROW_U4")
+        self.assertEqual(hdr_cbs[7], "SIOQ_CB_POP7")
+        self.assertEqual(hdr_cbs[8], "SIOQ_CB_POP25")
+        self.assertEqual(hdr_cbs[9], "SIOQ_CB_RESERVED_9")
 
-        for tid in (20, 21, 22, 23, 24, 25):
+        for tid in (17, 20, 21, 22, 23, 24, 25):
             self.assertIn(f"| `{tid}` | `{hdr_tiers[tid]}`", self.spec_text)
-        for sid in range(15):
+        for sid in range(16):
             short = hdr_scales[sid].removeprefix("SIOQ_SCALE_")
             self.assertIn(f"`{sid}={short}`", self.spec_text)
+        for cbid in range(9):
+            short = hdr_cbs[cbid].removeprefix("SIOQ_CB_")
+            self.assertIn(f"`{cbid}={short}`", self.spec_text)
 
     def test_python_and_zig_bindings_match_header(self) -> None:
         hdr_flags = parse_header_flags(self.hdr_text)

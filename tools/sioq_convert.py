@@ -75,15 +75,21 @@ SIOQ_HDR_FLAG_WEIGHTS_SHA256 = 1 << 20
 SIOQ_HDR_FLAG_HAS_KV_PROFILE = 1 << 21
 SIOQ_HDR_FLAG_HAS_AUX_REQUIRED = 1 << 22
 SIOQ_HDR_FLAG_HAS_AUX_OPTIONAL = 1 << 23
+SIOQ_HDR_FLAG_CANONICAL = 1 << 24
+SIOQ_HDR_FLAG_PORTABLE_CANONICAL = SIOQ_HDR_FLAG_CANONICAL
 SIOQ_STATE_BITS_DEFAULT_V61 = 16
+
+SIOQ_TFLAG_CLASS_B_A16_DECODE = 1 << 0
+SIOQ_TFLAG_MSE_CLIPPED = 1 << 1
+SIOQ_TFLAG_SHARED_MOE_SEED = 1 << 2
 
 SIOQ_TIER_NATIVE_BF16 = 0
 SIOQ_TIER_NATIVE_FP16 = 1
 SIOQ_TIER_NATIVE_FP32 = 2
-SIOQ_TIER_NATIVE_FP8_E4M3 = 3
-SIOQ_TIER_NATIVE_MXFP4 = 4
-SIOQ_TIER_NATIVE_NVFP4 = 5
-SIOQ_TIER_TRELLIS_RING128 = 6
+SIOQ_TIER_FP8_E4M3 = 3
+SIOQ_TIER_MXFP4 = 4
+SIOQ_TIER_NVFP4 = 5
+SIOQ_TIER_TRELLIS_I8 = 6
 SIOQ_TIER_TRELLIS_OPEN_SEG = 7
 SIOQ_TIER_UNIFORM4_INT8_P3 = 8
 SIOQ_TIER_ENGRAM_TANS_FP8 = 9
@@ -94,15 +100,25 @@ SIOQ_TIER_DRAFT_MXFP4 = 13
 SIOQ_TIER_MIXED_EXPERT_BANK = 14
 SIOQ_TIER_MIXED_ROWBLK_BANK = 15
 SIOQ_TIER_FP4_HEAD = 16
-SIOQ_TIER_A8_PREFILL = 17
+SIOQ_TIER_HI8 = 17
 SIOQ_TIER_TRELLIS_SYAV_INT8 = 18
 SIOQ_TIER_TRELLIS_ROW_TABLE = 19
-SIOQ_TIER_NATIVE_FP6_E2M3 = 20
+SIOQ_TIER_FP6_E2M3 = 20
 SIOQ_TIER_AFFINE_Q4_G64 = 21
 SIOQ_TIER_AFFINE_Q6_G64 = 22
-SIOQ_TIER_HINT6_G128 = 23
-SIOQ_TIER_HINT4_G16 = 24
+SIOQ_TIER_HI6 = 23
+SIOQ_TIER_HI4 = 24
 SIOQ_TIER_AUX_BLOB = 25
+
+# Legacy v0.5..v0.8 tier aliases
+SIOQ_TIER_NATIVE_FP8_E4M3 = SIOQ_TIER_FP8_E4M3
+SIOQ_TIER_NATIVE_MXFP4 = SIOQ_TIER_MXFP4
+SIOQ_TIER_NATIVE_NVFP4 = SIOQ_TIER_NVFP4
+SIOQ_TIER_TRELLIS_RING128 = SIOQ_TIER_TRELLIS_I8
+SIOQ_TIER_A8_PREFILL = SIOQ_TIER_HI8
+SIOQ_TIER_NATIVE_FP6_E2M3 = SIOQ_TIER_FP6_E2M3
+SIOQ_TIER_HINT6_G128 = SIOQ_TIER_HI6
+SIOQ_TIER_HINT4_G16 = SIOQ_TIER_HI4
 
 SIOQ_ABI_DEFAULT = 0
 SIOQ_ABI_APPLE_NAX = 1
@@ -112,14 +128,25 @@ SIOQ_ABI_AMD_GFX115X = 4
 SIOQ_ABI_NV_SM8X = 5
 SIOQ_ABI_NV_SM70 = 6
 SIOQ_ABI_NV_SM100 = 7
+SIOQ_ABI_NV_SM90 = 8
+SIOQ_ABI_AMD_CDNA3 = 9
+SIOQ_ABI_AMD_CDNA4 = 10
+SIOQ_ABI_AMD_RDNA4 = 11
+SIOQ_ABI_INTEL_XE2 = 12
+SIOQ_ABI_CANONICAL = 16
+SIOQ_ABI_PORTABLE_CANONICAL = SIOQ_ABI_CANONICAL
 
-SIOQ_ACT_HALF = 0
+SIOQ_ACT_FP16 = 0
 SIOQ_ACT_BF16 = 1
-SIOQ_ACT_INT8_ROT = 2
+SIOQ_ACT_I8_ROT = 2
+SIOQ_ACT_HALF = SIOQ_ACT_FP16
+SIOQ_ACT_INT8_ROT = SIOQ_ACT_I8_ROT
 
 SIOQ_ROT_NONE = 0
-SIOQ_ROT_FWHT128_2D_SIGNS = 1
-SIOQ_ROT_FWHT_2D_WIDE = 2
+SIOQ_ROT_H128 = 1
+SIOQ_ROT_HWIDE = 2
+SIOQ_ROT_FWHT128_2D_SIGNS = SIOQ_ROT_H128
+SIOQ_ROT_FWHT_2D_WIDE = SIOQ_ROT_HWIDE
 
 SIOQ_SCALE_NONE = 0
 SIOQ_SCALE_TILE128_FP16 = 1
@@ -132,10 +159,15 @@ SIOQ_SCALE_G32_FP16_A8 = 7
 SIOQ_SCALE_ROW_FP16_UNIT = 8
 SIOQ_SCALE_G16_E4M3_TENSOR = 9
 SIOQ_SCALE_G64_AFFINE_SB16 = 10
-SIOQ_SCALE_ROW_FP16_HINT = 11
-SIOQ_SCALE_G128_FP16_HINT = 12
-SIOQ_SCALE_G128_U4_SUB16 = 13
+SIOQ_SCALE_HI_ROW_F16 = 11
+SIOQ_SCALE_HI_G128_F16 = 12
+SIOQ_SCALE_HI4_G128_U4 = 13
 SIOQ_SCALE_G128_LOG4_SUB16 = 14
+SIOQ_SCALE_HI4_ROW_U4 = 15
+SIOQ_SCALE_ROW_FP16_HINT = SIOQ_SCALE_HI_ROW_F16
+SIOQ_SCALE_G128_FP16_HINT = SIOQ_SCALE_HI_G128_F16
+SIOQ_SCALE_G128_U4_SUB16 = SIOQ_SCALE_HI4_G128_U4
+SIOQ_SCALE_ROW_FP16_U4_SUB16 = SIOQ_SCALE_HI4_ROW_U4
 
 SIOQ_EXPERT_FLAG_HOT_CONTIG = 1 << 3
 
@@ -146,7 +178,11 @@ SIOQ_CB_STQ_SUBNORMAL4096 = 3
 SIOQ_CB_SYAV_U8 = 4
 SIOQ_CB_SPLIT_Q2_U8 = 5
 SIOQ_CB_SPLIT_Q3_U8 = 6
-SIOQ_CB_POP7_I8 = 7
+SIOQ_CB_POP7 = 7
+SIOQ_CB_POP25 = 8
+SIOQ_CB_RESERVED_9 = 9
+SIOQ_CB_POP7_I8 = SIOQ_CB_POP7
+SIOQ_CB_POP25_I8 = SIOQ_CB_POP25
 
 SIOQ_INT8_K_MAX = 131008
 SIOQ_OK = 0
@@ -317,6 +353,10 @@ class SioqTansTable(ctypes.Structure):
 
 def default_dylib_path() -> Path:
     repo_root = Path(__file__).resolve().parent.parent
+    ext = "dylib" if platform.system() == "Darwin" else "so"
+    cand = repo_root / "build" / f"libsioq.{ext}"
+    if cand.exists():
+        return cand
     return repo_root / "build" / "libsioq.dylib"
 
 
@@ -447,6 +487,64 @@ def load_libsioq(lib_path: Optional[Union[str, Path]] = None) -> ctypes.CDLL:
 
     lib.sioq_reader_verify_all.argtypes = [ctypes.c_void_p]
     lib.sioq_reader_verify_all.restype = ctypes.c_int
+
+    lib.sioq_compute_weights_sha256.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.sioq_compute_weights_sha256.restype = ctypes.c_int
+
+    lib.sioq_repack_abi.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_uint32,
+        ctypes.c_uint64,
+    ]
+    lib.sioq_repack_abi.restype = ctypes.c_int
+
+    # v0.9.0 HI8 / HI6 / HI4 codecs
+    lib.sioq_hi8_encode.argtypes = [
+        ctypes.POINTER(ctypes.c_float), ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_int8), ctypes.POINTER(ctypes.c_uint16),
+    ]
+    lib.sioq_hi8_encode.restype = ctypes.c_int
+
+    lib.sioq_hi8_decode.argtypes = [
+        ctypes.POINTER(ctypes.c_int8), ctypes.POINTER(ctypes.c_uint16),
+        ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.sioq_hi8_decode.restype = ctypes.c_int
+
+    lib.sioq_hi6_encode.argtypes = [
+        ctypes.POINTER(ctypes.c_float), ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint16),
+    ]
+    lib.sioq_hi6_encode.restype = ctypes.c_int
+
+    lib.sioq_hi6_decode.argtypes = [
+        ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint16),
+        ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.sioq_hi6_decode.restype = ctypes.c_int
+
+    lib.sioq_hi4_encode_packed.argtypes = [
+        ctypes.POINTER(ctypes.c_float), ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_bool,
+        ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
+    ]
+    lib.sioq_hi4_encode_packed.restype = ctypes.c_int
+
+    lib.sioq_hi4_decode_packed.argtypes = [
+        ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.sioq_hi4_decode_packed.restype = ctypes.c_int
 
     lib.sioq_reader_close.argtypes = [ctypes.c_void_p]
     lib.sioq_reader_close.restype = None

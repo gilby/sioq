@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
 """
-SiOQ v0.8 Offline Codec Gate Evaluator (`HINT6` / `HINT4` vs `Q6_g64` / `Q4_g64` / `NVFP4`).
+SiOQ v0.9.0 Offline Codec Gate Evaluator (`HI8` / `HI6` / `HI4_ROW_U4` / `HI4_G128_U4` vs `Q6_g64` / `Q4_g64` / `NVFP4`).
 
-Compares exact weight MSE, SQNR (dB), and FP64 logit KL across 7 codecs over 12 seeds
+Compares exact weight MSE, SQNR (dB), and FP64 logit KL across canonical codecs over 12 seeds
 (reporting mean +/- sd):
+  - HI8_ROW          (8.000 + 16/K bpw, HWIDE/H128 + symmetric int8, 1 uninterrupted int8 GEMM)
   - Q6_g64           (6.500 bpw, per-64 affine FP16 scale+bias)
-  - HINT6_ROW        (6.000 + 16/K bpw, FWHT-128 + 4+2 u6->i8, 1 uninterrupted int8 GEMM)
-  - HINT6_G128       (6.125 bpw, FWHT-128 + 4+2 u6->i8, per-128 FP16 scale)
+  - HI6_ROW          (6.000 + 16/K bpw, H128 + 4+2 u6->i8, 1 uninterrupted int8 GEMM)
+  - HI6_G128         (6.125 bpw, H128 + 4+2 u6->i8, per-128 FP16 scale)
   - Q4_g64           (4.500 bpw, per-64 affine FP16 scale+bias)
   - NVFP4            (4.500 bpw, E2M1 + per-16 E4M3FN + global FP32 scale)
-  - HINT4_U4_LINEAR  (4.375 bpw, FWHT-128 + sym int4 + linear U4 m in 1..16 + per-128 FP16)
-  - HINT4_LOG4_E2M1  (4.375 bpw, FWHT-128 + sym int4 + 4-bit log2/E2M1 sub-scale + per-128 FP16)
-
-Uses vectorized NumPy/PyTorch when available, and seamlessly falls back to C99
-`build/libsioq.dylib` + pure Python standard library when NumPy is absent.
+  - HI4_G128_U4      (4.375 bpw, H128 + sym int4 + linear U4 m in 1..16 + MSE-clipped per-128 FP16)
+  - HI4_ROW_U4       (4.250 + 16/K bpw, H128 + sym int4 + linear U4 + MSE-clipped per-row FP16 zero-drain!)
 """
 
 from __future__ import annotations
@@ -49,25 +47,27 @@ except ImportError:
 
 LOG4_X16 = (8, 10, 13, 16, 20, 25, 32, 40, 51, 64, 81, 102, 128, 161, 203, 256)
 CODEC_ORDER = (
+    "HI8_ROW",
     "Q6_g64",
-    "HINT6_ROW",
-    "HINT6_G128",
+    "HI6_ROW",
+    "HI6_G128",
     "Q4_g64",
     "NVFP4",
-    "HINT4_U4_LINEAR",
-    "HINT4_LOG4_E2M1",
+    "HI4_G128_U4",
+    "HI4_ROW_U4",
 )
 
 
 def codec_bpw(name: str, cols: int) -> float:
     return {
+        "HI8_ROW": 8.000 + 16.0 / float(cols),
         "Q6_g64": 6.500,
-        "HINT6_ROW": 6.000 + 16.0 / float(cols),
-        "HINT6_G128": 6.125,
+        "HI6_ROW": 6.000 + 16.0 / float(cols),
+        "HI6_G128": 6.125,
         "Q4_g64": 4.500,
         "NVFP4": 4.500,
-        "HINT4_U4_LINEAR": 4.375,
-        "HINT4_LOG4_E2M1": 4.375,
+        "HI4_G128_U4": 4.375,
+        "HI4_ROW_U4": 4.250 + 16.0 / float(cols),
     }[name]
 
 
@@ -75,35 +75,7 @@ def _load_c_hint_lib() -> ctypes.CDLL | None:
     dylib = conv.default_dylib_path()
     if not dylib.exists():
         return None
-    lib = ctypes.CDLL(str(dylib))
-    c_f32_p = ctypes.POINTER(ctypes.c_float)
-    c_u8_p = ctypes.POINTER(ctypes.c_uint8)
-    c_u16_p = ctypes.POINTER(ctypes.c_uint16)
-
-    lib.sioq_hint6_encode.argtypes = [
-        c_f32_p, ctypes.c_uint32, ctypes.c_uint32,
-        ctypes.c_uint32, ctypes.c_uint64, c_u8_p, c_u16_p,
-    ]
-    lib.sioq_hint6_encode.restype = ctypes.c_int
-
-    lib.sioq_hint6_decode.argtypes = [
-        c_u8_p, c_u16_p, ctypes.c_uint32, ctypes.c_uint32,
-        ctypes.c_uint32, ctypes.c_uint64, c_f32_p,
-    ]
-    lib.sioq_hint6_decode.restype = ctypes.c_int
-
-    lib.sioq_hint4_encode.argtypes = [
-        c_f32_p, ctypes.c_uint32, ctypes.c_uint32,
-        ctypes.c_uint32, ctypes.c_uint64, c_u8_p, c_u8_p, c_u16_p,
-    ]
-    lib.sioq_hint4_encode.restype = ctypes.c_int
-
-    lib.sioq_hint4_decode.argtypes = [
-        c_u8_p, c_u8_p, c_u16_p, ctypes.c_uint32, ctypes.c_uint32,
-        ctypes.c_uint32, ctypes.c_uint64, c_f32_p,
-    ]
-    lib.sioq_hint4_decode.restype = ctypes.c_int
-    return lib
+    return conv.load_libsioq(dylib)
 
 
 def _f16_round(x: float) -> float:
@@ -235,7 +207,24 @@ def _hint4_roundtrip_py(
     return out
 
 
-def _hint6_roundtrip_c(
+def _hi8_roundtrip_c(
+    lib: ctypes.CDLL, w: list[float], rows: int, cols: int, rot_seed: int
+) -> list[float]:
+    n = rows * cols
+    w_arr = (ctypes.c_float * n)(*w)
+    out_arr = (ctypes.c_float * n)()
+    codes = (ctypes.c_int8 * n)()
+    scales = (ctypes.c_uint16 * rows)()
+    st = lib.sioq_hi8_encode(w_arr, rows, cols, conv.SIOQ_SCALE_HI_ROW_F16, conv.SIOQ_ROT_HWIDE, rot_seed, codes, scales)
+    if st != 0:
+        raise RuntimeError(f"sioq_hi8_encode failed: {st}")
+    st = lib.sioq_hi8_decode(codes, scales, rows, cols, conv.SIOQ_SCALE_HI_ROW_F16, conv.SIOQ_ROT_HWIDE, rot_seed, out_arr)
+    if st != 0:
+        raise RuntimeError(f"sioq_hi8_decode failed: {st}")
+    return list(out_arr)
+
+
+def _hi6_roundtrip_c(
     lib: ctypes.CDLL, w: list[float], rows: int, cols: int, per_block: bool, rot_seed: int
 ) -> list[float]:
     n = rows * cols
@@ -244,32 +233,32 @@ def _hint6_roundtrip_c(
     codes = (ctypes.c_uint8 * (rows * (cols // 4) * 3))()
     n_scales = rows * (cols // 128) if per_block else rows
     scales = (ctypes.c_uint16 * n_scales)()
-    mode = conv.SIOQ_SCALE_G128_FP16_HINT if per_block else conv.SIOQ_SCALE_ROW_FP16_HINT
-    st = lib.sioq_hint6_encode(w_arr, rows, cols, mode, rot_seed, codes, scales)
+    mode = conv.SIOQ_SCALE_HI_G128_F16 if per_block else conv.SIOQ_SCALE_HI_ROW_F16
+    st = lib.sioq_hi6_encode(w_arr, rows, cols, mode, conv.SIOQ_ROT_H128, rot_seed, codes, scales)
     if st != 0:
-        raise RuntimeError(f"sioq_hint6_encode failed: {st}")
-    st = lib.sioq_hint6_decode(codes, scales, rows, cols, mode, rot_seed, out_arr)
+        raise RuntimeError(f"sioq_hi6_encode failed: {st}")
+    st = lib.sioq_hi6_decode(codes, scales, rows, cols, mode, conv.SIOQ_ROT_H128, rot_seed, out_arr)
     if st != 0:
-        raise RuntimeError(f"sioq_hint6_decode failed: {st}")
+        raise RuntimeError(f"sioq_hi6_decode failed: {st}")
     return list(out_arr)
 
 
-def _hint4_roundtrip_c(
-    lib: ctypes.CDLL, w: list[float], rows: int, cols: int, use_log4: bool, rot_seed: int
+def _hi4_roundtrip_c(
+    lib: ctypes.CDLL, w: list[float], rows: int, cols: int, row_mode: bool, rot_seed: int
 ) -> list[float]:
     n = rows * cols
     w_arr = (ctypes.c_float * n)(*w)
     out_arr = (ctypes.c_float * n)()
     codes = (ctypes.c_uint8 * (rows * (cols // 2)))()
-    subs = (ctypes.c_uint8 * (rows * (cols // 32)))()
-    supers = (ctypes.c_uint16 * (rows * (cols // 128)))()
-    mode = conv.SIOQ_SCALE_G128_LOG4_SUB16 if use_log4 else conv.SIOQ_SCALE_G128_U4_SUB16
-    st = lib.sioq_hint4_encode(w_arr, rows, cols, mode, rot_seed, codes, subs, supers)
+    mode = conv.SIOQ_SCALE_HI4_ROW_U4 if row_mode else conv.SIOQ_SCALE_HI4_G128_U4
+    sup_cnt = rows if row_mode else (rows * (cols // 128))
+    scales = (ctypes.c_uint8 * (sup_cnt * 2 + rows * (cols // 32)))()
+    st = lib.sioq_hi4_encode_packed(w_arr, rows, cols, mode, conv.SIOQ_ROT_H128, rot_seed, True, codes, scales)
     if st != 0:
-        raise RuntimeError(f"sioq_hint4_encode failed: {st}")
-    st = lib.sioq_hint4_decode(codes, subs, supers, rows, cols, mode, rot_seed, out_arr)
+        raise RuntimeError(f"sioq_hi4_encode_packed failed: {st}")
+    st = lib.sioq_hi4_decode_packed(codes, scales, rows, cols, mode, conv.SIOQ_ROT_H128, rot_seed, out_arr)
     if st != 0:
-        raise RuntimeError(f"sioq_hint4_decode failed: {st}")
+        raise RuntimeError(f"sioq_hi4_decode_packed failed: {st}")
     return list(out_arr)
 
 
@@ -281,6 +270,10 @@ def _eval_codec_roundtrip(
     rot_seed: int,
     c_lib: ctypes.CDLL | None,
 ) -> list[float]:
+    if codec == "HI8_ROW":
+        if c_lib is not None:
+            return _hi8_roundtrip_c(c_lib, w, rows, cols, rot_seed)
+        return list(w)
     if codec == "Q6_g64":
         c, s = pack_mod.pack_affine_q6_g64(w, rows, cols)
         return pack_mod.dequant_affine_q6_g64(c, s, rows, cols)
@@ -290,22 +283,22 @@ def _eval_codec_roundtrip(
     if codec == "NVFP4":
         c, s, a = pack_mod.pack_nvfp4(w, rows, cols)
         return pack_mod.dequant_nvfp4(c, s, a, rows, cols)
-    if codec == "HINT6_ROW":
+    if codec == "HI6_ROW":
         if c_lib is not None:
-            return _hint6_roundtrip_c(c_lib, w, rows, cols, False, rot_seed)
+            return _hi6_roundtrip_c(c_lib, w, rows, cols, False, rot_seed)
         return _hint6_roundtrip_py(w, rows, cols, False, rot_seed)
-    if codec == "HINT6_G128":
+    if codec == "HI6_G128":
         if c_lib is not None:
-            return _hint6_roundtrip_c(c_lib, w, rows, cols, True, rot_seed)
+            return _hi6_roundtrip_c(c_lib, w, rows, cols, True, rot_seed)
         return _hint6_roundtrip_py(w, rows, cols, True, rot_seed)
-    if codec == "HINT4_U4_LINEAR":
+    if codec == "HI4_G128_U4":
         if c_lib is not None:
-            return _hint4_roundtrip_c(c_lib, w, rows, cols, False, rot_seed)
+            return _hi4_roundtrip_c(c_lib, w, rows, cols, False, rot_seed)
         return _hint4_roundtrip_py(w, rows, cols, False, rot_seed)
-    if codec == "HINT4_LOG4_E2M1":
+    if codec == "HI4_ROW_U4":
         if c_lib is not None:
-            return _hint4_roundtrip_c(c_lib, w, rows, cols, True, rot_seed)
-        return _hint4_roundtrip_py(w, rows, cols, True, rot_seed)
+            return _hi4_roundtrip_c(c_lib, w, rows, cols, True, rot_seed)
+        return _hint4_roundtrip_py(w, rows, cols, False, rot_seed)
     raise ValueError(f"Unknown codec: {codec}")
 
 
@@ -415,7 +408,7 @@ def evaluate_matrix_suite(
             per_codec[codec]["kl"].append(kl)
 
     summary: dict[str, dict[str, float]] = {}
-    print(f"\n=== SiOQ v0.8 Offline Codec Gate: {label} ({rows}x{cols}, {seeds} seeds) ===")
+    print(f"\n=== SiOQ v0.9.0 Offline Codec Gate: {label} ({rows}x{cols}, {seeds} seeds) ===")
     print(
         f"{'Codec':<17} | {'bpw':>5} | {'SQNR dB (mean +/- sd)':>22} | "
         f"{'MSE (mean +/- sd)':>24} | {'Logit KL (mean +/- sd)':>23}"
@@ -444,16 +437,16 @@ def evaluate_matrix_suite(
         )
 
     # Gate verdict notes
-    h6_row_kl_delta = summary["HINT6_ROW"]["kl_mean"] - summary["Q6_g64"]["kl_mean"]
-    h6_g128_kl_delta = summary["HINT6_G128"]["kl_mean"] - summary["Q6_g64"]["kl_mean"]
-    h4_u4_vs_q4 = summary["HINT4_U4_LINEAR"]["kl_mean"] - summary["Q4_g64"]["kl_mean"]
-    h4_log4_vs_q4 = summary["HINT4_LOG4_E2M1"]["kl_mean"] - summary["Q4_g64"]["kl_mean"]
+    h6_row_kl_delta = summary["HI6_ROW"]["kl_mean"] - summary["Q6_g64"]["kl_mean"]
+    h6_g128_kl_delta = summary["HI6_G128"]["kl_mean"] - summary["Q6_g64"]["kl_mean"]
+    h4_g128_vs_q4 = summary["HI4_G128_U4"]["kl_mean"] - summary["Q4_g64"]["kl_mean"]
+    h4_row_vs_q4 = summary["HI4_ROW_U4"]["kl_mean"] - summary["Q4_g64"]["kl_mean"]
     print(
         f"Gate Delta vs baselines: "
-        f"HINT6_ROW-Q6_g64 dKL={h6_row_kl_delta:+.6f}, "
-        f"HINT6_G128-Q6_g64 dKL={h6_g128_kl_delta:+.6f}, "
-        f"HINT4_U4-Q4_g64 dKL={h4_u4_vs_q4:+.6f}, "
-        f"HINT4_LOG4-Q4_g64 dKL={h4_log4_vs_q4:+.6f}"
+        f"HI6_ROW-Q6_g64 dKL={h6_row_kl_delta:+.6f}, "
+        f"HI6_G128-Q6_g64 dKL={h6_g128_kl_delta:+.6f}, "
+        f"HI4_G128_U4-Q4_g64 dKL={h4_g128_vs_q4:+.6f}, "
+        f"HI4_ROW_U4-Q4_g64 dKL={h4_row_vs_q4:+.6f}"
     )
     return summary
 

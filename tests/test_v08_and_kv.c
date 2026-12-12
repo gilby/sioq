@@ -135,6 +135,7 @@ static void test_v08_kv_profile_aux_and_fail_closed(void) {
     {
         sioq_writer_t *w8 = NULL;
         CHECK(sioq_writer_open(dir_v8, SIOQ_PROFILE_P3_INT8_EXACT, 4ULL << 20, &w8) == SIOQ_OK, "v8 open");
+        CHECK(sioq_writer_set_version(w8, SIOQ_VERSION_MAJOR_V8) == SIOQ_OK, "v8 set_version");
         CHECK(sioq_writer_set_layout_abi(w8, SIOQ_ABI_APPLE_NAX, 0u) == SIOQ_OK, "v8 abi");
 
         sioq_kv_profile_t kvp;

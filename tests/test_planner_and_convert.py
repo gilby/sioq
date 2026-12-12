@@ -795,5 +795,219 @@ class TestProductionHybridModesNumpy(unittest.TestCase):
                 self.assertGreaterEqual(snr_e, 16.0, f"Expert {eid} per-expert signs_left SNR too low: {snr_e:.2f} dB")
 
 
+class TestV09UnifiedPackerSageAndRepack(unittest.TestCase):
+    def test_sage_greedy_allocator_floors_and_budget(self) -> None:
+        specs = [
+            planner.SageTensorSpec("layers.0.attn.o_proj", 4096 * 4096, sensitivity=4.0, role="dense"),
+            planner.SageTensorSpec("layers.0.mlp.shared_down", 4096 * 4096, sensitivity=3.5, role="dense"),
+            planner.SageTensorSpec("layers.0.mlp.router", 128 * 4096, sensitivity=10.0, role="router"),
+            planner.SageTensorSpec("layers.0.ssm.a_log", 1024 * 1024, sensitivity=10.0, role="ssm"),
+            planner.SageTensorSpec("lm_head", 150000 * 4096, sensitivity=8.0, role="lm_head"),
+            planner.SageTensorSpec("layers.0.mlp.experts.0", 2048 * 4096 * 64, sensitivity=2.0, role="expert"),
+            planner.SageTensorSpec("layers.0.mlp.experts.1", 2048 * 4096 * 64, sensitivity=0.2, role="expert"),
+            planner.SageTensorSpec("vision.encoder", 400_000_000, sensitivity=1.0, role="non_lm"),
+        ]
+        res = planner.sage_allocate_tiers(specs, target_gib=1.5, recipe="hi-i8")
+        by_name = {a["name"]: a for a in res["assignments"]}
+        self.assertEqual(by_name["layers.0.mlp.router"]["tier"], "BF16")
+        self.assertEqual(by_name["layers.0.ssm.a_log"]["tier"], "BF16")
+        self.assertGreaterEqual(by_name["lm_head"]["bpw"], 6.0)
+        self.assertEqual(by_name["layers.0.attn.o_proj"]["rotation"], "HWIDE")
+        self.assertEqual(by_name["layers.0.mlp.shared_down"]["rotation"], "HWIDE")
+        self.assertEqual(by_name["lm_head"]["rotation"], "HWIDE")
+        self.assertTrue(by_name["layers.0.mlp.experts.0"]["shared_moe_seed"])
+        # High-sensitivity expert must receive >= bpw of low-sensitivity expert
+        self.assertGreaterEqual(
+            by_name["layers.0.mlp.experts.0"]["bpw"],
+            by_name["layers.0.mlp.experts.1"]["bpw"],
+        )
+        self.assertLessEqual(res["allocated_gib"], 1.5001)
+
+    def test_v09_canonical_pack_and_cross_abi_repack(self) -> None:
+        if not conv.default_dylib_path().exists():
+            self.skipTest("libsioq shared library not built")
+        import random
+        import struct
+        import sioq_pack_model as pack_mod
+        import sioq_repack as repack_mod
+
+        rng = random.Random(202609)
+
+        def mk_f32(rows: int, cols: int) -> bytes:
+            vals = [rng.gauss(0.0, 0.08) for _ in range(rows * cols)]
+            return struct.pack(f"<{len(vals)}f", *vals)
+
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "tiny_v09.safetensors"
+            conv.write_mock_safetensors(
+                sf,
+                {
+                    "layers.0.attn.o_proj.weight": ("F32", [32, 256], mk_f32(32, 256)),
+                    "layers.0.mlp.experts.0.w1.weight": ("F32", [32, 256], mk_f32(32, 256)),
+                    "layers.0.mlp.router.weight": ("F32", [8, 256], mk_f32(8, 256)),
+                    "lm_head.weight": ("F32", [32, 256], mk_f32(32, 256)),
+                },
+            )
+            # 1. Pack canonical-i8 (HI8 dense + HI4_ROW_U4 experts + HWIDE on o_proj/lm_head)
+            d_i8 = Path(td) / "canon_i8"
+            r_i8 = pack_mod.pack_safetensors_model_to_sioq(
+                sf, d_i8, abi="canonical", recipe="hi-i8", verify=True, quiet=True
+            )
+            self.assertTrue(r_i8["verified"])
+            self.assertEqual(r_i8["layout_abi"], conv.SIOQ_ABI_CANONICAL)
+            tmap = {t["name"]: t for t in r_i8["tensors"]}
+            self.assertEqual(tmap["layers.0.attn.o_proj.weight"]["tier"], "HI8")
+            self.assertEqual(tmap["layers.0.attn.o_proj.weight"]["rotation"], conv.SIOQ_ROT_HWIDE)
+            self.assertEqual(tmap["layers.0.mlp.experts.0.w1.weight"]["tier"], "HI4_ROW_U4")
+            self.assertEqual(tmap["layers.0.mlp.experts.0.w1.weight"]["aux_bytes"], 0)
+            self.assertEqual(tmap["layers.0.mlp.router.weight"]["tier"], "BF16")
+            self.assertEqual(tmap["lm_head.weight"]["tier"], "HI8")
+            self.assertEqual(tmap["lm_head.weight"]["rotation"], conv.SIOQ_ROT_HWIDE)
+
+            # 2. Losslessly repack canonical-i8 -> apple_nax, sm12x, gfx115x, xe2, cdna3
+            for target_abi in ("nax", "sm12x", "gfx115x", "xe2", "cdna3"):
+                out_d = Path(td) / f"repack_{target_abi}"
+                rep = repack_mod.repack_sioq_dir(d_i8, out_d, abi=target_abi, verify=True)
+                self.assertTrue(rep["verified"])
+                self.assertEqual(rep["weights_sha256"], r_i8["weights_sha256"])
+
+            # 3. Pack canonical-mxfp (E2M3 dense + MXFP4 experts) + repack
+            d_mx = Path(td) / "canon_mxfp"
+            r_mx = pack_mod.pack_safetensors_model_to_sioq(
+                sf, d_mx, abi="canonical", recipe="mxfp", verify=True, quiet=True
+            )
+            self.assertTrue(r_mx["verified"])
+            rep_sm12x = repack_mod.repack_sioq_dir(d_mx, Path(td) / "mx_sm12x", abi="sm12x", verify=True)
+            self.assertEqual(rep_sm12x["weights_sha256"], r_mx["weights_sha256"])
+
+    def test_gate_a5_cross_abi_parity_and_static_graph_export(self) -> None:
+        if not conv.default_dylib_path().exists():
+            self.skipTest("libsioq shared library not built")
+        import ctypes
+        import json
+        import random
+        import struct
+        import sioq_export as exp_mod
+        import sioq_pack_model as pack_mod
+        import sioq_repack as repack_mod
+
+        rng = random.Random(20260905)
+
+        def mk_f32(rows: int, cols: int) -> bytes:
+            vals = [rng.gauss(0.0, 0.08) for _ in range(rows * cols)]
+            return struct.pack(f"<{len(vals)}f", *vals)
+
+        lib = conv.load_libsioq()
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            sf = td_p / "gate_a5.safetensors"
+            conv.write_mock_safetensors(
+                sf,
+                {
+                    "layers.0.attn.o_proj.weight": ("F32", [32, 256], mk_f32(32, 256)),
+                    "layers.0.mlp.shared_down.weight": ("F32", [32, 256], mk_f32(32, 256)),
+                    "layers.0.mlp.experts.0.w1.weight": ("F32", [32, 256], mk_f32(32, 256)),
+                    "layers.0.mlp.router.weight": ("F32", [8, 256], mk_f32(8, 256)),
+                    "lm_head.weight": ("F32", [32, 256], mk_f32(32, 256)),
+                },
+            )
+
+            # 1. Pack canonical-i8 (Family H only: HI8 + HI4_ROW_U4 + BF16)
+            d_canon = td_p / "a5_canon_i8"
+            r_canon = pack_mod.pack_safetensors_model_to_sioq(
+                sf, d_canon, abi="canonical", recipe="hi-i8", verify=True, quiet=True
+            )
+            self.assertTrue(r_canon["verified"])
+            canon_sha = r_canon["weights_sha256"]
+
+            # Reference 0-ULP decode from canonical container for HI8 and HI4_ROW_U4
+            def decode_hi4_raw_f32(sioq_dir: Path, tname: str) -> bytes:
+                rdr = ctypes.c_void_p()
+                self.assertEqual(lib.sioq_reader_open(str(sioq_dir).encode(), ctypes.byref(rdr)), 0)
+                try:
+                    dp = lib.sioq_reader_find_tensor(rdr, tname.encode())
+                    self.assertTrue(bool(dp))
+                    d = dp.contents
+                    p_d, p_s, p_a = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+                    self.assertEqual(
+                        lib.sioq_reader_tensor_views(rdr, dp, ctypes.byref(p_d), ctypes.byref(p_s), ctypes.byref(p_a)),
+                        0,
+                    )
+                    # Class A static act_mode invariant across all ABIs
+                    self.assertEqual(d.reserved[0] & 0x01, 0, "Class B flag must be 0 in default Class A pack")
+                    out = (ctypes.c_float * (d.rows * d.cols))()
+                    if d.tier == conv.SIOQ_TIER_HI4:
+                        rc = lib.sioq_hi4_decode_packed(
+                            ctypes.cast(p_d, ctypes.POINTER(ctypes.c_uint8)),
+                            ctypes.cast(p_s, ctypes.POINTER(ctypes.c_uint8)),
+                            d.rows, d.cols, d.scale_mode, d.rotation, d.rot_seed_right, out,
+                        )
+                    else:
+                        rc = lib.sioq_hi8_decode(
+                            ctypes.cast(p_d, ctypes.POINTER(ctypes.c_int8)),
+                            ctypes.cast(p_s, ctypes.POINTER(ctypes.c_uint16)),
+                            d.rows, d.cols, d.scale_mode, d.rotation, d.rot_seed_right, out,
+                        )
+                    self.assertEqual(rc, 0)
+                    return bytes(out)
+                finally:
+                    lib.sioq_reader_close(rdr)
+
+            ref_hi8 = decode_hi4_raw_f32(d_canon, "layers.0.attn.o_proj.weight")
+            ref_hi4 = decode_hi4_raw_f32(d_canon, "layers.0.mlp.experts.0.w1.weight")
+
+            # 2. Gate A5 repack across ALL 8 runtime ABIs + round-trip back to canonical
+            for abi_slug in ("nax", "sm12x", "gfx115x", "xe2", "sm90", "cdna3", "cdna4", "rdna4"):
+                d_abi = td_p / f"a5_{abi_slug}"
+                rep = repack_mod.repack_sioq_dir(d_canon, d_abi, abi=abi_slug, verify=True)
+                self.assertTrue(rep["verified"])
+                self.assertEqual(rep["weights_sha256"], canon_sha, f"weights_sha256 drift on {abi_slug}")
+                # 0-ULP bit-identical float32 decode parity
+                self.assertEqual(decode_hi4_raw_f32(d_abi, "layers.0.attn.o_proj.weight"), ref_hi8, f"HI8 0-ULP drift on {abi_slug}")
+                self.assertEqual(decode_hi4_raw_f32(d_abi, "layers.0.mlp.experts.0.w1.weight"), ref_hi4, f"HI4 0-ULP drift on {abi_slug}")
+
+            # 3. Export Family H canonical-i8 to ALL 6 static-graph NPU/ASIC targets
+            for target in ("ane-coreml", "xdna2-aie", "intel-npu-ov", "hexagon-qnn", "tpu-pallas", "trainium2-neuron"):
+                exp_dir = td_p / f"export_{target}"
+                man = exp_mod.sioq_export_graph(d_canon, exp_dir, target=target)
+                self.assertEqual(man["source_weights_sha256"], canon_sha)
+                self.assertEqual(man["tensor_count"], 5)
+                self.assertTrue((exp_dir / "export_manifest.json").exists())
+                loaded = json.loads((exp_dir / "export_manifest.json").read_text(encoding="utf-8"))
+                by_t = {t["name"]: t for t in loaded["tensors"]}
+                self.assertIn("rot_signs_in", by_t["layers.0.attn.o_proj.weight"]["files"])
+                self.assertTrue((exp_dir / by_t["layers.0.attn.o_proj.weight"]["files"]["rot_signs_in"]).exists())
+
+            # 4. Pack canonical-mxfp: allowed on trainium2-neuron, MUST fail closed on ane-coreml
+            d_mxfp = td_p / "a5_canon_mxfp"
+            pack_mod.pack_safetensors_model_to_sioq(
+                sf, d_mxfp, abi="canonical", recipe="mxfp", verify=True, quiet=True
+            )
+            man_tr2 = exp_mod.sioq_export_graph(d_mxfp, td_p / "export_tr2_mxfp", target="trainium2-neuron")
+            self.assertEqual(man_tr2["tensor_count"], 5)
+            with self.assertRaises(ValueError):
+                exp_mod.sioq_export_graph(d_mxfp, td_p / "export_ane_mxfp_fail", target="ane-coreml")
+
+            # 5. Pack Family T (POP25_200 on 128x128 tile-aligned expert): MUST STRICTLY FAIL CLOSED on ALL static-graph targets!
+            sf_p25 = td_p / "gate_a5_pop25.safetensors"
+            conv.write_mock_safetensors(
+                sf_p25,
+                {
+                    "layers.0.attn.o_proj.weight": ("F32", [32, 256], mk_f32(32, 256)),
+                    "layers.0.mlp.experts.0.w1.weight": ("F32", [128, 128], mk_f32(128, 128)),
+                },
+            )
+            d_pop25 = td_p / "a5_canon_pop25"
+            r_p25 = pack_mod.pack_safetensors_model_to_sioq(
+                sf_p25, d_pop25, abi="canonical", recipe="hi-i8", expert_tier="POP25_200", verify=True, quiet=True
+            )
+            self.assertTrue(r_p25["verified"])
+            p25_tiers = {t["name"]: t["tier"] for t in r_p25["tensors"]}
+            self.assertEqual(p25_tiers["layers.0.mlp.experts.0.w1.weight"], "POP25_200")
+            for target in ("ane-coreml", "xdna2-aie", "tpu-pallas", "trainium2-neuron"):
+                with self.assertRaises(ValueError, msg=f"POP25 should fail closed on {target}"):
+                    exp_mod.sioq_export_graph(d_pop25, td_p / f"fail_pop25_{target}", target=target)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

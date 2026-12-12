@@ -1,0 +1,79 @@
+#version 450
+/*
+ * SiOQ v0.9.0 Vulkan Compute Shader: k_sioq_pop25
+ * Direct-INT8 closed ring128 POP25 (w=24, [-12..+12], 2.0 bpw) GEMM.
+ *   m = ((state16 * 0xCBAC1FEDu + 0x9E3779B9u) >> 8u)
+ *   q_i8 = int8_t(bitCount(m) - 12)
+ */
+#extension GL_EXT_shader_explicit_arithmetic_types_int8  : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_memory_scope_semantics : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint N;
+    uint K;
+    uint flags;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly buffer ActI8Buf {
+    int8_t act_i8[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer ActScaleBuf {
+    float act_scale[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer Pop25WordsBuf {
+    uint w_codes[];
+};
+
+layout(set = 0, binding = 3, std430) readonly buffer RowScaleBuf {
+    uint16_t hi_super_f16[];
+};
+
+layout(set = 0, binding = 4, std430) writeonly buffer OutCBuf {
+    float out_C[];
+};
+
+float f16_bits_to_f32(uint h) {
+    return unpackHalf2x16(h & 0xFFFFu).x;
+}
+
+int32_t sioq_pop25_eval_i8(uint state16) {
+    const uint m = ((state16 * 0xCBAC1FEDu) + 0x9E3779B9u) >> 8u;
+    return bitCount(m) - 12;
+}
+
+void main() {
+    const uint col = gl_GlobalInvocationID.x;
+    const uint row = gl_GlobalInvocationID.y;
+    if (row >= pc.M || col >= pc.N) return;
+
+    const uint n_blocks = pc.K >> 7u;
+    const uint a_base = row * pc.K;
+    const uint w_row_base = col * n_blocks * 8u;
+
+    int32_t acc = 0;
+    for (uint blk = 0u; blk < n_blocks; ++blk) {
+        const uint bw = w_row_base + blk * 8u;
+        const uint k_blk = blk * 128u;
+        uint state = w_codes[bw + 7u] >> 16u;
+        for (uint w = 0u; w < 8u; ++w) {
+            uint word = w_codes[bw + w];
+            for (uint i = 0u; i < 16u; ++i) {
+                state = ((state << 2u) | (word & 3u)) & 0xFFFFu;
+                word >>= 2u;
+                const int32_t q = sioq_pop25_eval_i8(state);
+                acc += int32_t(act_i8[a_base + k_blk + w * 16u + i]) * q;
+            }
+        }
+    }
+
+    precise float prod_a = float(acc) * act_scale[row];
+    precise float val = prod_a * f16_bits_to_f32(uint(hi_super_f16[col]));
+    out_C[row * pc.N + col] = val;
+}

@@ -134,9 +134,13 @@ typedef struct {
     // Target chunk size in 128-weight vectors
     uint32_t target_chunk_vecs;
 
-    // Codebook RMS cache (codebook 0 & 1)
-    float cb_rms[2];
+    // Codebook RMS cache (indexed by sioq_codebook_t, 0..8)
+    float cb_rms[10];
 } SioqGpuEncCtx;
+
+static bool valid_gpu_codebook(uint32_t codebook) {
+    return (codebook == 0u || codebook == 1u || codebook == 7u || codebook == 8u);
+}
 
 // ============================================================================
 // Helpers: Shader Resolution, Compilation & Buffer Management
@@ -155,8 +159,23 @@ static bool valid_rate_q4(uint16_t rate_q4) {
 // Empirically matched scale multiplier relative to (tile_rms / cb_rms) for
 // Gaussian 2D-FWHT-128 rotated tiles across quarter-step rates.
 static float optimal_scale_mult(const SioqGpuEncCtx *c, uint32_t codebook, uint16_t rate_q4) {
-    const float cb_rms = (codebook < 2u && c->cb_rms[codebook] > 0.0f) ? c->cb_rms[codebook] : 1.24082f;
+    const float cb_rms = (codebook < 10u && c->cb_rms[codebook] > 0.0f) ? c->cb_rms[codebook] : 1.24082f;
     float opt = 1.12f;
+    if (codebook == 8u) {
+        // POP25 integer [-12..+12] (RMS=sqrt(6)) optimal scale multipliers
+        switch (rate_q4) {
+            case  8u: opt = 1.00f; break;
+            case  9u: opt = 1.03f; break;
+            case 10u: opt = 1.05f; break;
+            case 11u: opt = 1.07f; break;
+            case 12u: opt = 1.10f; break;
+            case 13u: opt = 1.12f; break;
+            case 14u: opt = 1.14f; break;
+            case 16u: opt = 1.18f; break;
+            default:  opt = 1.08f; break;
+        }
+        return opt / cb_rms;
+    }
     switch (rate_q4) {
         case  8u: opt = 0.99f; break;
         case  9u: opt = 1.05f; break;
@@ -390,9 +409,11 @@ void *sioq_gpu_enc_create(const char *metal_dir) {
         c->psoPack        = psoPack;
         c->psoHessianProx = psoHessianProx;
 
-        // Precompute exact 12-bit codebook RMS for both procedural codebooks
+        // Precompute exact 12-bit codebook RMS for supported procedural codebooks (0, 1, 7=POP7, 8=POP25)
         float lut[4096];
-        for (int cb = 0; cb < 2; ++cb) {
+        const int cbs[4] = { 0, 1, 7, 8 };
+        for (int ci = 0; ci < 4; ++ci) {
+            int cb = cbs[ci];
             sioq_codebook_fill_lut12((sioq_codebook_t)cb, lut);
             double ss = 0.0;
             for (int i = 0; i < 4096; ++i) {
@@ -536,7 +557,7 @@ int sioq_gpu_encode_matrix_p1_slice(
     if ((row_offset & 127u) != 0u || row_offset + rows > global_rows) {
         return SIOQ_ERR_INVALID_ARG;
     }
-    if (!valid_rate_q4(rate_q4) || codebook > 1u) {
+    if (!valid_rate_q4(rate_q4) || !valid_gpu_codebook(codebook)) {
         return SIOQ_ERR_INVALID_ARG;
     }
     if (open_chain && !out_open_seeds) {
@@ -856,7 +877,7 @@ int sioq_gpu_encode_matrix_p1_hessian_slice(
     if ((row_offset & 127u) != 0u || row_offset + rows > global_rows) {
         return SIOQ_ERR_INVALID_ARG;
     }
-    if (!valid_rate_q4(rate_q4) || codebook > 1u) {
+    if (!valid_rate_q4(rate_q4) || !valid_gpu_codebook(codebook)) {
         return SIOQ_ERR_INVALID_ARG;
     }
     if (open_chain && !out_open_seeds) {

@@ -1365,6 +1365,202 @@ def allocate_histogram_expert_tiers(
 
 
 # =============================================================================
+# 7b. v0.9.0 SAGE Sensitivity-Driven Greedy Bit Allocator
+# =============================================================================
+
+@dataclass(frozen=True)
+class SageTensorSpec:
+    """Tensor entry for SAGE greedy marginal-distortion-per-byte bit allocation."""
+    name: str
+    params: int
+    sensitivity: float               # Hessian trace / Fisher / KL proxy weight (> 0)
+    role: str = "dense"              # "dense" | "expert" | "lm_head" | "router" | "ssm" | "non_lm"
+    cols: int = 4096
+
+
+# Empirically measured (tier_name, effective_bpw, snr_db) ladders from SiOQ v0.9 ablations
+SAGE_LADDERS: Dict[str, Tuple[Tuple[str, float, float], ...]] = {
+    "hi-i8": (
+        ("POP25_100",   1.001,  5.60),
+        ("POP25_150",   1.501,  8.56),
+        ("POP25_200",   2.001, 11.66),
+        ("POP25_250",   2.501, 14.56),
+        ("POP25_300",   3.001, 17.29),
+        ("HI4_ROW_U4",  4.254, 21.65),
+        ("HI4_G128_U4", 4.375, 21.86),
+        ("HI6_G128",    6.125, 31.83),
+        ("HI8_G128",    8.125, 44.03),
+    ),
+    "mxfp": (
+        ("POP25_150",   1.501,  8.56),
+        ("POP25_200",   2.001, 11.66),
+        ("POP25_250",   2.501, 14.56),
+        ("POP25_300",   3.001, 17.29),
+        ("MXFP4",       4.250, 19.03),
+        ("NVFP4",       4.500, 21.81),
+        ("FP6_E2M3",    6.250, 31.00),
+        ("FP8_E4M3",    8.250, 31.80),
+    ),
+}
+
+_HWIDE_ROLES_SUBSTR = ("o_proj", "shared_down", "down_proj_shared", "lm_head")
+
+
+def sage_allocate_tiers(
+    tensors: List[SageTensorSpec],
+    target_gib: float,
+    recipe: str = "hi-i8",
+    non_lm_budget_gib: float = 1.2,
+    prefer_zero_drain_hi4: bool = True,
+) -> Dict[str, object]:
+    """SAGE-style greedy marginal-error-per-byte allocator for SiOQ v0.9.0.
+
+    Enforces hard whole-tensor quality floors:
+      - router / ssm / norm -> BF16 (16 bpw, never quantized)
+      - lm_head             -> >= 6 bpw (HI6/HI8 or FP6_E2M3)
+      - non_lm (vision/drafter) -> warns if exceeding `non_lm_budget_gib` (1.2 GiB rule)
+    Annotates selective `ROT_HWIDE` on `o_proj`/`shared_down`/`lm_head` and
+    `SHARED_MOE_SEED` on routed MoE experts.
+    """
+    if recipe not in SAGE_LADDERS:
+        raise ValueError(f"Unsupported SAGE recipe '{recipe}'; choose from {sorted(SAGE_LADDERS)}")
+    ladder = SAGE_LADDERS[recipe]
+    target_bytes = int(target_gib * GIB)
+
+    # Determine starting (minimum legal) ladder index or fixed BF16 per tensor
+    fixed_bf16: Dict[str, bool] = {}
+    idx_map: Dict[str, int] = {}
+    min_idx_map: Dict[str, int] = {}
+
+    for t in tensors:
+        if t.role in ("router", "ssm", "norm"):
+            fixed_bf16[t.name] = True
+            idx_map[t.name] = -1
+            min_idx_map[t.name] = -1
+            continue
+        fixed_bf16[t.name] = False
+        if t.role == "lm_head":
+            # Floor: >= 6.0 bpw
+            floor_i = next(i for i, (_, bpw, _) in enumerate(ladder) if bpw >= 6.0)
+        elif t.role == "dense":
+            # Dense trunks default floor >= 4.25 bpw (Family H) unless ultra-tight
+            floor_i = next(i for i, (_, bpw, _) in enumerate(ladder) if bpw >= 4.25)
+        else:
+            floor_i = 0
+        min_idx_map[t.name] = floor_i
+        idx_map[t.name] = floor_i
+
+    def tensor_bytes(t: SageTensorSpec, li: int) -> int:
+        if li < 0:
+            return t.params * 2
+        return int(math.ceil(t.params * ladder[li][1] / 8.0))
+
+    def tensor_distortion(t: SageTensorSpec, li: int) -> float:
+        if li < 0:
+            return 0.0
+        snr_db = ladder[li][2]
+        return max(t.sensitivity, 1e-12) * (10.0 ** (-snr_db / 10.0))
+
+    # If dense floor alone exceeds target_bytes, relax dense floor to POP25_200
+    cur_bytes = sum(tensor_bytes(t, idx_map[t.name]) for t in tensors)
+    if cur_bytes > target_bytes:
+        for t in tensors:
+            if not fixed_bf16[t.name] and t.role == "dense":
+                idx_map[t.name] = 0
+        cur_bytes = sum(tensor_bytes(t, idx_map[t.name]) for t in tensors)
+
+    # Greedy marginal-distortion-reduction per byte upgrade loop
+    while True:
+        best_gain_per_byte = 0.0
+        best_choice: Optional[Tuple[SageTensorSpec, int, int]] = None
+        for t in tensors:
+            if fixed_bf16[t.name]:
+                continue
+            cur_i = idx_map[t.name]
+            if cur_i + 1 >= len(ladder):
+                continue
+            cur_b = tensor_bytes(t, cur_i)
+            cur_d = tensor_distortion(t, cur_i)
+            # Check next rung(s); skip HI4_G128_U4 if zero-drain HI4_ROW_U4 is preferred on non-kurtotic tensors
+            nxt_i = cur_i + 1
+            if (
+                recipe == "hi-i8"
+                and prefer_zero_drain_hi4
+                and ladder[nxt_i][0] == "HI4_G128_U4"
+                and t.sensitivity < 5.0
+                and nxt_i + 1 < len(ladder)
+            ):
+                nxt_i += 1
+            nxt_b = tensor_bytes(t, nxt_i)
+            delta_b = nxt_b - cur_b
+            if delta_b <= 0 or cur_bytes + delta_b > target_bytes:
+                continue
+            delta_d = cur_d - tensor_distortion(t, nxt_i)
+            gpb = delta_d / float(delta_b)
+            if gpb > best_gain_per_byte:
+                best_gain_per_byte = gpb
+                best_choice = (t, nxt_i, delta_b)
+        if best_choice is None:
+            break
+        t_win, nxt_i, delta_b = best_choice
+        idx_map[t_win.name] = nxt_i
+        cur_bytes += delta_b
+
+    assignments: List[Dict[str, object]] = []
+    non_lm_bytes = 0
+    total_params = 0
+    total_dist = 0.0
+    for t in tensors:
+        li = idx_map[t.name]
+        b = tensor_bytes(t, li)
+        d = tensor_distortion(t, li)
+        tier_name = "BF16" if li < 0 else ladder[li][0]
+        bpw = 16.0 if li < 0 else ladder[li][1]
+        use_hwide = (
+            recipe == "hi-i8"
+            and li >= 0
+            and tier_name.startswith("HI")
+            and (t.role == "lm_head" or any(s in t.name.lower() for s in _HWIDE_ROLES_SUBSTR))
+        )
+        shared_moe_seed = (recipe == "hi-i8" and t.role == "expert" and li >= 0)
+        if t.role == "non_lm":
+            non_lm_bytes += b
+        total_params += t.params
+        total_dist += d
+        assignments.append({
+            "name": t.name,
+            "role": t.role,
+            "tier": tier_name,
+            "bpw": bpw,
+            "bytes": b,
+            "rotation": "HWIDE" if use_hwide else ("H128" if recipe == "hi-i8" and li >= 0 else "NONE"),
+            "shared_moe_seed": shared_moe_seed,
+        })
+
+    warnings: List[str] = []
+    non_lm_gib = non_lm_bytes / GIB
+    if non_lm_gib > non_lm_budget_gib:
+        warnings.append(
+            f"Non-LM footprint {non_lm_gib:.2f} GiB exceeds {non_lm_budget_gib:.2f} GiB discipline cap"
+        )
+    if cur_bytes > target_bytes:
+        warnings.append(
+            f"Minimum legal floor ({cur_bytes / GIB:.2f} GiB) exceeds target ({target_gib:.2f} GiB)"
+        )
+
+    return {
+        "recipe": recipe,
+        "target_gib": target_gib,
+        "allocated_gib": cur_bytes / GIB,
+        "avg_bpw": (cur_bytes * 8.0 / total_params) if total_params > 0 else 0.0,
+        "total_weighted_distortion": total_dist,
+        "non_lm_gib": non_lm_gib,
+        "warnings": warnings,
+        "assignments": assignments,
+    }
+
+
+# =============================================================================
 # 8. Canonical Suite & CLI Reporting
 # =============================================================================
 

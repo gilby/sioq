@@ -1275,9 +1275,9 @@ static void test_v63_fitq_direct_int8_trellis(void) {
 static void test_v70_cross_silicon_abi_and_tiers(void) {
     CHECK(SIOQ_VERSION_MAJOR >= SIOQ_VERSION_MAJOR_V7,
           "Expected v0.7+, got v0.%u.%u", SIOQ_VERSION_MAJOR, SIOQ_VERSION_MINOR);
-    CHECK(SIOQ_VERSION_MAJOR == SIOQ_VERSION_MAJOR_V8 && SIOQ_VERSION_MINOR == 0u,
-          "Expected v0.8.0, got v0.%u.%u", SIOQ_VERSION_MAJOR, SIOQ_VERSION_MINOR);
-    CHECK(strcmp(SIOQ_VERSION_STR, "0.8.0") == 0, "Expected SIOQ_VERSION_STR == \"0.8.0\"");
+    CHECK(SIOQ_VERSION_MAJOR == SIOQ_VERSION_MAJOR_V9 && SIOQ_VERSION_MINOR == 0u,
+          "Expected v0.9.0, got v0.%u.%u", SIOQ_VERSION_MAJOR, SIOQ_VERSION_MINOR);
+    CHECK(strcmp(SIOQ_VERSION_STR, "0.9.0") == 0, "Expected SIOQ_VERSION_STR == \"0.9.0\"");
 
     /* 1. Verify sioq_abi_default_align() across all silicon ABIs */
     CHECK(sioq_abi_default_align(SIOQ_ABI_DEFAULT) == 16384u, "DEFAULT align != 16384");

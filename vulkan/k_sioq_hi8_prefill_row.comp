@@ -1,0 +1,137 @@
+#version 450
+/*
+ * SiOQ v0.9.0 Vulkan Compute Shader: k_sioq_hi8_prefill_row
+ * Zero-drain direct-INT8 HI8_ROW GEMM with optional VK_KHR_cooperative_matrix.
+ *
+ * Compile targets:
+ *   Coop-Mat (AMD gfx1151/gfx120x 16x16x16, Intel Xe2 8x16x32, NVIDIA 16x8x32):
+ *     glslangValidator -V --target-env vulkan1.3 -DUSE_COOP_MAT=1 k_sioq_hi8_prefill_row.comp -o k_sioq_hi8_prefill_row_cm.spv
+ *   Portable INT8 fallback (any Vulkan 1.2+ GPU):
+ *     glslangValidator -V --target-env vulkan1.3 -DUSE_COOP_MAT=0 k_sioq_hi8_prefill_row.comp -o k_sioq_hi8_prefill_row.spv
+ */
+#extension GL_EXT_shader_explicit_arithmetic_types_int8  : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_memory_scope_semantics : require
+
+#ifndef USE_COOP_MAT
+#define USE_COOP_MAT 0
+#endif
+
+#if USE_COOP_MAT
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(constant_id = 0) const uint COOP_M = 16u;
+layout(constant_id = 1) const uint COOP_N = 16u;
+layout(constant_id = 2) const uint COOP_K = 16u;
+layout(local_size_x_id = 3, local_size_y = 1, local_size_z = 1) in;
+#else
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+#endif
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint N;
+    uint K;
+    uint flags;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly buffer ActI8Buf {
+    int8_t act_i8[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer ActScaleBuf {
+    float act_scale[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer HiCodesBuf {
+    int8_t hi_codes[];
+};
+
+layout(set = 0, binding = 3, std430) readonly buffer HiSuperBuf {
+    uint16_t hi_super_f16[];
+};
+
+layout(set = 0, binding = 4, std430) writeonly buffer OutCBuf {
+    float out_C[];
+};
+
+float f16_bits_to_f32(uint h) {
+    return unpackHalf2x16(h & 0xFFFFu).x;
+}
+
+#if USE_COOP_MAT
+shared int8_t  shA[16 * 32];
+shared int8_t  shB[32 * 16];
+shared int32_t shC[16 * 16];
+
+void main() {
+    const uint bm = gl_WorkGroupID.y * COOP_M;
+    const uint bn = gl_WorkGroupID.x * COOP_N;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint wg_sz = gl_WorkGroupSize.x;
+
+    coopmat<int32_t, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator> acc =
+        coopmat<int32_t, gl_ScopeSubgroup, COOP_M, COOP_N, gl_MatrixUseAccumulator>(0);
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += COOP_K) {
+        const uint a_elems = COOP_M * COOP_K;
+        for (uint idx = tid; idx < a_elems; idx += wg_sz) {
+            const uint r = idx / COOP_K;
+            const uint k = idx - r * COOP_K;
+            shA[idx] = ((bm + r) < pc.M && (k0 + k) < pc.K)
+                ? act_i8[(bm + r) * pc.K + (k0 + k)]
+                : int8_t(0);
+        }
+        /* Store W^T as [COOP_K, COOP_N] row-major for coopMatLoad B */
+        const uint b_elems = COOP_K * COOP_N;
+        for (uint idx = tid; idx < b_elems; idx += wg_sz) {
+            const uint k = idx / COOP_N;
+            const uint c = idx - k * COOP_N;
+            shB[idx] = ((bn + c) < pc.N && (k0 + k) < pc.K)
+                ? hi_codes[(bn + c) * pc.K + (k0 + k)]
+                : int8_t(0);
+        }
+        barrier();
+
+        coopmat<int8_t, gl_ScopeSubgroup, COOP_M, COOP_K, gl_MatrixUseA> matA;
+        coopmat<int8_t, gl_ScopeSubgroup, COOP_K, COOP_N, gl_MatrixUseB> matB;
+        coopMatLoad(matA, shA, 0u, COOP_K, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB, shB, 0u, COOP_N, gl_CooperativeMatrixLayoutRowMajor);
+        acc = coopMatMulAdd(matA, matB, acc);
+        barrier();
+    }
+
+    coopMatStore(acc, shC, 0u, COOP_N, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    const uint c_elems = COOP_M * COOP_N;
+    for (uint idx = tid; idx < c_elems; idx += wg_sz) {
+        const uint r = idx / COOP_N;
+        const uint c = idx - r * COOP_N;
+        if ((bm + r) < pc.M && (bn + c) < pc.N) {
+            precise float prod_a = float(shC[idx]) * act_scale[bm + r];
+            precise float val = prod_a * f16_bits_to_f32(uint(hi_super_f16[bn + c]));
+            out_C[(bm + r) * pc.N + (bn + c)] = val;
+        }
+    }
+}
+#else
+void main() {
+    const uint col = gl_GlobalInvocationID.x;
+    const uint row = gl_GlobalInvocationID.y;
+    if (row >= pc.M || col >= pc.N) return;
+
+    int32_t acc = 0;
+    const uint a_base = row * pc.K;
+    const uint w_base = col * pc.K;
+    for (uint k = 0u; k < pc.K; ++k) {
+        acc += int32_t(act_i8[a_base + k]) * int32_t(hi_codes[w_base + k]);
+    }
+    precise float prod_a = float(acc) * act_scale[row];
+    precise float val = prod_a * f16_bits_to_f32(uint(hi_super_f16[col]));
+    out_C[row * pc.N + col] = val;
+}
+#endif

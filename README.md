@@ -1,13 +1,13 @@
-# SiOQ — Silicon-Optimized Quantization (`v0.8.1-beta`)
+# SiOQ — Silicon-Optimized Quantization (`v0.9.0-beta`)
 
 > [!NOTE]
-> **Beta (Pre-1.0):** SiOQ `v0.8.1-beta` (wire container ABI `0.8.0`, magic `"SIOQ0001"`) is currently in beta. The binary container specification, header fields, tier definitions, and reference tooling are subject to change as we gather community and cross-hardware feedback prior to `1.0`.
+> **Beta (Pre-1.0):** SiOQ `v0.9.0-beta` (wire container ABI `0.9.0`, magic `"SIOQ0001"`, backward-compatible reader for `v0.5..v0.8`) is currently in beta. The binary container specification, header fields, tier definitions, and reference tooling are subject to change prior to `1.0`.
 
-**SiOQ** *(pronounced "sigh-ock" — **Si**licon-**O**ptimized **Q**uantization)* is **a zero-copy mmap weight format and mixed-precision packaging/kernel** specification designed to stay hardware- and model-agnostic at the container layer while cleanly separating silicon ISA tile ABIs (`layout_abi`) and per-model quantization recipes.
+**SiOQ** *(pronounced "sigh-ock" — **Si**licon-**O**ptimized **Q**uantization)* is **a zero-copy mmap weight format and mixed-precision packaging/kernel** specification designed to stay hardware- and model-agnostic at the container layer while cleanly separating canonical quantization math (`Family H` & `Family T`) from silicon ISA tile ABIs (`layout_abi`) and offline static-graph export targets (`sioq_export.py`).
 
-One shared 256-byte container format produces lean, page-aligned weight packs for **each silicon generation**—hardware-verified across **Apple M5 Pro / Max / Ultra Metal 4.1 NAX (`nax`)**, **Apple M1–M4 Metal 3.2 SIMD (`msimd`)**, **NVIDIA Blackwell Workstation/Edge (`sm12x`: DGX Spark GB10 `sm_121a`, RTX Pro 6000, RTX 5090)**, and **AMD RDNA 3.5 (`gfx115x`: Strix Halo `gfx1151`)**, with reserved tile ABIs for **NVIDIA Ampere (`sm8x`)**, **NVIDIA Volta (`sm70`)**, and **NVIDIA Datacenter Blackwell (`sm100`)**.
+One shared 256-byte container format produces lean, page-aligned weight packs for **each silicon generation**—hardware-verified across **Apple M5 Pro / Max / Ultra Metal 4.1 NAX (`nax`)**, **Apple M1–M4 Metal 3.2 SIMD (`msimd`)**, **NVIDIA Blackwell Workstation/Edge (`sm12x`: DGX Spark GB10 `sm_121a`, RTX Pro 6000, RTX 5090)**, **NVIDIA Volta (`sm70`)**, and **AMD RDNA 3.5 (`gfx115x`: Strix Halo `gfx1151`, ROCm/HIP & Vulkan 1.3)**, with portable canonical distribution (`SIOQ_ABI_CANONICAL = 16`), single-pass lossless ABI repacking (`sioq_repack.py`), reserved tile ABIs for **NVIDIA Ampere/Ada (`sm8x`)**, **Hopper (`sm90`)**, **Datacenter Blackwell (`sm100`)**, **AMD CDNA 3 (`cdna3` with lossless `E4M3FN → E4M3FNUZ` NaN scrub)**, **AMD CDNA 4 (`cdna4`)**, **AMD RDNA 4 (`rdna4`)**, and **Intel Arc Battlemage (`xe2`, Vulkan `VK_KHR_cooperative_matrix` + 64 MiB discrete staging)**, plus offline static-graph exporters (`sioq_export.py`) for NPUs and Cloud Systolic ASICs.
 
-- **Full Wire Format & Arithmetic Specification:** [SPEC.md](SPEC.md) *(v0.8.1-beta, wire magic `"SIOQ0001"`, normative header [`include/sioq_format.h`](include/sioq_format.h))*
+- **Full Wire Format & Arithmetic Specification:** [SPEC.md](SPEC.md) *(v0.9.0, wire magic `"SIOQ0001"`, normative header [`include/sioq_format.h`](include/sioq_format.h))*
 - **Cross-Silicon Hardware & Live Serving Receipts:** [BENCHMARKS.md](BENCHMARKS.md)
 - **Shared Reference Zig Runtime Modules:** [`zig/sioq_loader.zig`](zig/sioq_loader.zig), [`zig/siokv_cache.zig`](zig/siokv_cache.zig), [`zig/sam_lookup.zig`](zig/sam_lookup.zig)
 - **Serving Engine ([`gilby/TensorFold` fork](https://github.com/gilby/TensorFold/tree/sioq), `sioq` branch):** forked from `ashhart/TensorFold` with native SiOQ support
@@ -15,7 +15,16 @@ One shared 256-byte container format produces lean, page-aligned weight packs fo
 
 ---
 
-## What's New in SiOQ v0.8.1
+## What's New in SiOQ v0.9.0 (Unified Quantization Architecture)
+
+- **Strict Two-Layer Separation + Lossless Single-Pass Repack (`SIOQ_ABI_CANONICAL = 16`, `tools/sioq_repack.py`):** Quantize once into a canonical unswizzled distribution pack (`-canonical-i8` or `-canonical-mxfp`, `SIOQ_HDR_FLAG_CANONICAL = 1u << 24`) and losslessly repack in one sequential I/O pass (`sioq_repack_abi()`) to any runtime GPU ABI (`nax`, `sm12x`, `gfx115x`, `xe2`, `sm90`, `cdna3`, `cdna4`, `rdna4`) with **bit-identical library-computed `weights_sha256` (`sioq_compute_weights_sha256()`)**, `0-ULP` dequant parity, and automatic `AMD CDNA 3` `FP8 E4M3FN → E4M3FNUZ` (`0x80 → 0x00` NaN scrub + exact `×2` scale re-bias).
+- **Standardized Family H (`HI8` / `HI6` / `HI4` + Native `MXFP4` / `NVFP4` / `FP6_E2M3` / `FP8_E4M3`):**
+  - Clean-room canonical Hadamard direct-`INT8` tiers (`SIOQ_TIER_HI8 = 17`, `SIOQ_TIER_HI6 = 23`, `SIOQ_TIER_HI4 = 24`) with mandatory MSE-clipping (`SIOQ_TFLAG_MSE_CLIPPED`), `scales`-packed `HI4` super-scales (`aux_bytes = 0`), selective Wide-FWHT (`SIOQ_ROT_HWIDE = 2` on `o_proj`/`shared_down`/`lm_head`), shared per-layer MoE rotation seeds (`SIOQ_TFLAG_SHARED_MOE_SEED`), and zero-drain **`SIOQ_SCALE_HI4_ROW_U4 = 15`** (`q_i8 = q_s4 * m_g ∈ [-112, +112]`).
+- **Standardized Family T (`POP25`, `SIOQ_CB_POP25 = 8`, `0.75–3.00 bpw`):** Universal direct-`INT8` closed `ring128` trellis codebook (`w=24`, `[-12..+12]`, `1 IMAD + 1 popc`) matching FP16 EXL3 through `3.00 bpw` with zero extra instructions over `POP7`.
+- **Cross-Silicon Zero-Drain v0.9 Kernels (Hardware-Verified `0-ULP`):** Verified `0/8192` bit-exact parity for `k_sioq_act_rot_hwide_i8_tok`, `k_sioq_hi8_prefill_row`, `k_sioq_hi4_prefill_row`, `k_sioq_pop25_prefill`, and `k_sioq_pop25_decode` across **Apple Metal 4.1 NAX** (`metal/sioq_hi_kernels.metal`), **NVIDIA CUDA `sm_121a`** (`cuda/sioq_sm12x.cu`), **AMD ROCm/HIP `gfx1151`** (`hip/sioq_gfx115x.hip`), plus **Vulkan 1.3 `VK_KHR_cooperative_matrix`** (`vulkan/*.comp` + `vulkan/sioq_vulkan.c`, all 6 SPIR-V variants `spirv-val` verified, with Intel `Xe2` `SIMD16` `8×16×32` and `64 MiB` discrete PCIe VRAM staging).
+- **SAGE Sensitivity Bit Allocator & Offline Static-Graph Exporter (`tools/sioq_planner.py`, `tools/sioq_export.py`):** Greedy marginal-distortion-per-byte tier allocator enforcing whole-tensor floors (`router/ssm/norm = BF16`, `lm_head >= 6 bpw`, `non_lm <= 1.2 GiB`) and fail-closed `sioq_export_graph` targeting `ane-coreml`, `xdna2-aie`, `intel-npu-ov`, `hexagon-qnn`, `tpu-pallas`, and `trainium2-neuron` (strictly rejecting procedural Family T `POP25`/`POP7`).
+
+### Retained from SiOQ v0.8.1
 
 - **Unified Zero-Copy `mmap` Container & Integrity (`SPEC.md` §1, `include/sioq_format.h`):** Multi-shard page-aligned container (`16 KiB` for Apple Silicon `nax`/`msimd`; `4 KiB` for CUDA `sm12x` and ROCm/HIP `gfx115x`), per-header and per-tensor streaming **`CRC32C`**, provenance-independent **`weights_sha256`**, companion drafter binding via **`drafter_target_sha256`**, embedded 16-byte `sioq_kv_profile_t`, and fail-closed validation on unknown tiers and required auxiliary blobs.
 - **Decoupled `.sioq-kv` (`"SIOQKV01"`) Async NVMe Prefix Cache (`include/sioq_kv_cache.h`, `zig/siokv_cache.zig`):** Strictly separate ephemeral prefix cache format (`4 KiB` header, 5-part ABI/weights/KV/tokenizer/prefix binding key, `256 KiB` per-stripe hardware `CRC32C`, owner-only `0600` atomic writes, ARC+LRU disk quota). Verified at **`3.42–14.84 ms`** cold `4K` NVMe reload (`13×–69.5×` faster cold TTFT with `0`-byte greedy parity) across Apple M5 Ultra, M5 Pro, M3 Ultra, DGX Spark GB10 (`io_uring` + `O_DIRECT`), and AMD Strix Halo.
@@ -120,17 +129,23 @@ python3 tests/test_planner_and_convert.py
 zig test -lc zig/sioq_loader.zig && zig test -lc zig/siokv_cache.zig && zig test zig/sam_lookup.zig
 python3 tools/privacy_check.py
 
-# Inspect residency & concurrency planner across Apple M5, DGX Spark GB10, and Strix Halo SKUs
+# Inspect residency, concurrency & SAGE bit-allocation planner across Apple M5, DGX Spark GB10, and Strix Halo SKUs
 python3 tools/sioq_planner.py --all
 
-# Evaluate HINT6 / HINT4 vs Q6_g64 / Q4_g64 / NVFP4 offline codec quality gate
-python3 tools/sioq_hint_eval.py --self-test
+# Evaluate HI8 / HI6 / HI4_ROW_U4 / HI4_G128_U4 vs Q6_g64 / Q4_g64 / NVFP4 offline codec quality gate
+python3 tools/sioq_hi_eval.py --self-test
 
-# Pack a safetensors checkpoint for a target silicon ABI (nax, msimd, sm12x, gfx115x)
+# Pack a canonical v0.9.0 container (quantize once: --recipe hi-i8 or mxfp)
 python3 tools/sioq_pack_model.py \
     --input /path/to/model_dir \
-    --output /path/to/model_sioq \
-    --abi sm12x --dense-tier E2M3 --expert-tier NVFP4
+    --output /path/to/model_canonical_sioq \
+    --abi canonical --recipe hi-i8
+
+# Losslessly repack canonical container to any silicon ABI (0-ULP, identical weights_sha256)
+python3 tools/sioq_repack.py /path/to/model_canonical_sioq /path/to/model_nax_sioq --abi nax
+
+# Export Family H canonical container to an offline static-graph NPU/ASIC bundle (fails closed on Family T)
+python3 tools/sioq_export.py /path/to/model_canonical_sioq /path/to/export_tpu --target tpu-pallas
 
 # Pack a histogram-guided mixed-tier MoE checkpoint
 python3 tools/sioq_convert.py \

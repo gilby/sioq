@@ -41,6 +41,12 @@ inline half sioq_round_to_e4m3_half(half h) {
 }
 
 inline half sioq_eval_codebook_12b(uint s12, uint codebook) {
+    if (codebook == 8u) {
+        return sioq_pop25_to_half(ushort(s12 << 4u));
+    }
+    if (codebook == 7u) {
+        return sioq_pop7_to_half(ushort(s12 << 4u));
+    }
     half h = sioq_hash16_to_half(ushort(s12 << 4u));
     if (codebook == 1u) {
         h = sioq_round_to_e4m3_half(h);
