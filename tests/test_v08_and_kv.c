@@ -286,7 +286,7 @@ static void test_v08_kv_profile_aux_and_fail_closed(void) {
 
     char cmd[1024];
     snprintf(cmd, sizeof(cmd), "rm -rf %s %s %s", dir_v7, dir_v8, dir_req);
-    (void)system(cmd);
+    if (system(cmd) != 0) {}
     printf("[PASS] v0.8 KV_PROFILE (bytes 184..199, 56B free zeroed), AUX_BLOB, v0.7 compat & fail-closed\n");
 }
 
@@ -437,7 +437,7 @@ static void test_sioq_kv_cache_and_arc(void) {
     free(payload);
     char cmd[512];
     snprintf(cmd, sizeof(cmd), "rm -rf %s", dir_kv);
-    (void)system(cmd);
+    if (system(cmd) != 0) {}
     printf("[PASS] .sioq-kv (4KiB hdr, 0600, 5-key mismatch refusal, 256KiB stripe CRC, FP4 side-contig, ARC & disk quota)\n");
 }
 

@@ -535,10 +535,10 @@ static void test_v09_canonical_weights_sha256_and_repack(void) {
     sioq_reader_close(r_canon);
     sioq_reader_close(r_rev);
 
-    char rm_cmd[2048];
+    char rm_cmd[4096];
     snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf %s %s %s %s %s %s %s %s",
              d_canon, d_rev, d_nax, d_sm12x, d_gfx, d_xe2, d_cdna3, d_back);
-    (void)system(rm_cmd);
+    if (system(rm_cmd) != 0) {}
 
     printf("[PASS] v0.9 ABI_CANONICAL + weights_sha256 invariance + 6-ABI lossless repack (incl. CDNA3 FNUZ scrub)\n");
 }
@@ -658,7 +658,7 @@ static void test_v091_nf4_ple_and_scale_overlay(void) {
     const char *ov_path  = "/tmp/sioq_v091_test.sioq-scales";
     char rm_cmd[256];
     snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf %s %s", base_dir, ov_path);
-    (void)system(rm_cmd);
+    if (system(rm_cmd) != 0) {}
 
     const uint32_t rows = 16u, cols = 128u;
     float W[16 * 128];
@@ -857,7 +857,7 @@ static void test_v091_nf4_ple_and_scale_overlay(void) {
 
     sioq_reader_close(r);
     free(ple_blob);
-    (void)system(rm_cmd);
+    if (system(rm_cmd) != 0) {}
 
     printf("[PASS] v0.9.1 nf4_row Host PLE (66 B/row, %.2f dB SQNR) + .sioq-scales Scale-Only Overlay (fail-closed)\n",
            sqnr_db);

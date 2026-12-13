@@ -123,7 +123,7 @@ def pack_distributed_local(
             "--work-dir", str(work_p),
             "--resume",
             "--stage-only",
-            "--only-layers", _format_layer_spec(lks),
+            f"--only-layers={_format_layer_spec(lks)}",
             "--state-bits", str(state_bits),
             "--quiet",
         ]

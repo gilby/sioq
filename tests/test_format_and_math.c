@@ -229,15 +229,22 @@ static void test_container_multishard_roundtrip(void) {
             st = sioq_reader_tensor_views(r, d, &vd, &vs, &va);
             CHECK(st == SIOQ_OK, "tensor_views[%d] failed: %d", i, (int)st);
 
-            /* Strict 16 KiB alignment check on mmap pointers */
-            CHECK(vd != NULL && (((uintptr_t)vd % SIOQ_PAGE_ALIGN) == 0u),
-                  "tensor[%d] data ptr %p not 16KiB aligned", i, vd);
+            /* File offsets must be strictly 16 KiB aligned; mmap pointers are OS-page aligned
+             * (16 KiB on Apple Silicon, 4 KiB on 4 KiB-page Linux). */
+            const size_t os_page = (size_t)sysconf(_SC_PAGESIZE);
+            const size_t ptr_align = (os_page < SIOQ_PAGE_ALIGN) ? os_page : SIOQ_PAGE_ALIGN;
+            CHECK((d->data_offset % SIOQ_PAGE_ALIGN) == 0u,
+                  "tensor[%d] data_offset %llu not 16KiB aligned", i, (unsigned long long)d->data_offset);
+            CHECK(vd != NULL && (((uintptr_t)vd % ptr_align) == 0u),
+                  "tensor[%d] data ptr %p not %zuB page aligned", i, vd, ptr_align);
             CHECK(memcmp(vd, t_data[i], d_lens[i]) == 0,
                   "tensor[%d] data payload mismatch", i);
 
             if (s_lens[i] > 0u) {
-                CHECK(vs != NULL && (((uintptr_t)vs % SIOQ_PAGE_ALIGN) == 0u),
-                      "tensor[%d] scales ptr %p not 16KiB aligned", i, vs);
+                CHECK((d->scale_offset % SIOQ_PAGE_ALIGN) == 0u,
+                      "tensor[%d] scale_offset %llu not 16KiB aligned", i, (unsigned long long)d->scale_offset);
+                CHECK(vs != NULL && (((uintptr_t)vs % ptr_align) == 0u),
+                      "tensor[%d] scales ptr %p not %zuB page aligned", i, vs, ptr_align);
                 CHECK(memcmp(vs, t_scales[i], s_lens[i]) == 0,
                       "tensor[%d] scales payload mismatch", i);
             } else {
@@ -245,8 +252,10 @@ static void test_container_multishard_roundtrip(void) {
             }
 
             if (a_lens[i] > 0u) {
-                CHECK(va != NULL && (((uintptr_t)va % SIOQ_PAGE_ALIGN) == 0u),
-                      "tensor[%d] aux ptr %p not 16KiB aligned", i, va);
+                CHECK((d->aux_offset % SIOQ_PAGE_ALIGN) == 0u,
+                      "tensor[%d] aux_offset %llu not 16KiB aligned", i, (unsigned long long)d->aux_offset);
+                CHECK(va != NULL && (((uintptr_t)va % ptr_align) == 0u),
+                      "tensor[%d] aux ptr %p not %zuB page aligned", i, va, ptr_align);
                 CHECK(memcmp(va, t_aux[i], a_lens[i]) == 0,
                       "tensor[%d] aux payload mismatch", i);
             } else {
@@ -546,7 +555,7 @@ static void test_v6_features_and_v5_compat(void) {
 
     char cmd[640];
     snprintf(cmd, sizeof(cmd), "rm -rf %s %s", dir_v6, dir_v5);
-    (void)system(cmd);
+    if (system(cmd) != 0) {}
     printf("[PASS] SIOQ v0.6 features (pair_major, mixed-expert bank) & v0.5 compat\n");
 }
 
@@ -635,7 +644,7 @@ static void test_v62_companions_and_l0_hot_cluster(void) {
     snprintf(dir_v62, sizeof(dir_v62), "/tmp/sioq_test_v62_%d", (int)getpid());
     char rm_cmd[320];
     snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf %s", dir_v62);
-    (void)system(rm_cmd);
+    if (system(rm_cmd) != 0) {}
 
     sioq_writer_t *w = NULL;
     CHECK(sioq_writer_open(dir_v62, SIOQ_PROFILE_L0_LOSSLESS, 4ULL << 20, &w) == SIOQ_OK,
@@ -769,7 +778,7 @@ static void test_v62_companions_and_l0_hot_cluster(void) {
     }
     sioq_reader_close(r);
 
-    (void)system(rm_cmd);
+    if (system(rm_cmd) != 0) {}
     printf("[PASS] SIOQ v0.6.2 (FP4Head, A8Prefill, source_sha256, N5 lossless L0 hot-clustered bank)\n");
 }
 
@@ -805,7 +814,7 @@ static void test_wide_fwht_weights_sha_and_unassigned_ids(void) {
     {
         const char *dir_tgt = "/tmp/sioq_test_wide_target";
         const char *dir_drf = "/tmp/sioq_test_wide_drafter";
-        (void)system("rm -rf /tmp/sioq_test_wide_target /tmp/sioq_test_wide_drafter");
+        if (system("rm -rf /tmp/sioq_test_wide_target /tmp/sioq_test_wide_drafter") != 0) {}
 
         uint8_t src_sha[32], w_sha[32];
         for (uint32_t i = 0u; i < 32u; ++i) {
@@ -902,7 +911,7 @@ static void test_wide_fwht_weights_sha_and_unassigned_ids(void) {
         CHECK(sioq_reader_verify_all(rt) == SIOQ_OK && sioq_reader_verify_all(rd) == SIOQ_OK, "wide verify_all");
         sioq_reader_close(rd);
         sioq_reader_close(rt);
-        (void)system("rm -rf /tmp/sioq_test_wide_target /tmp/sioq_test_wide_drafter");
+        if (system("rm -rf /tmp/sioq_test_wide_target /tmp/sioq_test_wide_drafter") != 0) {}
     }
 
     printf("[PASS] Wide FWHT-4096, weights_sha256/drafter pairing, and fail-closed unassigned wire IDs\n");
@@ -1031,7 +1040,7 @@ static void test_v70_cross_silicon_abi_and_tiers(void) {
 
     char cmd[640];
     snprintf(cmd, sizeof(cmd), "rm -rf %s %s", dir_sm12x, dir_gfx);
-    (void)system(cmd);
+    if (system(cmd) != 0) {}
     printf("[PASS] SIOQ v0.7.0 (sioq_abi_default_align, sm12x/gfx115x 4KiB zero-copy, FP6_E2M3, AFFINE_Q4/Q6_G64)\n");
 }
 

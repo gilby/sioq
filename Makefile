@@ -1,5 +1,9 @@
-CC       := clang
 UNAME_S  := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+  CC ?= clang
+else
+  CC ?= cc
+endif
 
 CFLAGS      := -O3 -std=c11 -Wall -Wextra -Werror -Iinclude -fPIC
 CFLAGS_TEST := -O2 -g -std=c11 -Wall -Wextra -Werror -Iinclude -fsanitize=address,undefined -fno-omit-frame-pointer
@@ -13,6 +17,8 @@ ifeq ($(UNAME_S),Darwin)
   SHLIB_FLAGS  := -shared
   PLATFORM_ALL := gpu-host gpu-enc
 else
+  CFLAGS       += -D_POSIX_C_SOURCE=200809L
+  CFLAGS_TEST  += -D_POSIX_C_SOURCE=200809L
   LDFLAGS      := -lm
   LDFLAGS_TEST := -fsanitize=address,undefined -lm
   SHLIB_EXT    := so

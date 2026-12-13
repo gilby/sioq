@@ -1,5 +1,10 @@
+#if defined(__APPLE__) && !defined(SIOQ_NO_ACCELERATE)
+#define SIOQ_USE_ACCELERATE 1
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
+#else
+#define SIOQ_USE_ACCELERATE 0
+#endif
 
 #include "sioq_trellis.h"
 #include "sioq_math.h"
@@ -7,6 +12,78 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if !SIOQ_USE_ACCELERATE
+/* Portable pure-C BLAS/LAPACK fallbacks for non-Apple platforms (Linux/BSD/Windows). */
+static void sioq_dsyrk_ut(uint32_t n, uint32_t k,
+                          const double *A, uint32_t lda,
+                          double *C, uint32_t ldc) {
+    for (uint32_t p = 0; p < k; p++) {
+        const double *ap = A + (size_t)p * lda;
+        for (uint32_t i = 0; i < n; i++) {
+            const double api = ap[i];
+            double *ci = C + (size_t)i * ldc;
+            for (uint32_t j = i; j < n; j++) {
+                ci[j] += api * ap[j];
+            }
+        }
+    }
+}
+
+static void sioq_dgemm_nn(uint32_t m, uint32_t n, uint32_t k,
+                          const double *A, uint32_t lda,
+                          const double *B, uint32_t ldb,
+                          double *C, uint32_t ldc) {
+    for (uint32_t i = 0; i < m; i++) {
+        double *ci = C + (size_t)i * ldc;
+        memset(ci, 0, (size_t)n * sizeof(double));
+        const double *ai = A + (size_t)i * lda;
+        for (uint32_t p = 0; p < k; p++) {
+            const double aip = ai[p];
+            const double *bp = B + (size_t)p * ldb;
+            for (uint32_t j = 0; j < n; j++) {
+                ci[j] += aip * bp[j];
+            }
+        }
+    }
+}
+
+static int sioq_dpotrf_lower(uint32_t n, double *L, uint32_t ldl) {
+    for (uint32_t i = 0; i < n; i++) {
+        double *li = L + (size_t)i * ldl;
+        for (uint32_t j = 0; j <= i; j++) {
+            const double *lj = L + (size_t)j * ldl;
+            double sum = li[j];
+            for (uint32_t p = 0; p < j; p++) {
+                sum -= li[p] * lj[p];
+            }
+            if (i == j) {
+                if (!(sum > 0.0)) return (int)(i + 1u);
+                li[i] = sqrt(sum);
+            } else {
+                li[j] = sum / lj[j];
+            }
+        }
+    }
+    return 0;
+}
+
+static void sioq_dtrsm_right_lower(uint32_t m, uint32_t n,
+                                   const double *L, uint32_t ldl,
+                                   double *B, uint32_t ldb) {
+    for (uint32_t r = 0; r < m; r++) {
+        double *br = B + (size_t)r * ldb;
+        for (int ji = (int)n - 1; ji >= 0; ji--) {
+            const uint32_t j = (uint32_t)ji;
+            double sum = br[j];
+            for (uint32_t p = j + 1u; p < n; p++) {
+                sum -= br[p] * L[(size_t)p * ldl + j];
+            }
+            br[j] = sum / L[(size_t)j * ldl + j];
+        }
+    }
+}
+#endif
 
 /* =========================================================================
  * SIOQ v5 Router-Weighted Hessian Accumulation & Block-LDL^T Quantization
@@ -104,10 +181,14 @@ sioq_status_t sioq_hessian_accumulate(const float *X,
                 dst[c] = w * (double)src[c];
             }
         }
+#if SIOQ_USE_ACCELERATE
         cblas_dsyrk(CblasRowMajor, CblasUpper, CblasTrans,
                     (int)cols, (int)cb,
                     1.0, Xd, (int)cols,
                     1.0, H_inout, (int)cols);
+#else
+        sioq_dsyrk_ut(cols, cb, Xd, cols, H_inout, cols);
+#endif
     }
 
     /* Symmetrize lower triangle from upper triangle */
@@ -261,11 +342,15 @@ static uint16_t choose_block_tile_scale_f16(const float *block_rows,
 static double trace_AHA(const double *A, const double *H,
                         uint32_t rows, uint32_t cols,
                         double *scratch_rows_x_cols) {
+#if SIOQ_USE_ACCELERATE
     cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
                 (int)rows, (int)cols, (int)cols,
                 1.0, A, (int)cols,
                 H, (int)cols,
                 0.0, scratch_rows_x_cols, (int)cols);
+#else
+    sioq_dgemm_nn(rows, cols, cols, A, cols, H, cols, scratch_rows_x_cols, cols);
+#endif
     double tr = 0.0;
     const size_t n = (size_t)rows * cols;
     for (size_t i = 0; i < n; i++) {
@@ -397,14 +482,20 @@ sioq_status_t sioq_hessian_quantize_matrix(const float *W,
     if (has_hessian) {
         double damp = damp_ratio * mean_diag;
         if (damp < 1e-12) damp = 1e-12;
-        __LAPACK_int n_lap = (__LAPACK_int)cols;
-        __LAPACK_int info = -1;
+        int info = -1;
         for (int attempt = 0; attempt < 10; attempt++) {
             memcpy(L, H_rot_orig, (size_t)cols * cols * sizeof(double));
             for (uint32_t i = 0; i < cols; i++) {
                 L[(size_t)i * cols + i] += damp;
             }
-            dpotrf_("U", &n_lap, L, &n_lap, &info);
+#if SIOQ_USE_ACCELERATE
+            __LAPACK_int n_lap = (__LAPACK_int)cols;
+            __LAPACK_int info_lap = -1;
+            dpotrf_("U", &n_lap, L, &n_lap, &info_lap);
+            info = (int)info_lap;
+#else
+            info = sioq_dpotrf_lower(cols, L, cols);
+#endif
             if (info == 0) break;
             damp *= 4.0;
         }
@@ -441,6 +532,7 @@ sioq_status_t sioq_hessian_quantize_matrix(const float *W,
             const uint32_t next_col = (tc + 1u) * 128u;
             const uint32_t rem_cols = cols - next_col;
 
+#if SIOQ_USE_ACCELERATE
             cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
                         (int)rows, 128, (int)rem_cols,
                         1.0, E_rot + next_col, (int)cols,
@@ -451,6 +543,16 @@ sioq_status_t sioq_hessian_quantize_matrix(const float *W,
                         (int)rows, 128, 1.0,
                         L + (size_t)(tc * 128u) * cols + (size_t)tc * 128u, (int)cols,
                         R_block, 128);
+#else
+            sioq_dgemm_nn(rows, 128u, rem_cols,
+                          E_rot + next_col, cols,
+                          L + (size_t)next_col * cols + (size_t)tc * 128u, cols,
+                          R_block, 128u);
+
+            sioq_dtrsm_right_lower(rows, 128u,
+                                   L + (size_t)(tc * 128u) * cols + (size_t)tc * 128u, cols,
+                                   R_block, 128u);
+#endif
 
             for (uint32_t r = 0; r < rows; r++) {
                 const float *w_src = W_rot + (size_t)r * cols + (size_t)tc * 128u;

@@ -479,7 +479,18 @@ static void test_tans_engram_fp8_and_bench(void) {
     printf("[PASS] tANS 48-row (12 KiB) Engram decode latency over %u iters: "
            "median=%.2f us, p95=%.2f us, p99=%.2f us (%.2f GB/s)\n",
            ITERS, p50_us, p95_us, p99_us, bw_gbs);
-    assert(p50_us < 50.0);
+#if defined(__SANITIZE_ADDRESS__)
+    const double p50_limit_us = 250.0;
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+    const double p50_limit_us = 250.0;
+#  else
+    const double p50_limit_us = 50.0;
+#  endif
+#else
+    const double p50_limit_us = 50.0;
+#endif
+    assert(p50_us < p50_limit_us);
 
     sioq_tans_free(&tbl);
     free(rows);
