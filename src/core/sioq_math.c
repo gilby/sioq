@@ -194,17 +194,12 @@ float sioq_f16_to_f32(uint16_t bits) {
 }
 
 /* Procedural 16-bit codebook evaluator:
- *   - SIOQ_CB_POP25       : Universal direct-INT8 25-level popcount(mix16(s) >> 8) - 12 in {-12..+12}
- *   - SIOQ_CB_EXL3_HASH16 : 1-multiply half2 sum procedural 16-bit Gaussian codebook (published pack compat) */
+ *   - SIOQ_CB_POP25 : Universal direct-INT8 25-level popcount(mix16(s) >> 8) - 12 in {-12..+12} */
 float sioq_codebook_eval(uint16_t state16, sioq_codebook_t cb) {
     if (cb == SIOQ_CB_POP25) {
         return (float)sioq_pop25_eval_i8(state16);
     }
-    uint32_t x = (uint32_t)state16 * 0xCBAC1FEDu;
-    x = (x & 0x8FFF8FFFu) ^ 0x3B603B60u;
-    float h0 = sioq_f16_to_f32((uint16_t)(x & 0xFFFFu));
-    float h1 = sioq_f16_to_f32((uint16_t)(x >> 16));
-    return sioq_f16_to_f32(sioq_f32_to_f16(h0 + h1));
+    return 0.0f;
 }
 
 void sioq_codebook_fill_lut16(sioq_codebook_t cb, float *lut_65536) {

@@ -840,7 +840,7 @@ def plan_configuration(
             )
             est_prefill_speedup = 1.48  # Streamed 16K-32K PF_PASS_SIZE + reg-loaded MXFP4 + CED_LAZY
         elif profile == "mixed_3tier_v6":
-            # SIOQ v0.6 256 GiB Winner (proven +2.55 dB over uniform EXL3 2.90b on 1.34M-tok histogram):
+            # SIOQ v0.6 256 GiB Winner (+2.55 dB over uniform 2.90b trellis on 1.34M-tok histogram):
             # 15% untouched MXFP4 hot + 25% 3.00b warm + 60% 2.50b cold = 2.889 bpw avg (3.846 bpw active!)
             engram_ram_gib = 0.0
             engram_nvme_gib = eng_total
@@ -859,7 +859,7 @@ def plan_configuration(
             avg_expert_bpw = backbone_bpw
             kv_ref_gib = csa2_kv_gib(1_048_576, num_seats=16, include_overhead=False)
             kv_note = (
-                f"SIOQ v0.6 3-tier histogram (15% MXFP4 + 25% 3.00b + 60% 2.50b = 3.846 active bpw, +2.55 dB vs EXL3); "
+                f"SIOQ v0.6 3-tier histogram (15% MXFP4 + 25% 3.00b + 60% 2.50b = 3.846 active bpw, +2.55 dB vs uniform trellis); "
                 f"1M CSA2 KV={kv_ref_gib:.2f} GiB + lossless NVMe Engram (MADV_WILLNEED)"
             )
             est_prefill_speedup = 1.38

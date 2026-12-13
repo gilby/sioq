@@ -73,23 +73,11 @@ struct SioqGemmParams {
 constant uint SIOQ_TM [[function_constant(0)]];
 
 // ============================================================================
-// 1. Procedural 16-bit Hash -> FP16 Codebook (4-op, 1-multiply half2 sum)
-//    Matches src/core/sioq_math.c:sioq_codebook_eval() bit-for-bit!
+// 1. Universal 25-level POP25 popcount24 binomial codebook (SIOQ_CB_POP25 = 8)
+//    Matches sioq_math.h:sioq_pop25_eval_i8() bit-for-bit!
+//    Decodes directly to signed int8 in {-12..+12} (RMS = sqrt(6)).
 // ============================================================================
 
-inline half sioq_hash16_to_half(ushort state16) {
-    uint x = uint(state16) * 0xCBAC1FEDu;
-    x = (x & 0x8FFF8FFFu) ^ 0x3B603B60u;
-    const half2 h = as_type<half2>(x);
-    return h.x + h.y;
-}
-
-inline half2 sioq_hash16_to_half2(ushort s0, ushort s1) {
-    return half2(sioq_hash16_to_half(s0), sioq_hash16_to_half(s1));
-}
-
-// SIOQ v0.9 Universal 25-level POP25 popcount24 binomial codebook (matches sioq_math.h:sioq_pop25_eval_i8)
-// Decodes directly to signed int8 in {-12..+12} (RMS = sqrt(6)).
 inline char sioq_pop25_eval_i8(ushort state16) {
     uint m = (uint(state16) * 0xCBAC1FEDu + 0x9E3779B9u) >> 8u;
     return char(int(popcount(m)) - 12);

@@ -85,9 +85,9 @@ static double eval_rate_snr(sioq_rate_q4_t rate_q4, uint16_t state_bits,
         .scale_override = 0.0f
     };
 
-    /* Pick best scale among a small grid on the first 4 vectors for clean evaluation */
-    static const float scale_grid[5] = { 0.92f, 0.98f, 1.04f, 1.10f, 1.18f };
-    float best_scale = 1.0f;
+    /* Pick best scale among a small grid on the first 4 vectors for POP25 (RMS=sqrt(6)) */
+    static const float scale_grid[6] = { 0.30f, 0.35f, 0.40f, 0.44f, 0.48f, 0.52f };
+    float best_scale = 0.42f;
     double best_probe_err = 1e300;
     uint32_t words[20];
     float dec[128], dec2[128];
@@ -95,9 +95,8 @@ static double eval_rate_snr(sioq_rate_q4_t rate_q4, uint16_t state_bits,
     sioq_trellis_cfg_t probe_cfg = cfg;
     probe_cfg.open_chain = true;
 
-    const float cb_scale_adj = (cb == SIOQ_CB_POP25) ? 0.50f : 1.0f;
-    for (int si = 0; si < 5; si++) {
-        float sc = scale_grid[si] * cb_scale_adj;
+    for (int si = 0; si < 6; si++) {
+        float sc = scale_grid[si];
         double perr = 0.0;
         uint32_t np = (n_vecs < 4u) ? n_vecs : 4u;
         for (uint32_t v = 0; v < np; v++) {
@@ -163,8 +162,8 @@ static void test_all_rates_and_topologies(void) {
         vecs[i] = rng_normal(&rng);
     }
 
-    sioq_codebook_fill_lut12(SIOQ_CB_EXL3_HASH16, lut12);
-    sioq_codebook_fill_lut16(SIOQ_CB_EXL3_HASH16, lut16);
+    sioq_codebook_fill_lut12(SIOQ_CB_POP25, lut12);
+    sioq_codebook_fill_lut16(SIOQ_CB_POP25, lut16);
 
     double snr12_open[11], snr12_ring[11], snr16_open[11], snr16_ring[11];
     double mse16_ring[11];
@@ -176,24 +175,25 @@ static void test_all_rates_and_topologies(void) {
         double m = 0.0;
         /* Use 8 vecs for 16-bit 5.00 bpw (k=5, 32 branches x 65536 states) to keep ASan runtime fast */
         uint32_t nv16 = (ALL_RATES[i] == SIOQ_RATE_500) ? 8u : n_vecs;
-        snr12_open[i] = eval_rate_snr(ALL_RATES[i], 12u, true,  SIOQ_CB_EXL3_HASH16, lut12, vecs, n_vecs, &m);
-        snr12_ring[i] = eval_rate_snr(ALL_RATES[i], 12u, false, SIOQ_CB_EXL3_HASH16, lut12, vecs, n_vecs, &m);
-        snr16_open[i] = eval_rate_snr(ALL_RATES[i], 16u, true,  SIOQ_CB_EXL3_HASH16, lut16, vecs, nv16, &m);
-        snr16_ring[i] = eval_rate_snr(ALL_RATES[i], 16u, false, SIOQ_CB_EXL3_HASH16, lut16, vecs, nv16, &mse16_ring[i]);
+        snr12_open[i] = eval_rate_snr(ALL_RATES[i], 12u, true,  SIOQ_CB_POP25, lut12, vecs, n_vecs, &m);
+        snr12_ring[i] = eval_rate_snr(ALL_RATES[i], 12u, false, SIOQ_CB_POP25, lut12, vecs, n_vecs, &m);
+        snr16_open[i] = eval_rate_snr(ALL_RATES[i], 16u, true,  SIOQ_CB_POP25, lut16, vecs, nv16, &m);
+        snr16_ring[i] = eval_rate_snr(ALL_RATES[i], 16u, false, SIOQ_CB_POP25, lut16, vecs, nv16, &mse16_ring[i]);
         printf("  %.2f b | %6.2f dB | %6.2f dB | %6.2f dB | %6.2f dB | %+6.3f dB\n",
                ALL_BPW[i], snr12_open[i], snr12_ring[i], snr16_open[i], snr16_ring[i],
                snr16_ring[i] - snr16_open[i]);
     }
     printf("  Elapsed for all 44 configs: %.2f s\n", wall_sec() - t0);
 
-    /* Assert 16-bit ring128 SNR benchmarks across full 1.50..5.00 bpw range */
-    CHECK(snr16_ring[0]  >=  7.5, "16b ring128 @ 1.50b SNR %.2f < 7.5 dB",  snr16_ring[0]);
+    /* Assert 16-bit ring128 POP25 SNR benchmarks across 1.50..5.00 bpw range
+     * (POP25 has 25 discrete integer levels [-12..+12], saturating ~21 dB at 4-5 bpw). */
+    CHECK(snr16_ring[0]  >=  8.0, "16b ring128 @ 1.50b SNR %.2f < 8.0 dB",  snr16_ring[0]);
     CHECK(snr16_ring[2]  >= 11.2, "16b ring128 @ 2.00b SNR %.2f < 11.2 dB", snr16_ring[2]);
-    CHECK(snr16_ring[6]  >= 17.1, "16b ring128 @ 3.00b SNR %.2f < 17.1 dB", snr16_ring[6]);
-    CHECK(snr16_ring[9]  >= 22.9, "16b ring128 @ 4.00b SNR %.2f < 22.9 dB", snr16_ring[9]);
-    CHECK(snr16_ring[10] >= 27.5, "16b ring128 @ 5.00b SNR %.2f < 27.5 dB", snr16_ring[10]);
+    CHECK(snr16_ring[6]  >= 17.0, "16b ring128 @ 3.00b SNR %.2f < 17.0 dB", snr16_ring[6]);
+    CHECK(snr16_ring[9]  >= 19.5, "16b ring128 @ 4.00b SNR %.2f < 19.5 dB", snr16_ring[9]);
+    CHECK(snr16_ring[10] >= 20.5, "16b ring128 @ 5.00b SNR %.2f < 20.5 dB", snr16_ring[10]);
 
-    /* Verify strict monotonicity with rate */
+    /* Verify strict monotonicity across all 11 rates */
     for (int i = 1; i < 11; i++) {
         CHECK(snr12_ring[i] > snr12_ring[i - 1], "12b ring not monotonic at idx %d", i);
         CHECK(snr16_ring[i] > snr16_ring[i - 1], "16b ring not monotonic at idx %d", i);
@@ -210,13 +210,7 @@ static void test_all_rates_and_topologies(void) {
            snr16_ring[4], group_mix_snr_250, gain_250);
     CHECK(gain_250 > 0.30, "Intra-chain 2.50b gain %.2f dB <= 0.30 dB", gain_250);
 
-    /* Quick sanity test of POP25 codebook */
-    sioq_codebook_fill_lut12(SIOQ_CB_POP25, lut12);
-    double m_pop25 = 0.0;
-    double snr_pop25 = eval_rate_snr(SIOQ_RATE_300, 12u, false, SIOQ_CB_POP25,
-                                     lut12, vecs, 16u, &m_pop25);
-    printf("  POP25 12b ring128 @ 3.00b SNR: %.2f dB\n", snr_pop25);
-    CHECK(snr_pop25 >= 15.5, "POP25 12b @ 3.00b SNR %.2f < 15.5 dB", snr_pop25);
+    /* Quick sanity check removed: full sweep above runs on POP25 */
 
     free(vecs);
     free(lut12);
@@ -273,7 +267,7 @@ static void test_heavy_tailed_matrix_roundtrip(void) {
     sioq_trellis_cfg_t cfg = {
         .rate_q4        = SIOQ_RATE_300,
         .state_bits     = 16u,
-        .codebook       = SIOQ_CB_EXL3_HASH16,
+        .codebook       = SIOQ_CB_POP25,
         .open_chain     = false,
         .max_closures   = 3u,
         .scale_override = 0.0f
@@ -341,7 +335,7 @@ static void test_heavy_tailed_matrix_roundtrip(void) {
     /* Matrix encode/decode at boundary v0.6 rates: 1.50b (k=1), 1.75b (k=1), and 5.00b (k=5, 20 words) */
     {
         const sioq_rate_q4_t boundary_rates[3] = { SIOQ_RATE_150, SIOQ_RATE_175, SIOQ_RATE_500 };
-        const double min_snrs[3] = { 6.5, 8.0, 25.0 };
+        const double min_snrs[3] = { 7.0, 8.5, 19.0 };
         uint8_t *b_striped = (uint8_t *)malloc(4u * 20u * 128u);
         uint16_t b_scales[1];
         float *b_hat = (float *)malloc(128u * 128u * sizeof(float));
@@ -349,7 +343,7 @@ static void test_heavy_tailed_matrix_roundtrip(void) {
         for (int bi = 0; bi < 3; bi++) {
             sioq_trellis_cfg_t bcfg = {
                 .rate_q4 = boundary_rates[bi], .state_bits = 12u,
-                .codebook = SIOQ_CB_EXL3_HASH16, .open_chain = false,
+                .codebook = SIOQ_CB_POP25, .open_chain = false,
                 .max_closures = 3u, .scale_override = 0.0f
             };
             sioq_trellis_stats_t bstats;
@@ -483,7 +477,7 @@ static void test_router_weighted_hessian_ldl(void) {
     sioq_trellis_cfg_t tcfg12 = {
         .rate_q4        = SIOQ_RATE_250,
         .state_bits     = 12u,
-        .codebook       = SIOQ_CB_EXL3_HASH16,
+        .codebook       = SIOQ_CB_POP25,
         .open_chain     = false,
         .max_closures   = 3u,
         .scale_override = 0.0f
@@ -522,7 +516,7 @@ static void test_router_weighted_hessian_ldl(void) {
     sioq_trellis_cfg_t tcfg16 = {
         .rate_q4        = SIOQ_RATE_300,
         .state_bits     = 16u,
-        .codebook       = SIOQ_CB_EXL3_HASH16,
+        .codebook       = SIOQ_CB_POP25,
         .open_chain     = false,
         .max_closures   = 3u,
         .scale_override = 0.0f
@@ -554,7 +548,7 @@ static void test_router_weighted_hessian_ldl(void) {
     sioq_trellis_cfg_t tcfg_open = {
         .rate_q4        = SIOQ_RATE_200,
         .state_bits     = 12u,
-        .codebook       = SIOQ_CB_EXL3_HASH16,
+        .codebook       = SIOQ_CB_POP25,
         .open_chain     = true,
         .max_closures   = 0u,
         .scale_override = 0.0f
@@ -580,7 +574,7 @@ static void test_router_weighted_hessian_ldl(void) {
     {
         sioq_trellis_cfg_t tcfg500 = {
             .rate_q4 = SIOQ_RATE_500, .state_bits = 12u,
-            .codebook = SIOQ_CB_EXL3_HASH16, .open_chain = false,
+            .codebook = SIOQ_CB_POP25, .open_chain = false,
             .max_closures = 3u, .scale_override = 0.0f
         };
         sioq_hessian_stats_t hstats500;
@@ -590,7 +584,7 @@ static void test_router_weighted_hessian_ldl(void) {
         CHECK(sioq_trellis_decode_matrix(striped, scales, NULL, 128u, 128u, &tcfg500,
                                          seed_l, seed_r, W_hat) == SIOQ_OK,
               "decode_matrix after hessian 5.00b failed");
-        CHECK(hstats500.unweighted_snr_db >= 24.0, "hessian 5.00b SNR %.2f < 24.0 dB", hstats500.unweighted_snr_db);
+        CHECK(hstats500.unweighted_snr_db >= 19.0, "hessian 5.00b SNR %.2f < 19.0 dB", hstats500.unweighted_snr_db);
     }
 
     free(W); free(W_hat); free(X); free(router); free(B_fac);
@@ -601,7 +595,7 @@ static void test_router_weighted_hessian_ldl(void) {
 static void test_edge_cases(void) {
     printf("[5/5] Testing edge cases (zero weights, outliers, NaN router_w, invalid args)...\n");
     float lut12[4096];
-    sioq_codebook_fill_lut12(SIOQ_CB_EXL3_HASH16, lut12);
+    sioq_codebook_fill_lut12(SIOQ_CB_POP25, lut12);
 
     float zeros[128];
     memset(zeros, 0, sizeof(zeros));
@@ -613,7 +607,7 @@ static void test_edge_cases(void) {
     sioq_trellis_cfg_t cfg = {
         .rate_q4        = SIOQ_RATE_200,
         .state_bits     = 12u,
-        .codebook       = SIOQ_CB_EXL3_HASH16,
+        .codebook       = SIOQ_CB_POP25,
         .open_chain     = false,
         .max_closures   = 3u,
         .scale_override = 0.0f

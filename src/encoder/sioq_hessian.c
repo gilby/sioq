@@ -294,6 +294,9 @@ sioq_status_t sioq_hessian_quantize_matrix(const float *W,
     if (!hessian_rate_valid(tcfg->rate_q4) || (tcfg->state_bits != 12u && tcfg->state_bits != 16u)) {
         return SIOQ_ERR_INVALID_ARG;
     }
+    if (tcfg->codebook != SIOQ_CB_POP25) {
+        return SIOQ_ERR_UNSUPPORTED;
+    }
     if (tcfg->open_chain && !out_open_seeds) {
         return SIOQ_ERR_INVALID_ARG;
     }

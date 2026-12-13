@@ -29,7 +29,7 @@ extern "C" {
 typedef struct {
     sioq_rate_q4_t  rate_q4;       /* SIOQ_RATE_200 .. SIOQ_RATE_400 */
     uint16_t        state_bits;    /* 12 or 16 */
-    sioq_codebook_t codebook;      /* SIOQ_CB_EXL3_HASH16 or SIOQ_CB_POP25 */
+    sioq_codebook_t codebook;      /* SIOQ_CB_POP25 */
     bool            open_chain;    /* false = closed ring128; true = 1-pass open chain */
     uint32_t        max_closures;  /* max pinned closure iterations for ring128 (default 3) */
     float           scale_override;/* 0.0f = auto-tune optimal scale via RMS/grid search */

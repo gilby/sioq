@@ -709,12 +709,12 @@ static bool run_parity_suite(id<MTLDevice> dev,
         const uint32_t rq4 = SIOQ_RATE_300;   // 12 words/lane
 
         float *lut16 = (float *)malloc(65536u * sizeof(float));
-        sioq_codebook_fill_lut16(SIOQ_CB_EXL3_HASH16, lut16);
+        sioq_codebook_fill_lut16(SIOQ_CB_POP25, lut16);
 
         sioq_trellis_cfg_t tcfg = {0};
         tcfg.rate_q4    = SIOQ_RATE_300;
         tcfg.state_bits = 16u;
-        tcfg.codebook   = SIOQ_CB_EXL3_HASH16;
+        tcfg.codebook   = SIOQ_CB_POP25;
         tcfg.open_chain = false;
 
         uint16_t *A_h = (uint16_t *)malloc((size_t)M * K * sizeof(uint16_t));
@@ -847,12 +847,12 @@ static bool run_parity_suite(id<MTLDevice> dev,
         const uint32_t rq4 = SIOQ_RATE_300;
 
         float *lut16 = (float *)malloc(65536u * sizeof(float));
-        sioq_codebook_fill_lut16(SIOQ_CB_EXL3_HASH16, lut16);
+        sioq_codebook_fill_lut16(SIOQ_CB_POP25, lut16);
 
         sioq_trellis_cfg_t tcfg = {0};
         tcfg.rate_q4    = SIOQ_RATE_300;
         tcfg.state_bits = SIOQ_STATE_BITS_DEFAULT_V61;
-        tcfg.codebook   = SIOQ_CB_EXL3_HASH16;
+        tcfg.codebook   = SIOQ_CB_POP25;
         tcfg.open_chain = false;
 
         uint16_t *A_h = (uint16_t *)malloc((size_t)M * K * sizeof(uint16_t));
@@ -1963,7 +1963,7 @@ static void run_bench_gates(id<MTLDevice> dev,
             float *W_in = (float *)malloc((size_t)num_vecs * 128u * sizeof(float));
             float *scales = (float *)malloc(num_vecs * sizeof(float));
             for (uint32_t v = 0; v < num_vecs; ++v) {
-                scales[v] = 0.80f;
+                scales[v] = 0.40f;
                 for (uint32_t t = 0; t < 128u; ++t) {
                     W_in[(size_t)v * 128u + t] = rng_float_unit() * 1.4f;
                 }
@@ -1975,7 +1975,7 @@ static void run_bench_gates(id<MTLDevice> dev,
             id<MTLBuffer> bufBp  = [dev newBufferWithLength:(size_t)num_vecs * 128u * 1024u options:MTLResourceStorageModePrivate];
 
             float *lut12 = (float *)malloc(4096u * sizeof(float));
-            sioq_codebook_fill_lut12(SIOQ_CB_EXL3_HASH16, lut12);
+            sioq_codebook_fill_lut12(SIOQ_CB_POP25, lut12);
 
             const struct { uint32_t rq4; uint32_t open; const char *label; } cases[] = {
                 { 8u, 0u, "2.00b ring128 (2-pass)" },
@@ -1985,7 +1985,7 @@ static void run_bench_gates(id<MTLDevice> dev,
             };
             printf("# config\tmed_ms\tM_steps_per_s\tGPU_SNR_dB\tGLM_304B_min\n");
             for (size_t ci = 0; ci < 4; ++ci) {
-                HostViterbiEncParams vp = {num_vecs, cases[ci].rq4, cases[ci].open, 0u};
+                HostViterbiEncParams vp = {num_vecs, cases[ci].rq4, cases[ci].open, (uint32_t)SIOQ_CB_POP25};
                 double med = 0, best = 0, worst = 0;
                 if (time_gpu_kernel(queue, runs, 1, ^(id<MTLComputeCommandEncoder> enc) {
                     [enc setComputePipelineState:psoVit];
@@ -2004,7 +2004,7 @@ static void run_bench_gates(id<MTLDevice> dev,
                     sioq_trellis_cfg_t tcfg = {0};
                     tcfg.rate_q4 = (sioq_rate_q4_t)cases[ci].rq4;
                     tcfg.state_bits = 12u;
-                    tcfg.codebook = SIOQ_CB_EXL3_HASH16;
+                    tcfg.codebook = SIOQ_CB_POP25;
                     tcfg.open_chain = (cases[ci].open != 0u);
                     double sig = 0.0, err = 0.0;
                     float dec[128];
@@ -2260,7 +2260,7 @@ static bool validate_offline_assets_and_math(NSString *metalDir) {
     for (uint32_t l = 0; l < 32u; ++l) {
         if (sioq_lane_remap_m1_m4(sioq_lane_remap_m1_m4(l)) != l) remap_inv_ok = 0u;
     }
-    float cb0 = sioq_codebook_eval(0x1234u, SIOQ_CB_EXL3_HASH16);
+    float cb0 = sioq_codebook_eval(0x1234u, SIOQ_CB_POP25);
     int8_t pop25_v = sioq_pop25_eval_i8(0x1234u);
     printf("  [OK] ABI sizes: SioqGemmParams=%zuB, SioqMoeJob=%zuB, SioqAttnParams=%zuB\n",
            sizeof(HostGemmParams), sizeof(sioq_moe_job_t), sizeof(HostAttnParams));

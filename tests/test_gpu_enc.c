@@ -236,15 +236,14 @@ int main(int argc, char **argv) {
             double min_snr;
             const char *label;
         } cases[] = {
-            {  8u, 0, 0u, 11.0, "2.00b ring128 (EXL3) " },
-            { 10u, 0, 0u, 14.0, "2.50b ring128 (EXL3) " },
-            { 12u, 0, 0u, 17.0, "3.00b ring128 (EXL3) " },
-            { 12u, 1, 0u, 17.0, "3.00b open_seg (EXL3)" },
-            { 13u, 0, 0u, 18.2, "3.25b ring128 (EXL3) " },
-            { 14u, 0, 0u, 19.7, "3.50b ring128 (EXL3) " },
-            { 16u, 0, 0u, 22.0, "4.00b ring128 (EXL3) " },
-            { 16u, 1, 0u, 22.0, "4.00b open_seg (EXL3)" },
-            { 12u, 0, 1u, 16.5, "3.00b ring128 (E4M3) " },
+            {  8u, 0, (uint32_t)SIOQ_CB_POP25, 10.5, "2.00b ring128 (POP25) " },
+            { 10u, 0, (uint32_t)SIOQ_CB_POP25, 13.5, "2.50b ring128 (POP25) " },
+            { 12u, 0, (uint32_t)SIOQ_CB_POP25, 16.0, "3.00b ring128 (POP25) " },
+            { 12u, 1, (uint32_t)SIOQ_CB_POP25, 16.0, "3.00b open_seg (POP25)" },
+            { 13u, 0, (uint32_t)SIOQ_CB_POP25, 16.8, "3.25b ring128 (POP25) " },
+            { 14u, 0, (uint32_t)SIOQ_CB_POP25, 17.5, "3.50b ring128 (POP25) " },
+            { 16u, 0, (uint32_t)SIOQ_CB_POP25, 18.5, "4.00b ring128 (POP25) " },
+            { 16u, 1, (uint32_t)SIOQ_CB_POP25, 18.5, "4.00b open_seg (POP25)" },
         };
 
         const uint32_t n_tiles = (R / 128u) * (K / 128u);
@@ -312,16 +311,16 @@ int main(int argc, char **argv) {
         uint16_t *cpu_sc = (uint16_t *)malloc(n_tiles * sizeof(uint16_t));
 
         float gpu_snr = 0.0f;
-        CHECK(sioq_gpu_encode_matrix_p1(ctx, W, R, K, 12u, 0, 0u, 0xABCDULL, 0x1234ULL,
+        CHECK(sioq_gpu_encode_matrix_p1(ctx, W, R, K, 12u, 0, (uint32_t)SIOQ_CB_POP25, 0xABCDULL, 0x1234ULL,
                                         gpu_st, gpu_sc, NULL, &gpu_snr) == SIOQ_OK,
               "GPU encode failed");
         uint32_t cl = 0, tot = 0;
         double gpu_dec_snr = verify_full_decode_and_closure(
-            W, gpu_st, gpu_sc, NULL, R, K, 12u, 0, 0u, 0xABCDULL, 0x1234ULL, &cl, &tot);
+            W, gpu_st, gpu_sc, NULL, R, K, 12u, 0, (uint32_t)SIOQ_CB_POP25, 0xABCDULL, 0x1234ULL, &cl, &tot);
 
         sioq_trellis_cfg_t cfg = {
             .rate_q4 = SIOQ_RATE_300, .state_bits = 12u,
-            .codebook = SIOQ_CB_EXL3_HASH16, .open_chain = false,
+            .codebook = SIOQ_CB_POP25, .open_chain = false,
             .max_closures = 3u, .scale_override = 0.0f
         };
         sioq_trellis_stats_t cstats;
@@ -329,11 +328,11 @@ int main(int argc, char **argv) {
                                          cpu_st, cpu_sc, NULL, &cstats) == SIOQ_OK,
               "CPU encode failed");
         double cpu_dec_snr = verify_full_decode_and_closure(
-            W, cpu_st, cpu_sc, NULL, R, K, 12u, 0, 0u, 0xABCDULL, 0x1234ULL, &cl, &tot);
+            W, cpu_st, cpu_sc, NULL, R, K, 12u, 0, (uint32_t)SIOQ_CB_POP25, 0xABCDULL, 0x1234ULL, &cl, &tot);
 
         printf("  Heavy-tail raw kurtosis=%.1f | GPU 3.00b=%.2f dB | CPU 3.00b=%.2f dB (delta=%+.2f dB) -> PASS\n",
                kurt, gpu_dec_snr, cpu_dec_snr, gpu_dec_snr - cpu_dec_snr);
-        CHECK(gpu_dec_snr >= 17.0, "Heavy-tail GPU 3.00b SNR %.2f < 17.0 dB", gpu_dec_snr);
+        CHECK(gpu_dec_snr >= 16.0, "Heavy-tail GPU 3.00b SNR %.2f < 16.0 dB", gpu_dec_snr);
         CHECK(fabs(gpu_dec_snr - cpu_dec_snr) < 0.35, "GPU vs CPU parity gap too large");
 
         free(gpu_st); free(gpu_sc); free(cpu_st); free(cpu_sc); free(W);
@@ -356,7 +355,7 @@ int main(int argc, char **argv) {
         uint16_t *sc_slice = (uint16_t *)malloc(n_tiles * sizeof(uint16_t));
 
         float snr_full = 0.0f;
-        CHECK(sioq_gpu_encode_experts_p1(ctx, W, E, N, K, 12u, 0, 0u, 0xDEADULL, 0xBEEFULL,
+        CHECK(sioq_gpu_encode_experts_p1(ctx, W, E, N, K, 12u, 0, (uint32_t)SIOQ_CB_POP25, 0xDEADULL, 0xBEEFULL,
                                          st_full, sc_full, NULL, &snr_full) == SIOQ_OK,
               "experts_p1 failed");
 
@@ -369,7 +368,7 @@ int main(int argc, char **argv) {
             double sg = 0.0, er = 0.0;
             CHECK(sioq_gpu_encode_matrix_p1_slice(
                       ctx, W + (size_t)(s * sl_rows) * K, sl_rows, K, R, s * sl_rows,
-                      12u, 0, 0u, 0xDEADULL, 0xBEEFULL,
+                      12u, 0, (uint32_t)SIOQ_CB_POP25, 0xDEADULL, 0xBEEFULL,
                       st_slice + s * sl_sb, sc_slice + s * sl_tiles, NULL,
                       &sg, &er, NULL) == SIOQ_OK,
                   "slice encode failed");
@@ -411,10 +410,10 @@ int main(int argc, char **argv) {
             double min_snr;
             const char *label;
         } bcases[] = {
-            { 12u, 0, 17.0, "3.00b ring128 (2-pass)" },
-            { 12u, 1, 17.0, "3.00b open_seg (1-pass)" },
-            { 16u, 0, 22.0, "4.00b ring128 (2-pass)" },
-            { 16u, 1, 22.0, "4.00b open_seg (1-pass)" },
+            { 12u, 0, 16.0, "3.00b ring128 (2-pass)" },
+            { 12u, 1, 16.0, "3.00b open_seg (1-pass)" },
+            { 16u, 0, 18.5, "4.00b ring128 (2-pass)" },
+            { 16u, 1, 18.5, "4.00b open_seg (1-pass)" },
         };
 
         printf("  %-24s | %8s | %11s | %7s | %15s | %11s\n",
@@ -425,7 +424,7 @@ int main(int argc, char **argv) {
             float snr_db = 0.0f;
             // Warmup (ensures reusable Metal buffers are allocated)
             CHECK(sioq_gpu_encode_matrix_p1(
-                      ctx, W, R, K, bcases[ci].rate_q4, bcases[ci].open_chain, 0u,
+                      ctx, W, R, K, bcases[ci].rate_q4, bcases[ci].open_chain, (uint32_t)SIOQ_CB_POP25,
                       0x1111ULL, 0x2222ULL, striped, scales,
                       bcases[ci].open_chain ? seeds : NULL, &snr_db) == SIOQ_OK,
                   "warmup failed");
@@ -436,7 +435,7 @@ int main(int argc, char **argv) {
             for (int r = 0; r < reps; ++r) {
                 double t0 = wall_sec();
                 CHECK(sioq_gpu_encode_matrix_p1(
-                          ctx, W, R, K, bcases[ci].rate_q4, bcases[ci].open_chain, 0u,
+                          ctx, W, R, K, bcases[ci].rate_q4, bcases[ci].open_chain, (uint32_t)SIOQ_CB_POP25,
                           0x1111ULL, 0x2222ULL, striped, scales,
                           bcases[ci].open_chain ? seeds : NULL, NULL) == SIOQ_OK,
                       "timed encode failed");

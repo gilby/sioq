@@ -14,7 +14,7 @@ for edge NPUs and Cloud Systolic ASICs:
 
 Hard safety rule (Section 2.2 of SiOQ v0.9.0 Spec):
   Static-graph NPUs and systolic ASICs CANNOT execute procedural Family T
-  trellis loops (`POP25`, `EXL3`) without severe VPU stalls.
+  trellis loops (`POP25`) without severe VPU stalls.
   `sioq_export_graph()` STRICTLY FAILS CLOSED (`ValueError`) if any tensor uses
   Family T procedural trellis tiers or codebooks!
 """
@@ -38,7 +38,7 @@ import sioq_convert as conv  # noqa: E402
 
 # Procedural Family T tiers that MUST fail closed for static-graph targets
 FAMILY_T_TIERS: FrozenSet[int] = frozenset({
-    conv.SIOQ_TIER_TRELLIS_I8,          # 6 (TRELLIS_RING128 / POP25 / EXL3)
+    conv.SIOQ_TIER_TRELLIS_I8,          # 6 (TRELLIS_RING128 / POP25)
     conv.SIOQ_TIER_MIXED_EXPERT_BANK,   # 14 (may contain procedural experts)
 })
 

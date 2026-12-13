@@ -27,11 +27,12 @@ import ctypes
 import hashlib
 import json
 import math
+import os
 import re
 import struct
 import sys
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 # =============================================================================
 # Constants matching include/sioq_format.h (v0.9.0)
@@ -126,9 +127,19 @@ SIOQ_SCALE_HI4_ROW_U4 = 15
 
 SIOQ_CB_POP25 = 8
 
+POP25_RATE_Q4: Dict[str, int] = {
+    "POP25_150": 6,
+    "POP25_175": 7,
+    "POP25_200": 8,
+    "POP25_225": 9,
+    "POP25_250": 10,
+    "POP25_275": 11,
+    "POP25_300": 12,
+}
+
 SUPPORTED_TIERS = (
     "HI8", "HI6", "HI4_ROW_U4", "HI4_G128_U4",
-    "POP25_200", "POP25_250", "POP25_300",
+    "POP25_150", "POP25_175", "POP25_200", "POP25_225", "POP25_250", "POP25_275", "POP25_300",
     "MXFP4", "NVFP4", "E2M3", "Q6_g64", "Q4_g64", "MXFP8", "BF16",
 )
 
@@ -721,22 +732,30 @@ def _pack_pop25_via_c(
     rate_q4: int,
     seed_l: int,
     seed_r: int,
+    state_bits: int = 12,
+    gpu_enc: Optional[Any] = None,
 ) -> Tuple[bytes, bytes]:
     n_el = rows * cols
     f_arr = (ctypes.c_float * n_el)(*vals)
-    cfg = conv_mod.SioqTrellisCfg(
-        rate_q4=rate_q4,
-        state_bits=12,
-        codebook=SIOQ_CB_POP25,
-        open_chain=False,
-        max_closures=3,
-        scale_override=0.0,
-    )
     grp_bytes = int(lib.sioq_ring128_group_bytes(rate_q4))
     out_bytes = (rows // 32) * (cols // 128) * grp_bytes
     n_tiles = (rows // 128) * (cols // 128)
     striped = (ctypes.c_uint8 * out_bytes)()
     scales = (ctypes.c_uint16 * n_tiles)()
+    if gpu_enc is not None and state_bits == 12 and rate_q4 in (8, 9, 10, 11, 12, 13, 14, 16):
+        gpu_enc.encode_matrix_p1(
+            f_arr, rows, cols, rate_q4, False, SIOQ_CB_POP25, seed_l, seed_r,
+            striped, scales, None, compute_snr=False,
+        )
+        return ctypes.string_at(striped, out_bytes), ctypes.string_at(scales, n_tiles * 2)
+    cfg = conv_mod.SioqTrellisCfg(
+        rate_q4=rate_q4,
+        state_bits=state_bits,
+        codebook=SIOQ_CB_POP25,
+        open_chain=False,
+        max_closures=3,
+        scale_override=0.0,
+    )
     stats = conv_mod.SioqTrellisStats()
     rc = lib.sioq_trellis_encode_matrix(
         f_arr, rows, cols, ctypes.byref(cfg), seed_l, seed_r, striped, scales, None, ctypes.byref(stats)
@@ -779,7 +798,7 @@ def classify_tensor_tier(
         rows *= int(d)
     cols = int(shape[-1])
     target = expert_tier if _EXPERT_RE.search(name) else dense_tier
-    if "lm_head" in name.lower() and target in ("HI4_ROW_U4", "HI4_G128_U4", "NVFP4", "MXFP4", "Q4_g64", "POP25_200", "POP25_250", "POP25_300"):
+    if "lm_head" in name.lower() and (target in ("HI4_ROW_U4", "HI4_G128_U4", "NVFP4", "MXFP4", "Q4_g64") or target.startswith("POP25_")):
         target = "HI8" if target.startswith(("HI", "POP")) else "E2M3"
     if target in ("HI8", "HI6", "HI4_ROW_U4", "HI4_G128_U4") and (cols % 128 != 0):
         return "BF16"
@@ -834,6 +853,130 @@ def _raw_to_f32_list(dtype: str, raw: bytes) -> List[float]:
     raise ValueError(f"Unsupported float tensor dtype for quantization: {dtype}")
 
 
+def _tensor_layer_key(name: str) -> int:
+    m = _LAYER_IDX_RE.search(name)
+    return int(m.group(1)) if m else -1
+
+
+def _part_paths(parts_dir: Path, name: str) -> Tuple[Path, Path]:
+    key = hashlib.sha256(name.encode("utf-8")).hexdigest()[:24]
+    return parts_dir / f"{key}.json", parts_dir / f"{key}.bin"
+
+
+def _save_tensor_part_atomic(
+    parts_dir: Path,
+    name: str,
+    tier_name: str,
+    shape: Sequence[int],
+    state_bits: int,
+    desc: Any,
+    data_b: bytes,
+    scale_b: bytes,
+    aux_b: bytes,
+) -> None:
+    parts_dir.mkdir(parents=True, exist_ok=True)
+    meta_p, bin_p = _part_paths(parts_dir, name)
+    desc_bytes = bytes(desc)
+    h = hashlib.sha256()
+    h.update(desc_bytes)
+    h.update(data_b)
+    h.update(scale_b)
+    h.update(aux_b)
+    payload_sha = h.hexdigest()
+
+    tmp_bin = parts_dir / f".{bin_p.name}.{os.getpid()}.tmp"
+    with open(tmp_bin, "wb") as fb:
+        fb.write(data_b)
+        fb.write(scale_b)
+        fb.write(aux_b)
+        fb.flush()
+        os.fsync(fb.fileno())
+    os.replace(tmp_bin, bin_p)
+
+    meta = {
+        "name": name,
+        "tier": tier_name,
+        "shape": [int(x) for x in shape],
+        "state_bits": int(state_bits),
+        "desc_hex": desc_bytes.hex(),
+        "data_len": len(data_b),
+        "scale_len": len(scale_b),
+        "aux_len": len(aux_b),
+        "payload_sha256": payload_sha,
+    }
+    tmp_meta = parts_dir / f".{meta_p.name}.{os.getpid()}.tmp"
+    with open(tmp_meta, "w", encoding="utf-8") as fm:
+        json.dump(meta, fm, sort_keys=True)
+        fm.flush()
+        os.fsync(fm.fileno())
+    os.replace(tmp_meta, meta_p)
+
+
+def _load_tensor_part_if_valid(
+    parts_dir: Path,
+    conv_mod: Any,
+    name: str,
+    tier_name: str,
+    shape: Sequence[int],
+    state_bits: int,
+) -> Optional[Tuple[Any, bytes, bytes, bytes]]:
+    meta_p, bin_p = _part_paths(parts_dir, name)
+    if not (meta_p.is_file() and bin_p.is_file()):
+        return None
+    try:
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        if (
+            meta.get("name") != name
+            or meta.get("tier") != tier_name
+            or meta.get("shape") != [int(x) for x in shape]
+            or int(meta.get("state_bits", 12)) != int(state_bits)
+        ):
+            return None
+        desc_bytes = bytes.fromhex(meta["desc_hex"])
+        if len(desc_bytes) != ctypes.sizeof(conv_mod.SioqTensorDesc):
+            return None
+        d_len = int(meta["data_len"])
+        s_len = int(meta["scale_len"])
+        a_len = int(meta["aux_len"])
+        blob = bin_p.read_bytes()
+        if len(blob) != d_len + s_len + a_len:
+            return None
+        data_b = blob[:d_len]
+        scale_b = blob[d_len : d_len + s_len]
+        aux_b = blob[d_len + s_len :]
+        h = hashlib.sha256()
+        h.update(desc_bytes)
+        h.update(data_b)
+        h.update(scale_b)
+        h.update(aux_b)
+        if h.hexdigest() != meta.get("payload_sha256"):
+            return None
+        desc = conv_mod.SioqTensorDesc.from_buffer_copy(desc_bytes)
+        return desc, data_b, scale_b, aux_b
+    except Exception:
+        return None
+
+
+def parse_only_layers(spec: Optional[str]) -> Optional[Set[int]]:
+    """Parse comma-separated layer IDs / ranges (e.g. '-1,0-7,12') into a set of ints."""
+    if not spec:
+        return None
+    out: Set[int] = set()
+    for tok in spec.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if tok == "-1":
+            out.add(-1)
+        elif "-" in tok and not tok.startswith("-"):
+            a, b = tok.split("-", 1)
+            for idx in range(int(a), int(b) + 1):
+                out.add(idx)
+        else:
+            out.add(int(tok))
+    return out
+
+
 def pack_safetensors_model_to_sioq(
     input_path: Union[str, Path],
     output_dir: Union[str, Path],
@@ -845,14 +988,26 @@ def pack_safetensors_model_to_sioq(
     verify: bool = True,
     lib_path: Optional[Union[str, Path]] = None,
     quiet: bool = False,
+    work_dir: Optional[Union[str, Path]] = None,
+    resume: bool = False,
+    stage_only: bool = False,
+    only_layers: Optional[Set[int]] = None,
+    state_bits: int = 12,
+    use_gpu: bool = False,
 ) -> Dict[str, Any]:
-    """Stream one or more safetensors files into a page-aligned v0.9.0 .sioq container
+    """Stream one or more safetensors files into a page-aligned v0.9.1 .sioq container
     for target silicon ABI (`canonical`, `nax`, `sm12x`, `gfx115x`, ...) with
-    library-computed `weights_sha256` and CRC32C verification."""
+    library-computed `weights_sha256`, CRC32C verification, optional atomic per-tensor
+    resumable staging (`--work-dir`/`--resume`/`--stage-only`), and optional Metal GPU
+    12-bit Viterbi acceleration (`--gpu`)."""
     import sioq_convert as conv
 
     if abi not in ABI_NAME_TO_ENUM:
         raise ValueError(f"Unsupported ABI '{abi}'. Choose from {sorted(ABI_NAME_TO_ENUM.keys())}")
+    if state_bits not in (12, 16):
+        raise ValueError(f"Unsupported state_bits={state_bits}; choose 12 or 16")
+    if stage_only and work_dir is None:
+        raise ValueError("--stage-only requires --work-dir")
     abi_enum = ABI_NAME_TO_ENUM[abi]
     if recipe is not None:
         if recipe not in RECIPE_DEFAULTS:
@@ -867,169 +1022,210 @@ def pack_safetensors_model_to_sioq(
             raise ValueError(f"Unsupported tier '{tname}'. Choose from {SUPPORTED_TIERS}")
 
     lib = conv.load_libsioq(lib_path)
+    gpu_enc = None
+    if use_gpu and state_bits == 12:
+        try:
+            probe = conv.SioqGpuEncoder()
+            if probe.available:
+                gpu_enc = probe
+            else:
+                probe.close()
+        except Exception:
+            gpu_enc = None
+
     sf_files = _iter_safetensors_files(input_path)
+    parts_dir = (Path(work_dir) / "parts") if work_dir is not None else None
+    if parts_dir is not None:
+        parts_dir.mkdir(parents=True, exist_ok=True)
+
     out_path = Path(output_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-
-    max_shard_bytes = int(shard_gib * (1024 ** 3))
-    profile = SIOQ_PROFILE_P3_INT8_EXACT if (d_tier.startswith("HI") or e_tier.startswith("HI")) else SIOQ_PROFILE_L0_LOSSLESS
     writer = ctypes.c_void_p()
-    rc = lib.sioq_writer_open(
-        str(out_path).encode("utf-8"),
-        ctypes.c_int(profile),
-        ctypes.c_uint64(max_shard_bytes),
-        ctypes.byref(writer),
-    )
-    if rc != 0:
-        raise RuntimeError(f"sioq_writer_open failed: {rc}")
+    if not stage_only:
+        out_path.mkdir(parents=True, exist_ok=True)
+        max_shard_bytes = int(shard_gib * (1024 ** 3))
+        profile = SIOQ_PROFILE_P3_INT8_EXACT if (d_tier.startswith("HI") or e_tier.startswith("HI")) else SIOQ_PROFILE_L0_LOSSLESS
+        rc = lib.sioq_writer_open(
+            str(out_path).encode("utf-8"),
+            ctypes.c_int(profile),
+            ctypes.c_uint64(max_shard_bytes),
+            ctypes.byref(writer),
+        )
+        if rc != 0:
+            if gpu_enc is not None:
+                gpu_enc.close()
+            raise RuntimeError(f"sioq_writer_open failed: {rc}")
 
-    rc = lib.sioq_writer_set_layout_abi(writer, ctypes.c_int(abi_enum), ctypes.c_uint32(0))
-    if rc != 0:
-        lib.sioq_writer_close(writer)
-        raise RuntimeError(f"sioq_writer_set_layout_abi({abi}) failed: {rc}")
+        rc = lib.sioq_writer_set_layout_abi(writer, ctypes.c_int(abi_enum), ctypes.c_uint32(0))
+        if rc != 0:
+            lib.sioq_writer_close(writer)
+            if gpu_enc is not None:
+                gpu_enc.close()
+            raise RuntimeError(f"sioq_writer_set_layout_abi({abi}) failed: {rc}")
 
     source_hasher = hashlib.sha256()
     tensor_summaries: List[Dict[str, Any]] = []
+    resumed_count = 0
+    staged_count = 0
 
     try:
         for sf in sf_files:
             source_hasher.update(sf.name.encode("utf-8"))
             for name, dtype, shape, raw in _stream_safetensors_file(sf):
                 source_hasher.update(name.encode("utf-8"))
+                layer_key = _tensor_layer_key(name)
+                if stage_only and only_layers is not None and layer_key not in only_layers:
+                    continue
                 tier_name = classify_tensor_tier(name, shape, d_tier, e_tier)
 
-                if len(shape) == 1:
-                    rows, cols, num_exp = 1, int(shape[0]), 1
-                elif len(shape) == 2:
-                    rows, cols, num_exp = int(shape[0]), int(shape[1]), 1
+                cached = None
+                if parts_dir is not None and (resume or not stage_only):
+                    cached = _load_tensor_part_if_valid(parts_dir, conv, name, tier_name, shape, state_bits)
+
+                if cached is not None:
+                    desc, data_b, scale_b, aux_b = cached
+                    resumed_count += 1
                 else:
-                    num_exp = int(shape[0])
-                    rows = 1
-                    for d in shape[:-1]:
-                        rows *= int(d)
-                    cols = int(shape[-1])
-
-                desc = conv.SioqTensorDesc()
-                desc.name = name.encode("utf-8")[:127]
-                desc.act_mode = SIOQ_ACT_BF16
-                desc.rotation = SIOQ_ROT_NONE
-                desc.rows = rows
-                desc.cols = cols
-                desc.num_experts = num_exp
-                desc.split_k_groups = 1
-
-                data_b = b""
-                scale_b = b""
-                aux_b = b""
-
-                if tier_name == "BF16":
-                    desc.tier = SIOQ_TIER_NATIVE_BF16
-                    desc.scale_mode = SIOQ_SCALE_NONE
-                    desc.rate_q4 = 64
-                    if dtype == "BF16":
-                        data_b = raw
-                    elif dtype in ("F32", "F16"):
-                        data_b = f32_list_to_bf16_bytes(_raw_to_f32_list(dtype, raw))
+                    if len(shape) == 1:
+                        rows, cols, num_exp = 1, int(shape[0]), 1
+                    elif len(shape) == 2:
+                        rows, cols, num_exp = int(shape[0]), int(shape[1]), 1
                     else:
-                        data_b = raw
-                else:
-                    vals = _raw_to_f32_list(dtype, raw)
-                    is_expert = bool(_EXPERT_RE.search(name))
-                    lm = _LAYER_IDX_RE.search(name)
-                    layer_id = int(lm.group(1)) if lm else 0
-                    # Shared per-layer MoE seed (zero extra FWHT across top-k active experts)
-                    rot_seed = (SIOQ_V09_SEED_BASE ^ ((layer_id + 1) * 0x9E3779B97F4A7C15)) & ((1 << 64) - 1)
-                    if not is_expert:
-                        name_h = int.from_bytes(hashlib.sha256(name.encode("utf-8")).digest()[:8], "little")
-                        rot_seed = (rot_seed ^ name_h) | 1
+                        num_exp = int(shape[0])
+                        rows = 1
+                        for d in shape[:-1]:
+                            rows *= int(d)
+                        cols = int(shape[-1])
 
-                    if tier_name in ("HI8", "HI6", "HI4_ROW_U4", "HI4_G128_U4"):
-                        use_hwide = bool(_HWIDE_TENSOR_RE.search(name))
-                        rot_mode = SIOQ_ROT_HWIDE if use_hwide else SIOQ_ROT_H128
-                        data_b, scale_b = _pack_hi_via_c(lib, vals, rows, cols, tier_name, rot_mode, rot_seed)
-                        desc.act_mode = SIOQ_ACT_I8_ROT
-                        desc.rotation = rot_mode
-                        desc.rot_seed_right = rot_seed
-                        tflags = 0
-                        if is_expert:
-                            tflags |= SIOQ_TFLAG_SHARED_MOE_SEED
-                        if tier_name == "HI8":
-                            desc.tier = SIOQ_TIER_HI8
-                            desc.scale_mode = SIOQ_SCALE_HI_ROW_F16
-                            desc.rate_q4 = 32
-                        elif tier_name == "HI6":
-                            desc.tier = SIOQ_TIER_HI6
-                            desc.scale_mode = SIOQ_SCALE_HI_ROW_F16
-                            desc.rate_q4 = 24
+                    desc = conv.SioqTensorDesc()
+                    desc.name = name.encode("utf-8")[:127]
+                    desc.act_mode = SIOQ_ACT_BF16
+                    desc.rotation = SIOQ_ROT_NONE
+                    desc.rows = rows
+                    desc.cols = cols
+                    desc.num_experts = num_exp
+                    desc.split_k_groups = 1
+
+                    data_b = b""
+                    scale_b = b""
+                    aux_b = b""
+
+                    if tier_name == "BF16":
+                        desc.tier = SIOQ_TIER_NATIVE_BF16
+                        desc.scale_mode = SIOQ_SCALE_NONE
+                        desc.rate_q4 = 64
+                        if dtype == "BF16":
+                            data_b = raw
+                        elif dtype in ("F32", "F16"):
+                            data_b = f32_list_to_bf16_bytes(_raw_to_f32_list(dtype, raw))
                         else:
-                            desc.tier = SIOQ_TIER_HI4
-                            desc.scale_mode = SIOQ_SCALE_HI4_ROW_U4 if tier_name == "HI4_ROW_U4" else SIOQ_SCALE_HI4_G128_U4
-                            desc.rate_q4 = 17
-                            tflags |= SIOQ_TFLAG_MSE_CLIPPED
-                        desc.reserved[0] = tflags
-                    elif tier_name.startswith("POP25_"):
-                        rate_q4 = {"POP25_200": 8, "POP25_250": 10, "POP25_300": 12}[tier_name]
-                        seed_l = (rot_seed ^ 0xA5A5A5A5A5A5A5A5) | 1
-                        data_b, scale_b = _pack_pop25_via_c(lib, conv, vals, rows, cols, rate_q4, seed_l, rot_seed)
-                        desc.tier = SIOQ_TIER_TRELLIS_I8
-                        desc.act_mode = SIOQ_ACT_I8_ROT
-                        desc.rotation = SIOQ_ROT_H128
-                        desc.scale_mode = SIOQ_SCALE_TILE128_FP16
-                        desc.codebook = SIOQ_CB_POP25
-                        desc.rate_q4 = rate_q4
-                        desc.state_bits = 12
-                        desc.rot_seed_left = seed_l
-                        desc.rot_seed_right = rot_seed
-                        if is_expert:
-                            desc.reserved[0] = SIOQ_TFLAG_SHARED_MOE_SEED
-                    elif tier_name == "MXFP4":
-                        data_b, scale_b = pack_mxfp4(vals, rows, cols)
-                        desc.tier = SIOQ_TIER_MXFP4
-                        desc.scale_mode = SIOQ_SCALE_UE8M0_RAW
-                        desc.rate_q4 = 17
-                    elif tier_name == "NVFP4":
-                        data_b, scale_b, aux_b = pack_nvfp4(vals, rows, cols)
-                        desc.tier = SIOQ_TIER_NVFP4
-                        desc.scale_mode = SIOQ_SCALE_G16_E4M3_TENSOR
-                        desc.rate_q4 = 18
-                    elif tier_name == "E2M3":
-                        data_b, scale_b = pack_fp6_e2m3(vals, rows, cols)
-                        desc.tier = SIOQ_TIER_FP6_E2M3
-                        desc.scale_mode = SIOQ_SCALE_UE8M0_RAW
-                        desc.rate_q4 = 25
-                    elif tier_name == "Q4_g64":
-                        data_b, scale_b = pack_affine_q4_g64(vals, rows, cols)
-                        desc.tier = SIOQ_TIER_AFFINE_Q4_G64
-                        desc.scale_mode = SIOQ_SCALE_G64_AFFINE_SB16
-                        desc.rate_q4 = 18
-                    elif tier_name == "Q6_g64":
-                        data_b, scale_b = pack_affine_q6_g64(vals, rows, cols)
-                        desc.tier = SIOQ_TIER_AFFINE_Q6_G64
-                        desc.scale_mode = SIOQ_SCALE_G64_AFFINE_SB16
-                        desc.rate_q4 = 26
-                    elif tier_name == "MXFP8":
-                        data_b, scale_b = pack_mxfp8(vals, rows, cols)
-                        desc.tier = SIOQ_TIER_FP8_E4M3
-                        desc.scale_mode = SIOQ_SCALE_UE8M0_RAW
-                        desc.rate_q4 = 33
+                            data_b = raw
                     else:
-                        raise ValueError(f"Unhandled tier: {tier_name}")
+                        vals = _raw_to_f32_list(dtype, raw)
+                        is_expert = bool(_EXPERT_RE.search(name))
+                        layer_id = layer_key if layer_key >= 0 else 0
+                        # Shared per-layer MoE seed (zero extra FWHT across top-k active experts)
+                        rot_seed = (SIOQ_V09_SEED_BASE ^ ((layer_id + 1) * 0x9E3779B97F4A7C15)) & ((1 << 64) - 1)
+                        if not is_expert:
+                            name_h = int.from_bytes(hashlib.sha256(name.encode("utf-8")).digest()[:8], "little")
+                            rot_seed = (rot_seed ^ name_h) | 1
 
-                d_ptr = ctypes.c_char_p(data_b) if data_b else None
-                s_ptr = ctypes.c_char_p(scale_b) if scale_b else None
-                a_ptr = ctypes.c_char_p(aux_b) if aux_b else None
-                rc = lib.sioq_writer_add_tensor(
-                    writer,
-                    ctypes.byref(desc),
-                    d_ptr,
-                    ctypes.c_size_t(len(data_b)),
-                    s_ptr,
-                    ctypes.c_size_t(len(scale_b)),
-                    a_ptr,
-                    ctypes.c_size_t(len(aux_b)),
-                )
-                if rc != 0:
-                    raise RuntimeError(f"sioq_writer_add_tensor({name}) failed: {rc}")
+                        if tier_name in ("HI8", "HI6", "HI4_ROW_U4", "HI4_G128_U4"):
+                            use_hwide = bool(_HWIDE_TENSOR_RE.search(name))
+                            rot_mode = SIOQ_ROT_HWIDE if use_hwide else SIOQ_ROT_H128
+                            data_b, scale_b = _pack_hi_via_c(lib, vals, rows, cols, tier_name, rot_mode, rot_seed)
+                            desc.act_mode = SIOQ_ACT_I8_ROT
+                            desc.rotation = rot_mode
+                            desc.rot_seed_right = rot_seed
+                            tflags = 0
+                            if is_expert:
+                                tflags |= SIOQ_TFLAG_SHARED_MOE_SEED
+                            if tier_name == "HI8":
+                                desc.tier = SIOQ_TIER_HI8
+                                desc.scale_mode = SIOQ_SCALE_HI_ROW_F16
+                                desc.rate_q4 = 32
+                            elif tier_name == "HI6":
+                                desc.tier = SIOQ_TIER_HI6
+                                desc.scale_mode = SIOQ_SCALE_HI_ROW_F16
+                                desc.rate_q4 = 24
+                            else:
+                                desc.tier = SIOQ_TIER_HI4
+                                desc.scale_mode = SIOQ_SCALE_HI4_ROW_U4 if tier_name == "HI4_ROW_U4" else SIOQ_SCALE_HI4_G128_U4
+                                desc.rate_q4 = 17
+                                tflags |= SIOQ_TFLAG_MSE_CLIPPED
+                            desc.reserved[0] = tflags
+                        elif tier_name.startswith("POP25_"):
+                            rate_q4 = POP25_RATE_Q4[tier_name]
+                            seed_l = (rot_seed ^ 0xA5A5A5A5A5A5A5A5) | 1
+                            data_b, scale_b = _pack_pop25_via_c(
+                                lib, conv, vals, rows, cols, rate_q4, seed_l, rot_seed,
+                                state_bits=state_bits, gpu_enc=gpu_enc,
+                            )
+                            desc.tier = SIOQ_TIER_TRELLIS_I8
+                            desc.act_mode = SIOQ_ACT_I8_ROT
+                            desc.rotation = SIOQ_ROT_H128
+                            desc.scale_mode = SIOQ_SCALE_TILE128_FP16
+                            desc.codebook = SIOQ_CB_POP25
+                            desc.rate_q4 = rate_q4
+                            desc.state_bits = state_bits
+                            desc.rot_seed_left = seed_l
+                            desc.rot_seed_right = rot_seed
+                            if is_expert:
+                                desc.reserved[0] = SIOQ_TFLAG_SHARED_MOE_SEED
+                        elif tier_name == "MXFP4":
+                            data_b, scale_b = pack_mxfp4(vals, rows, cols)
+                            desc.tier = SIOQ_TIER_MXFP4
+                            desc.scale_mode = SIOQ_SCALE_UE8M0_RAW
+                            desc.rate_q4 = 17
+                        elif tier_name == "NVFP4":
+                            data_b, scale_b, aux_b = pack_nvfp4(vals, rows, cols)
+                            desc.tier = SIOQ_TIER_NVFP4
+                            desc.scale_mode = SIOQ_SCALE_G16_E4M3_TENSOR
+                            desc.rate_q4 = 18
+                        elif tier_name == "E2M3":
+                            data_b, scale_b = pack_fp6_e2m3(vals, rows, cols)
+                            desc.tier = SIOQ_TIER_FP6_E2M3
+                            desc.scale_mode = SIOQ_SCALE_UE8M0_RAW
+                            desc.rate_q4 = 25
+                        elif tier_name == "Q4_g64":
+                            data_b, scale_b = pack_affine_q4_g64(vals, rows, cols)
+                            desc.tier = SIOQ_TIER_AFFINE_Q4_G64
+                            desc.scale_mode = SIOQ_SCALE_G64_AFFINE_SB16
+                            desc.rate_q4 = 18
+                        elif tier_name == "Q6_g64":
+                            data_b, scale_b = pack_affine_q6_g64(vals, rows, cols)
+                            desc.tier = SIOQ_TIER_AFFINE_Q6_G64
+                            desc.scale_mode = SIOQ_SCALE_G64_AFFINE_SB16
+                            desc.rate_q4 = 26
+                        elif tier_name == "MXFP8":
+                            data_b, scale_b = pack_mxfp8(vals, rows, cols)
+                            desc.tier = SIOQ_TIER_FP8_E4M3
+                            desc.scale_mode = SIOQ_SCALE_UE8M0_RAW
+                            desc.rate_q4 = 33
+                        else:
+                            raise ValueError(f"Unhandled tier: {tier_name}")
+
+                    if parts_dir is not None:
+                        _save_tensor_part_atomic(
+                            parts_dir, name, tier_name, shape, state_bits, desc, data_b, scale_b, aux_b
+                        )
+                        staged_count += 1
+
+                if not stage_only:
+                    d_ptr = ctypes.c_char_p(data_b) if data_b else None
+                    s_ptr = ctypes.c_char_p(scale_b) if scale_b else None
+                    a_ptr = ctypes.c_char_p(aux_b) if aux_b else None
+                    rc = lib.sioq_writer_add_tensor(
+                        writer,
+                        ctypes.byref(desc),
+                        d_ptr,
+                        ctypes.c_size_t(len(data_b)),
+                        s_ptr,
+                        ctypes.c_size_t(len(scale_b)),
+                        a_ptr,
+                        ctypes.c_size_t(len(aux_b)),
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"sioq_writer_add_tensor({name}) failed: {rc}")
 
                 tensor_summaries.append({
                     "name": name,
@@ -1041,15 +1237,30 @@ def pack_safetensors_model_to_sioq(
                     "aux_bytes": len(aux_b),
                 })
 
-        src_sha = source_hasher.digest()
-        hdr_flags = SIOQ_HDR_FLAG_CANONICAL if abi_enum == SIOQ_ABI_CANONICAL else 0
-        lib.sioq_writer_set_flags(writer, ctypes.c_uint32(hdr_flags))
-        lib.sioq_writer_set_source_sha256(writer, ctypes.c_char_p(src_sha))
-        rc = lib.sioq_writer_finalize(writer)
-        if rc != 0:
-            raise RuntimeError(f"sioq_writer_finalize failed: {rc}")
+        if not stage_only:
+            src_sha = source_hasher.digest()
+            hdr_flags = SIOQ_HDR_FLAG_CANONICAL if abi_enum == SIOQ_ABI_CANONICAL else 0
+            lib.sioq_writer_set_flags(writer, ctypes.c_uint32(hdr_flags))
+            lib.sioq_writer_set_source_sha256(writer, ctypes.c_char_p(src_sha))
+            rc = lib.sioq_writer_finalize(writer)
+            if rc != 0:
+                raise RuntimeError(f"sioq_writer_finalize failed: {rc}")
     finally:
-        lib.sioq_writer_close(writer)
+        if not stage_only:
+            lib.sioq_writer_close(writer)
+        if gpu_enc is not None:
+            gpu_enc.close()
+
+    if stage_only:
+        return {
+            "stage_only": True,
+            "work_dir": str(work_dir),
+            "only_layers": sorted(only_layers) if only_layers is not None else None,
+            "staged_count": staged_count,
+            "resumed_count": resumed_count,
+            "tensor_count": len(tensor_summaries),
+            "tensors": tensor_summaries,
+        }
 
     # Compute authoritative library-computed canonical weights_sha256 and stamp shard headers in-place
     wt_sha_bytes = b"\x00" * 32
@@ -1094,6 +1305,8 @@ def pack_safetensors_model_to_sioq(
         "weights_sha256": wt_sha_bytes.hex(),
         "verified": False,
         "shard_count": shard_count,
+        "resumed_count": resumed_count,
+        "staged_count": staged_count,
     }
 
     if verify:
@@ -1178,6 +1391,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="Optional path to libsioq shared library (defaults to build/libsioq.{dylib,so})",
     )
+    parser.add_argument("--work-dir", default=None, help="Directory for atomic per-tensor resumable .part cache")
+    parser.add_argument("--resume", action="store_true", help="Reuse verified .part files from --work-dir")
+    parser.add_argument("--stage-only", action="store_true", help="Only stage .part files into --work-dir without assembling shards")
+    parser.add_argument("--only-layers", default=None, help="Comma-separated layer IDs/ranges (e.g. '-1,0-7') for --stage-only workers")
+    parser.add_argument("--state-bits", type=int, choices=(12, 16), default=12, help="POP25 trellis state bits (12 or 16)")
+    parser.add_argument("--gpu", action="store_true", help="Use Metal GPU 12-bit Viterbi encoder when available")
     parser.add_argument("--quiet", action="store_true", help="Suppress progress summary")
     args = parser.parse_args(argv)
 
@@ -1196,6 +1415,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         verify=args.verify,
         lib_path=args.lib,
         quiet=args.quiet,
+        work_dir=args.work_dir,
+        resume=args.resume,
+        stage_only=args.stage_only,
+        only_layers=parse_only_layers(args.only_layers),
+        state_bits=args.state_bits,
+        use_gpu=args.gpu,
     )
     return 0
 

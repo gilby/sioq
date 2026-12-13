@@ -628,6 +628,10 @@ sioq_status_t sioq_writer_add_tensor(sioq_writer_t *w,
     if (!sioq_codebook_is_valid(desc_template->codebook)) {
         return SIOQ_ERR_UNSUPPORTED;
     }
+    if (desc_template->tier == (uint32_t)SIOQ_TIER_TRELLIS_I8 &&
+        desc_template->codebook != (uint32_t)SIOQ_CB_POP25) {
+        return SIOQ_ERR_UNSUPPORTED;
+    }
     if (!sioq_scale_mode_is_valid(desc_template->scale_mode)) {
         return SIOQ_ERR_UNSUPPORTED;
     }
@@ -1090,6 +1094,11 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
             sioq_reader_close(r);
             return SIOQ_ERR_UNSUPPORTED;
         }
+        if (d.tier == (uint32_t)SIOQ_TIER_TRELLIS_I8 &&
+            d.codebook != (uint32_t)SIOQ_CB_POP25) {
+            sioq_reader_close(r);
+            return SIOQ_ERR_UNSUPPORTED;
+        }
         if (eff_max_major <= SIOQ_VERSION_MAJOR_V8 &&
             (d.codebook == (uint32_t)SIOQ_CB_POP25 ||
              d.scale_mode == (uint32_t)SIOQ_SCALE_HI4_ROW_U4)) {
@@ -1286,7 +1295,9 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
                 memcpy(&ent, &entries[e], sizeof(ent));
                 if (!sioq_tier_supported_by_version((uint32_t)ent.sub_tier, eff_max_major) ||
                     (hdr0.version_major <= SIOQ_VERSION_MAJOR_V7 && (uint32_t)ent.sub_tier > SIOQ_TIER_MAX_V7) ||
-                    !sioq_codebook_is_valid((uint32_t)ent.codebook)) {
+                    !sioq_codebook_is_valid((uint32_t)ent.codebook) ||
+                    (ent.sub_tier == (uint16_t)SIOQ_TIER_TRELLIS_I8 &&
+                     ent.codebook != (uint16_t)SIOQ_CB_POP25)) {
                     sioq_reader_close(r);
                     return SIOQ_ERR_UNSUPPORTED;
                 }

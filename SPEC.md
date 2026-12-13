@@ -116,7 +116,7 @@ When `desc.tier == SIOQ_TIER_MIXED_EXPERT_BANK (14)`, `aux` begins with `num_exp
 | `0` | `4` | `expert_id` | `0 .. num_experts - 1` (bijective logical index) |
 | `4` | `2` | `sub_tier` | Active `sioq_tier_t` (`MXFP4`, `NVFP4`, `AFFINE_Q4_G64`, `HI4`, or `TRELLIS_I8`) |
 | `6` | `2` | `rate_q4` | `0` for native FP4; `3..20` (`0.75..5.00 bpw`) for trellis |
-| `8` | `2` | `codebook` | Active `sioq_codebook_t` (`0=EXL3_HASH16`, `8=POP25`) |
+| `8` | `2` | `codebook` | Active `sioq_codebook_t` (`0=NONE` for non-trellis; `8=POP25` for `TRELLIS_I8`) |
 | `10` | `2` | `flags` | Bit `0`: `PAIR_MAJOR`; Bit `2`: `DIRICHLET_FLOORED`; Bit `3`: `HOT_CONTIG` |
 | `12` | `4` | `data_bytes` | Byte length of this expert's code slice |
 | `16` | `8` | `data_rel_off` | `128 B`-aligned offset relative to `desc.data_offset` |
@@ -174,7 +174,7 @@ Unassigned slots: `7`, `8`, `10`, `11`, `15`, `18`, `19` (all fail closed).
 | `3` | `SIOQ_TIER_FP8_E4M3` | Family H | `8.250` | Native OCP FP8 `E4M3FN` + per-32 `UE8M0` (or block FP32) scales |
 | `4` | `SIOQ_TIER_MXFP4` | Family H | `4.250` | Native OCP `MXFP4` (`K=32`, `E2M1` nibbles + `UE8M0` raw or Top-3 packed scales) |
 | `5` | `SIOQ_TIER_NVFP4` | Family H | `4.500` | Native `NVFP4` (`K=16`, `E2M1` nibbles + per-16 `E4M3FN` scale + global `FP32` scale; `ROT_NONE`) |
-| `6` | `SIOQ_TIER_TRELLIS_I8` | Family T | `0.75–5.00` | Coalesced `32 × 128` closed circular `ring128` trellis (`POP25` primary; `EXL3_HASH16` compat) |
+| `6` | `SIOQ_TIER_TRELLIS_I8` | Family T | `0.75–5.00` | Coalesced `32 × 128` closed circular `ring128` trellis (`POP25` direct-`INT8`) |
 | `9` | `SIOQ_TIER_ENGRAM_TANS_FP8` | Lossless | `~5–8` | `256 B` row-framed 12-bit `tANS` compressed FP8 lookup table + packed `UE8M0` scales |
 | `12` | `SIOQ_TIER_I8_HEAD` | Lossless/Head | `8.500` | Symmetric per-32 `int8` + `FP16` scale + Cauchy-Schwarz `err_l2` certified LM head |
 | `13` | `SIOQ_TIER_DRAFT_MXFP4` | Draft | `4.250` | `Class A` target-exact `MXFP4` speculative drafter weights |
@@ -214,7 +214,7 @@ Unassigned slots: `1..7` and `>= 9` (all fail closed).
 
 | Codebook ID | Constant | Formula & Properties |
 | ---: | :--- | :--- |
-| `0` | `SIOQ_CB_EXL3_HASH16` | Legacy 4-op `0xCBAC1FED` half2-sum Gaussian (`RMS ≈ 1.24411`) for FP16 `ring128` compatibility |
+| `0` | `SIOQ_CB_NONE` | Non-trellis tensors (no trellis codebook; rejected fail-closed on `SIOQ_TIER_TRELLIS_I8`) |
 | `8` | `SIOQ_CB_POP25` | Universal zero-LUT 25-level direct-`INT8` binomial codebook: `m = (state16 * 0xCBAC1FEDu + 0x9E3779B9u) >> 8u; q_i8 = popcount(m) - 12 ∈ [-12..+12]` (`Binomial(24, 0.5) - 12`, `RMS = sqrt(6) ≈ 2.4495`; 1 `IMAD` + 1 `popc`) |
 
 ---
@@ -230,7 +230,7 @@ Unassigned slots: `1..7` and `>= 9` (all fail closed).
 3. **`Class C` (Opt-In Approximate / Compressed):** Strictly opt-in compressed or shadow-quantized modes gated on full-vocabulary FP64 KL divergence and long-context retrieval checks.
 
 ### 3.2 Fail-Closed Reader & Writer Rules
-1. Readers and writers MUST reject unassigned or unknown `tier`, `codebook`, `scale_mode`, or `layout_abi` values with `SIOQ_ERR_UNSUPPORTED`.
+1. Readers and writers MUST reject unassigned or unknown `tier`, `codebook`, `scale_mode`, or `layout_abi` values with `SIOQ_ERR_UNSUPPORTED`. `SIOQ_TIER_TRELLIS_I8` (and trellis sub-tiers in `SIOQ_TIER_MIXED_EXPERT_BANK`) MUST use `SIOQ_CB_POP25 (8)` and fail closed on `SIOQ_CB_NONE (0)`.
 2. Readers MUST reject `HI8`/`HI6`/`HI4` tensors with `cols > SIOQ_INT8_K_MAX (131,008)` with `SIOQ_ERR_OVERFLOW`.
 3. For `SIOQ_TIER_AUX_BLOB (25)`: readers MUST fail closed (`SIOQ_ERR_UNSUPPORTED`) on any unknown `aux_subtype` when `reserved[10] & SIOQ_AUX_FLAG_REQUIRED` is set, and safely skip unknown subtypes when `required == 0`. Weight tensor walkers MUST skip `tier == 25`.
 4. Offline static-graph exporters (`tools/sioq_export.py`) target `Family H` only and MUST fail closed on procedural `Family T` tensors (`SIOQ_TIER_TRELLIS_I8`, `SIOQ_TIER_MIXED_EXPERT_BANK`, `SIOQ_CB_POP25`).
@@ -254,7 +254,7 @@ Unassigned slots: `1..7` and `>= 9` (all fail closed).
 | `3` | `0.75` | `{0,1,1,1}` | `384 B` | Sub-1-bit `POP25` (`k=0` step uses `s ^ (0xA5A5 & s_mask)`) |
 | `4` | `1.00` | `{1,1,1,1}` | `512 B` | 1.00 bpw `POP25` |
 | `5` | `1.25` | `{1,1,1,2}` | `640 B` | 1.25 bpw `POP25` |
-| `6` | `1.50` | `{1,2,1,2}` | `768 B` | 1.50 bpw `POP25` / `EXL3` |
+| `6` | `1.50` | `{1,2,1,2}` | `768 B` | 1.50 bpw `POP25` |
 | `7` | `1.75` | `{1,2,2,2}` | `896 B` | 1.75 bpw ultra-cold tier |
 | `8..14` | `2.00..3.50` | `{2,2,2,2}..{3,4,3,4}` | `1,024..1,792 B` | Primary capacity/fit trellis rates |
 | `16` | `4.00` | `{4,4,4,4}` | `2,048 B` | High-precision trellis tier |

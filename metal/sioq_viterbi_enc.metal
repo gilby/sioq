@@ -20,14 +20,12 @@
 #include "sioq_common.h"
 
 // ============================================================================
-// Procedural Codebook Helper (POP25 & EXL3_HASH16)
+// Procedural Codebook Helper (POP25)
 // ============================================================================
 
 inline half sioq_eval_codebook_12b(uint s12, uint codebook) {
-    if (codebook == 8u) {
-        return sioq_pop25_to_half(ushort(s12 << 4u));
-    }
-    return sioq_hash16_to_half(ushort(s12 << 4u));
+    (void)codebook;
+    return sioq_pop25_to_half(ushort(s12 << 4u));
 }
 
 // ============================================================================
@@ -170,7 +168,7 @@ struct SioqViterbiEncParams {
     uint num_vecs;      // Number of 128-weight vectors to encode
     uint rate_q4;       // Quarter-step rate in {8,9,10,11,12,13,14,16}
     uint open_chain;    // 0 = 2-pass exact closed ring128; 1 = 1-pass open_seg
-    uint codebook;      // 0 = SIOQ_CB_EXL3_HASH16; 8 = SIOQ_CB_POP25
+    uint codebook;      // 8 = SIOQ_CB_POP25
 };
 
 inline void sioq_viterbi_rate_pat(uint rate_q4, thread uint pat[4]) {

@@ -22,18 +22,14 @@
 //     compile-time sioq_rate_rev_bit_offset<RATE_Q4>(step) with wd[RATE_Q4] = wd[0]
 //     wrap (zero serial dependency across all 64 weights!).
 //   - For open_seg (OPEN_CHAIN): sequential shift register seeded from open_seeds[].
-inline half2 sioq_codebook_decode_half2(ushort st0, ushort st1, uint cb_mode) {
-    if (cb_mode == 1u) {
-        return sioq_pop25_to_half2(st0, st1);
-    }
-    return sioq_hash16_to_half2(st0, st1);
+inline half2 sioq_codebook_decode_half2(ushort st0, ushort st1) {
+    return sioq_pop25_to_half2(st0, st1);
 }
 
 template <uint RATE_Q4, bool OPEN_CHAIN, uint HALF_IDX>
 inline void sioq_trellis_decode_k64(const thread uint* wd,
                                     thread ushort&     state,
                                     bool               state12,
-                                    uint               cb_mode,
                                     thread half2*      b2) {
     constexpr uint base_step = HALF_IDX << 6u;
 
@@ -44,7 +40,7 @@ inline void sioq_trellis_decode_k64(const thread uint* wd,
                 const uint s0_step = base_step + (p << 1u);
                 const ushort st0   = sioq_read_u16_window(wd, sioq_rate_rev_bit_offset<RATE_Q4>(s0_step));
                 const ushort st1   = sioq_read_u16_window(wd, sioq_rate_rev_bit_offset<RATE_Q4>(s0_step + 1u));
-                b2[p] = sioq_codebook_decode_half2(st0, st1, cb_mode);
+                b2[p] = sioq_codebook_decode_half2(st0, st1);
             }
         } else {
             #pragma unroll
@@ -52,7 +48,7 @@ inline void sioq_trellis_decode_k64(const thread uint* wd,
                 const uint s0_step = base_step + (p << 1u);
                 const ushort st0   = ushort((sioq_read_u16_window(wd, sioq_rate_rev_bit_offset<RATE_Q4>(s0_step)) & 0x0FFFu) << 4u);
                 const ushort st1   = ushort((sioq_read_u16_window(wd, sioq_rate_rev_bit_offset<RATE_Q4>(s0_step + 1u)) & 0x0FFFu) << 4u);
-                b2[p] = sioq_codebook_decode_half2(st0, st1, cb_mode);
+                b2[p] = sioq_codebook_decode_half2(st0, st1);
             }
         }
     } else {
@@ -71,7 +67,7 @@ inline void sioq_trellis_decode_k64(const thread uint* wd,
             state = ushort(((uint(state) << k1) | bits1) & s_mask);
             const ushort st1 = state12 ? ushort(state << 4u) : state;
 
-            b2[p] = sioq_codebook_decode_half2(st0, st1, cb_mode);
+            b2[p] = sioq_codebook_decode_half2(st0, st1);
         }
     }
 }
@@ -141,7 +137,6 @@ kernel void sioq_lane_gemm_tmpl(
         ? (ulong(tgid.x * 4u + sgi) * ulong(params.slice_bytes >> 2u))
         : (ulong(n_tile) * ulong(total_g128) * ulong(GROUP_WORDS));
     const bool state12 = (params.flags & SIOQ_FLAG_STATE12) != 0u;
-    const uint cb_mode = ((params.flags & SIOQ_FLAG_CB_POP25) != 0u) ? 1u : 0u;
     const float sub_scale = 1.0f;
 
     if (g_start < g_end) {
@@ -184,7 +179,7 @@ kernel void sioq_lane_gemm_tmpl(
 
                 // Two K=64 NAX halves in strictly ascending K order (explicitly unrolled so wd[] stays 100% in registers)
                 {
-                    sioq_trellis_decode_k64<RATE_Q4, OPEN_CHAIN, 0u>(wd, open_st, state12, cb_mode, b2);
+                    sioq_trellis_decode_k64<RATE_Q4, OPEN_CHAIN, 0u>(wd, open_st, state12, b2);
                     const int k_col0 = bench_stream ? 0 : int(g << 7u);
                     #pragma unroll
                     for (uint m = 0u; m < 4u; ++m) {
@@ -199,7 +194,7 @@ kernel void sioq_lane_gemm_tmpl(
                     }
                 }
                 {
-                    sioq_trellis_decode_k64<RATE_Q4, OPEN_CHAIN, 1u>(wd, open_st, state12, cb_mode, b2);
+                    sioq_trellis_decode_k64<RATE_Q4, OPEN_CHAIN, 1u>(wd, open_st, state12, b2);
                     const int k_col1 = bench_stream ? 0 : int((g << 7u) + 64u);
                     #pragma unroll
                     for (uint m = 0u; m < 4u; ++m) {
@@ -347,7 +342,6 @@ inline void sioq_lane_paired_gate_up_impl(
         ? (ulong(tgid.x * 4u + sgi) * ulong(params.slice_bytes >> 2u))
         : (ulong(n_tile) * ulong(total_g128) * ulong(GROUP_WORDS));
     const bool state12 = (params.flags & SIOQ_FLAG_STATE12) != 0u;
-    const uint cb_mode = ((params.flags & SIOQ_FLAG_CB_POP25) != 0u) ? 1u : 0u;
     const float sub_scale = 1.0f;
 
     for (uint it = 0u; it < iters; ++it) {
@@ -367,7 +361,7 @@ inline void sioq_lane_paired_gate_up_impl(
                 sioq_load_stripe_32x128<RATE_Q4>(W_gate + w_tile_base + goff, lane, wd_g);
                 wd_g[RATE_Q4] = wd_g[0];
                 const int k0 = bench_stream ? 0 : int(g << 7u);
-                sioq_trellis_decode_k64<RATE_Q4, OPEN_CHAIN, 0u>(wd_g, dummy_st_g, state12, cb_mode, b2);
+                sioq_trellis_decode_k64<RATE_Q4, OPEN_CHAIN, 0u>(wd_g, dummy_st_g, state12, b2);
                 #pragma unroll
                 for (uint m = 0u; m < 4u; ++m) {
                     if (m < SIOQ_TM) {
@@ -380,7 +374,7 @@ inline void sioq_lane_paired_gate_up_impl(
                     }
                 }
                 const int k1 = bench_stream ? 0 : int((g << 7u) + 64u);
-                sioq_trellis_decode_k64<RATE_Q4, OPEN_CHAIN, 1u>(wd_g, dummy_st_g, state12, cb_mode, b2);
+                sioq_trellis_decode_k64<RATE_Q4, OPEN_CHAIN, 1u>(wd_g, dummy_st_g, state12, b2);
                 #pragma unroll
                 for (uint m = 0u; m < 4u; ++m) {
                     if (m < SIOQ_TM) {
@@ -398,7 +392,7 @@ inline void sioq_lane_paired_gate_up_impl(
                 sioq_load_stripe_32x128<RATE_Q4>(W_up + w_tile_base + goff, lane, wd_u);
                 wd_u[RATE_Q4] = wd_u[0];
                 const int k0 = bench_stream ? 0 : int(g << 7u);
-                sioq_trellis_decode_k64<RATE_Q4, OPEN_CHAIN, 0u>(wd_u, dummy_st_u, state12, cb_mode, b2);
+                sioq_trellis_decode_k64<RATE_Q4, OPEN_CHAIN, 0u>(wd_u, dummy_st_u, state12, b2);
                 #pragma unroll
                 for (uint m = 0u; m < 4u; ++m) {
                     if (m < SIOQ_TM) {
@@ -411,7 +405,7 @@ inline void sioq_lane_paired_gate_up_impl(
                     }
                 }
                 const int k1 = bench_stream ? 0 : int((g << 7u) + 64u);
-                sioq_trellis_decode_k64<RATE_Q4, OPEN_CHAIN, 1u>(wd_u, dummy_st_u, state12, cb_mode, b2);
+                sioq_trellis_decode_k64<RATE_Q4, OPEN_CHAIN, 1u>(wd_u, dummy_st_u, state12, b2);
                 #pragma unroll
                 for (uint m = 0u; m < 4u; ++m) {
                     if (m < SIOQ_TM) {
@@ -555,7 +549,6 @@ inline void sioq_lane_moe_m16_indirect_impl(
     const ulong expert_word_base = ulong(job.expert_id) * ulong(params.stride_expert >> 2u);
     const ulong tile_word_base   = expert_word_base + ulong(n_tile) * ulong(total_g128) * ulong(GROUP_WORDS);
     const ulong expert_scale_base = ulong(job.expert_id) * ulong(max(1u, (params.N + 127u) >> 7u)) * ulong(total_g128);
-    const uint cb_mode = ((params.flags & SIOQ_FLAG_CB_POP25) != 0u) ? 1u : 0u;
     const float sub_scale = 1.0f;
 
     for (uint mt = 0u; mt < job.m_tiles; ++mt) {
@@ -589,7 +582,7 @@ inline void sioq_lane_moe_m16_indirect_impl(
             const bool state12 = (params.flags & SIOQ_FLAG_STATE12) != 0u;
             // Half 0 (k = 0..63)
             {
-                sioq_trellis_decode_k64<RATE_Q4, false, 0u>(wd, dummy_st, state12, cb_mode, b2);
+                sioq_trellis_decode_k64<RATE_Q4, false, 0u>(wd, dummy_st, state12, b2);
                 const uint k_col = (g << 7u);
                 #pragma unroll
                 for (uint r_loc = 0u; r_loc < 16u; ++r_loc) {
@@ -609,7 +602,7 @@ inline void sioq_lane_moe_m16_indirect_impl(
             }
             // Half 1 (k = 64..127)
             {
-                sioq_trellis_decode_k64<RATE_Q4, false, 1u>(wd, dummy_st, state12, cb_mode, b2);
+                sioq_trellis_decode_k64<RATE_Q4, false, 1u>(wd, dummy_st, state12, b2);
                 const uint k_col = (g << 7u) + 64u;
                 #pragma unroll
                 for (uint r_loc = 0u; r_loc < 16u; ++r_loc) {
@@ -762,7 +755,6 @@ kernel void sioq_lane_gemm_sv_tmpl(
     constexpr uint GROUP_WORDS = 32u * RATE_Q4;
     const bool state12    = (params.flags & SIOQ_FLAG_STATE12) != 0u;
     const bool apply_sv   = (params.flags & SIOQ_FLAG_FUSED_SV_FWHT) != 0u;
-    const uint cb_mode    = ((params.flags & SIOQ_FLAG_CB_POP25) != 0u) ? 1u : 0u;
     const float sub_scale = 1.0f;
 
     tensor<device half, SioqDE2, tensor_inline> a_ten(
@@ -801,7 +793,7 @@ kernel void sioq_lane_gemm_sv_tmpl(
 
         // Half 0 (k = 0..63)
         {
-            sioq_trellis_decode_k64<RATE_Q4, OPEN_CHAIN, 0u>(wd, open_st, state12, cb_mode, b2);
+            sioq_trellis_decode_k64<RATE_Q4, OPEN_CHAIN, 0u>(wd, open_st, state12, b2);
             const int k_col0 = int(g << 7u);
             #pragma unroll
             for (uint m = 0u; m < 4u; ++m) {
@@ -817,7 +809,7 @@ kernel void sioq_lane_gemm_sv_tmpl(
         }
         // Half 1 (k = 64..127)
         {
-            sioq_trellis_decode_k64<RATE_Q4, OPEN_CHAIN, 1u>(wd, open_st, state12, cb_mode, b2);
+            sioq_trellis_decode_k64<RATE_Q4, OPEN_CHAIN, 1u>(wd, open_st, state12, b2);
             const int k_col1 = int((g << 7u) + 64u);
             #pragma unroll
             for (uint m = 0u; m < 4u; ++m) {

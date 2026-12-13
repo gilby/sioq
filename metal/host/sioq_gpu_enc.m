@@ -139,7 +139,7 @@ typedef struct {
 } SioqGpuEncCtx;
 
 static bool valid_gpu_codebook(uint32_t codebook) {
-    return (codebook == 0u || codebook == 1u || codebook == 7u || codebook == 8u);
+    return codebook == (uint32_t)SIOQ_CB_POP25;
 }
 
 // ============================================================================
@@ -159,33 +159,21 @@ static bool valid_rate_q4(uint16_t rate_q4) {
 // Empirically matched scale multiplier relative to (tile_rms / cb_rms) for
 // Gaussian 2D-FWHT-128 rotated tiles across quarter-step rates.
 static float optimal_scale_mult(const SioqGpuEncCtx *c, uint32_t codebook, uint16_t rate_q4) {
-    const float cb_rms = (codebook < 10u && c->cb_rms[codebook] > 0.0f) ? c->cb_rms[codebook] : 1.24082f;
-    float opt = 1.12f;
-    if (codebook == 8u) {
-        // POP25 integer [-12..+12] (RMS=sqrt(6)) optimal scale multipliers
-        switch (rate_q4) {
-            case  8u: opt = 1.00f; break;
-            case  9u: opt = 1.03f; break;
-            case 10u: opt = 1.05f; break;
-            case 11u: opt = 1.07f; break;
-            case 12u: opt = 1.10f; break;
-            case 13u: opt = 1.12f; break;
-            case 14u: opt = 1.14f; break;
-            case 16u: opt = 1.18f; break;
-            default:  opt = 1.08f; break;
-        }
-        return opt / cb_rms;
-    }
+    const float cb_rms = (codebook < 10u && c->cb_rms[codebook] > 0.0f) ? c->cb_rms[codebook] : 2.44949f;
+    float opt = 1.08f;
+    // POP25 integer [-12..+12] (RMS=sqrt(6)) optimal scale multipliers:
+    // low rates (2.0..3.0b) peak around 1.00..1.08; higher rates (3.5..4.0b)
+    // utilize wider integer levels so smaller step size maximizes SQNR.
     switch (rate_q4) {
-        case  8u: opt = 0.99f; break;
-        case  9u: opt = 1.05f; break;
-        case 10u: opt = 1.06f; break;
-        case 11u: opt = 1.08f; break;
-        case 12u: opt = 1.12f; break;
-        case 13u: opt = 1.14f; break;
-        case 14u: opt = 1.18f; break;
-        case 16u: opt = 1.20f; break;
-        default:  opt = 1.12f; break;
+        case  8u: opt = 1.00f; break;
+        case  9u: opt = 1.03f; break;
+        case 10u: opt = 1.05f; break;
+        case 11u: opt = 1.07f; break;
+        case 12u: opt = 1.06f; break;
+        case 13u: opt = 1.00f; break;
+        case 14u: opt = 0.90f; break;
+        case 16u: opt = 0.78f; break;
+        default:  opt = 1.00f; break;
     }
     return opt / cb_rms;
 }
@@ -409,19 +397,15 @@ void *sioq_gpu_enc_create(const char *metal_dir) {
         c->psoPack        = psoPack;
         c->psoHessianProx = psoHessianProx;
 
-        // Precompute exact 12-bit codebook RMS for supported procedural codebooks (0=EXL3_HASH16, 8=POP25)
+        // Precompute exact 12-bit codebook RMS for POP25 (SIOQ_CB_POP25 = 8)
         float lut[4096];
-        const int cbs[2] = { 0, 8 };
-        for (int ci = 0; ci < 2; ++ci) {
-            int cb = cbs[ci];
-            sioq_codebook_fill_lut12((sioq_codebook_t)cb, lut);
-            double ss = 0.0;
-            for (int i = 0; i < 4096; ++i) {
-                double v = (double)lut[i];
-                ss += v * v;
-            }
-            c->cb_rms[cb] = (float)sqrt(ss / 4096.0);
+        sioq_codebook_fill_lut12(SIOQ_CB_POP25, lut);
+        double ss = 0.0;
+        for (int i = 0; i < 4096; ++i) {
+            double v = (double)lut[i];
+            ss += v * v;
         }
+        c->cb_rms[SIOQ_CB_POP25] = (float)sqrt(ss / 4096.0);
 
         // Choose chunk target based on GPU working set (16,384 vecs saturates 80c M5 Ultra!)
         const uint64_t ws = dev.recommendedMaxWorkingSetSize;

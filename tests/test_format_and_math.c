@@ -167,7 +167,7 @@ static void test_container_multishard_roundtrip(void) {
         desc.act_mode = (tiers[i] == SIOQ_TIER_HI8) ? SIOQ_ACT_I8_ROT : SIOQ_ACT_FP16;
         desc.rotation = SIOQ_ROT_H128;
         desc.scale_mode = (tiers[i] == SIOQ_TIER_HI8) ? SIOQ_SCALE_HI_ROW_F16 : SIOQ_SCALE_TILE128_FP16;
-        desc.codebook = SIOQ_CB_EXL3_HASH16;
+        desc.codebook = (tiers[i] == SIOQ_TIER_TRELLIS_I8) ? SIOQ_CB_POP25 : SIOQ_CB_NONE;
         desc.rate_q4 = SIOQ_RATE_300;
         desc.state_bits = 16u;
         desc.rows = (tiers[i] == SIOQ_TIER_HI8) ? 256u : 1024u;
@@ -358,27 +358,10 @@ static void test_fwht128_2d_and_kurtosis(void) {
 }
 
 static void test_codebooks_remap_stripes(void) {
-    /* 1. Active codebooks: EXL3_HASH16 (RMS ~= 1.244) and POP25 (mean ~= 0, RMS ~= sqrt(6) ~= 2.449) */
+    /* 1. Active trellis codebook: POP25 (mean ~= 0, RMS ~= sqrt(6) ~= 2.449); NONE evaluates to 0 */
     float *lut16 = (float *)malloc(65536u * sizeof(float));
     float *lut12 = (float *)malloc(4096u * sizeof(float));
-    {
-        sioq_codebook_fill_lut16(SIOQ_CB_EXL3_HASH16, lut16);
-        sioq_codebook_fill_lut12(SIOQ_CB_EXL3_HASH16, lut12);
-        double sum = 0.0, sum2 = 0.0;
-        for (uint32_t s = 0; s < 65536u; s++) {
-            double v = (double)lut16[s];
-            sum += v;
-            sum2 += v * v;
-        }
-        double mean = sum / 65536.0;
-        double rms = sqrt(sum2 / 65536.0);
-        CHECK(fabs(rms - 1.244) < 0.05, "EXL3_HASH16 RMS=%.5f not ~= 1.244", rms);
-        CHECK(fabs(mean) < 0.02, "EXL3_HASH16 mean=%.5f not ~= 0.0", mean);
-        for (uint32_t s = 0; s < 4096u; s++) {
-            CHECK(lut12[s] == lut16[s << 4], "EXL3_HASH16 lut12[%u] != lut16[%u]", s, s << 4);
-        }
-        printf("[PASS] Codebook EXL3_HASH16: mean=%+.5f, RMS=%.5f\n", mean, rms);
-    }
+    CHECK(sioq_codebook_eval(0x1234u, SIOQ_CB_NONE) == 0.0f, "SIOQ_CB_NONE must evaluate to 0.0f");
     {
         sioq_codebook_fill_lut16(SIOQ_CB_POP25, lut16);
         sioq_codebook_fill_lut12(SIOQ_CB_POP25, lut12);
@@ -497,15 +480,15 @@ static void test_v6_features_and_v5_compat(void) {
                               SIOQ_HDR_FLAG_PAIR_MAJOR;
     CHECK(sioq_writer_set_flags(w6, v6_flags) == SIOQ_OK, "set_flags failed");
 
-    /* 4-expert heterogeneous bank: E0=MXFP4, E1=3.00b EXL3, E2=2.50b POP25, E3=1.75b POP25 */
+    /* 4-expert heterogeneous bank: E0=MXFP4, E1=3.00b POP25, E2=2.50b POP25, E3=1.75b POP25 */
     uint8_t bank_data[4096];
     uint8_t bank_scales[512];
     memset(bank_data, 0xA5, sizeof(bank_data));
     memset(bank_scales, 0x7A, sizeof(bank_scales));
     sioq_expert_tier_entry_t entries[4];
     memset(entries, 0, sizeof(entries));
-    entries[0] = (sioq_expert_tier_entry_t){0u, SIOQ_TIER_MXFP4, 0u, 0u, 0u, 1024u, 0ULL, 0u, 128u};
-    entries[1] = (sioq_expert_tier_entry_t){1u, SIOQ_TIER_TRELLIS_I8, SIOQ_RATE_300, SIOQ_CB_EXL3_HASH16, SIOQ_EXPERT_FLAG_PAIR_MAJOR, 1024u, 1024ULL, 128u, 128u};
+    entries[0] = (sioq_expert_tier_entry_t){0u, SIOQ_TIER_MXFP4, 0u, SIOQ_CB_NONE, 0u, 1024u, 0ULL, 0u, 128u};
+    entries[1] = (sioq_expert_tier_entry_t){1u, SIOQ_TIER_TRELLIS_I8, SIOQ_RATE_300, SIOQ_CB_POP25, SIOQ_EXPERT_FLAG_PAIR_MAJOR, 1024u, 1024ULL, 128u, 128u};
     entries[2] = (sioq_expert_tier_entry_t){2u, SIOQ_TIER_TRELLIS_I8, SIOQ_RATE_250, SIOQ_CB_POP25, 0u, 1024u, 2048ULL, 256u, 128u};
     entries[3] = (sioq_expert_tier_entry_t){3u, SIOQ_TIER_TRELLIS_I8, SIOQ_RATE_175, SIOQ_CB_POP25, SIOQ_EXPERT_FLAG_DIRICHLET_FLOORED, 1024u, 3072ULL, 384u, 128u};
 
@@ -610,6 +593,7 @@ static void test_v61_tp_sharding(void) {
         exps[e].expert_id = e;
         exps[e].sub_tier = (e < 2u) ? SIOQ_TIER_MXFP4 : SIOQ_TIER_TRELLIS_I8;
         exps[e].rate_q4 = (e < 2u) ? 0u : ((e < 4u) ? SIOQ_RATE_300 : SIOQ_RATE_250);
+        exps[e].codebook = (e < 2u) ? SIOQ_CB_NONE : SIOQ_CB_POP25;
         exps[e].data_bytes = (e < 2u) ? 4096u : ((e < 4u) ? 3072u : 2560u);
         exps[e].data_rel_off = eoff;
         exps[e].scale_rel_off = esoff;
@@ -843,7 +827,7 @@ static void test_wide_fwht_weights_sha_and_unassigned_ids(void) {
         td.act_mode = SIOQ_ACT_I8_ROT;
         td.rotation = SIOQ_ROT_HWIDE;
         td.scale_mode = SIOQ_SCALE_HI_ROW_F16;
-        td.codebook = SIOQ_CB_EXL3_HASH16;
+        td.codebook = SIOQ_CB_NONE;
         td.rate_q4 = 32u;
         td.rows = 32u;
         td.cols = 64u;
@@ -874,6 +858,15 @@ static void test_wide_fwht_weights_sha_and_unassigned_ids(void) {
             bad.codebook = freed_cbs[i];
             CHECK(sioq_writer_add_tensor(wt, &bad, mat_w, sizeof(mat_w), mat_s, sizeof(mat_s), NULL, 0u) == SIOQ_ERR_UNSUPPORTED,
                   "writer must reject freed codebook %u", freed_cbs[i]);
+        }
+        {
+            /* TRELLIS_I8 with SIOQ_CB_NONE (0) must fail closed (requires SIOQ_CB_POP25) */
+            sioq_tensor_desc_t bad = td;
+            snprintf(bad.name, sizeof(bad.name), "bad.trellis.cb0");
+            bad.tier = SIOQ_TIER_TRELLIS_I8;
+            bad.codebook = SIOQ_CB_NONE;
+            CHECK(sioq_writer_add_tensor(wt, &bad, mat_w, sizeof(mat_w), mat_s, sizeof(mat_s), NULL, 0u) == SIOQ_ERR_UNSUPPORTED,
+                  "writer must reject TRELLIS_I8 with SIOQ_CB_NONE");
         }
         const uint32_t freed_scales[3] = { 4u, 8u, 14u };
         for (size_t i = 0u; i < 3u; ++i) {

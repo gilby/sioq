@@ -12,7 +12,7 @@ extern "C" {
 /* =========================================================================
  * SIOQ Core Math Primitives
  * - Orthonormal 1D / 2D FWHT-128 & Wide FWHT (<=4096) with deterministic signs
- * - Procedural 16-bit codebooks: POP25 (universal direct-INT8) & EXL3_HASH16
+ * - Procedural 16-bit codebook: POP25 (universal direct-INT8)
  * - Pre-M5 layout remap S(l) = (l & ~9) | ((l >> 3) & 1) | ((l & 1) << 3)
  * - Coalesced 32-lane uint4/uint2/uint stripe packer & unpacker
  * ========================================================================= */
@@ -41,7 +41,7 @@ void sioq_fwht128_2d_inverse(float *tile_128x128,
 /* Excess kurtosis (Fisher definition: E[(x-mu)^4]/sigma^4 - 3) */
 double sioq_excess_kurtosis(const float *x, size_t n);
 
-/* Procedural 16-bit state -> float codebook value (POP25 or EXL3_HASH16). */
+/* Procedural 16-bit state -> float codebook value (POP25). */
 float sioq_codebook_eval(uint16_t state16, sioq_codebook_t cb);
 
 /* Direct-to-INT8 universal 25-level POP25 codebook (SIOQ_CB_POP25, v0.9.0):

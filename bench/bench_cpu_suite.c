@@ -54,8 +54,8 @@ static void bench_fwht(void) {
 static void bench_trellis(void) {
     float lut12[4096];
     float lut16[65536];
-    sioq_codebook_fill_lut12(SIOQ_CB_EXL3_HASH16, lut12);
-    sioq_codebook_fill_lut16(SIOQ_CB_EXL3_HASH16, lut16);
+    sioq_codebook_fill_lut12(SIOQ_CB_POP25, lut12);
+    sioq_codebook_fill_lut16(SIOQ_CB_POP25, lut16);
 
     float w[128];
     for (int i = 0; i < 128; i++) w[i] = rng_gauss();
@@ -76,10 +76,10 @@ static void bench_trellis(void) {
                 sioq_trellis_cfg_t cfg = {
                     .rate_q4 = rates[ri],
                     .state_bits = sb,
-                    .codebook = SIOQ_CB_EXL3_HASH16,
+                    .codebook = SIOQ_CB_POP25,
                     .open_chain = (open != 0),
                     .max_closures = 2,
-                    .scale_override = 1.0f
+                    .scale_override = 0.45f
                 };
                 int iters = (sb == 12u) ? 40 : 4;
                 uint32_t words[16];
@@ -89,12 +89,12 @@ static void bench_trellis(void) {
 
                 double t0 = now_sec();
                 for (int it = 0; it < iters; it++) {
-                    sioq_trellis_encode_128(w, &cfg, lut, 1.0f, words, &seed, &closed);
+                    sioq_trellis_encode_128(w, &cfg, lut, 0.45f, words, &seed, &closed);
                     if (closed) n_closed++;
                 }
                 double dt = now_sec() - t0;
                 float dec[128];
-                sioq_trellis_decode_128(words, seed, &cfg, lut, 1.0f, dec);
+                sioq_trellis_decode_128(words, seed, &cfg, lut, 0.45f, dec);
                 double sig = 0.0, err = 0.0;
                 for (int i = 0; i < 128; i++) {
                     sig += (double)w[i] * w[i];

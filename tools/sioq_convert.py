@@ -145,7 +145,7 @@ SIOQ_SCALE_HI4_ROW_U4 = 15
 
 SIOQ_EXPERT_FLAG_HOT_CONTIG = 1 << 3
 
-SIOQ_CB_EXL3_HASH16 = 0
+SIOQ_CB_NONE = 0
 # 1..7 unassigned
 SIOQ_CB_POP25 = 8
 
@@ -178,7 +178,7 @@ PROFILE_NAME_TO_ENUM: Dict[str, int] = {
 }
 
 CODEBOOK_NAME_TO_ENUM: Dict[str, int] = {
-    "exl3": SIOQ_CB_EXL3_HASH16,
+    "none": SIOQ_CB_NONE,
     "pop25": SIOQ_CB_POP25,
 }
 
@@ -1430,7 +1430,7 @@ def convert_safetensors_to_sioq(
                     cfg = SioqTrellisCfg(
                         rate_q4=rate_q4,
                         state_bits=state_bits,
-                        codebook=SIOQ_CB_EXL3_HASH16,
+                        codebook=SIOQ_CB_POP25,
                         open_chain=open_chain,
                         max_closures=3,
                         scale_override=0.0,
@@ -1475,7 +1475,7 @@ def convert_safetensors_to_sioq(
                             cols,
                             rate_q4,
                             open_chain,
-                            SIOQ_CB_EXL3_HASH16,
+                            SIOQ_CB_POP25,
                             seed_l,
                             seed_r,
                             out_striped,
@@ -1495,7 +1495,7 @@ def convert_safetensors_to_sioq(
                                 0,
                                 rate_q4,
                                 open_chain,
-                                SIOQ_CB_EXL3_HASH16,
+                                SIOQ_CB_POP25,
                                 seed_l,
                                 seed_r,
                                 ctypes.cast(st_base_addr + eid * e_sg_bytes, ctypes.POINTER(ctypes.c_uint8)),
@@ -1514,7 +1514,7 @@ def convert_safetensors_to_sioq(
                     cfg = SioqTrellisCfg(
                         rate_q4=rate_q4,
                         state_bits=state_bits,
-                        codebook=SIOQ_CB_EXL3_HASH16,
+                        codebook=SIOQ_CB_POP25,
                         open_chain=open_chain,
                         max_closures=3,
                         scale_override=0.0,
@@ -1563,7 +1563,7 @@ def convert_safetensors_to_sioq(
                 desc.act_mode = SIOQ_ACT_FP16
                 desc.rotation = SIOQ_ROT_H128
                 desc.scale_mode = SIOQ_SCALE_TILE128_FP16
-                desc.codebook = SIOQ_CB_EXL3_HASH16
+                desc.codebook = SIOQ_CB_POP25
                 desc.rate_q4 = rate_q4
                 desc.state_bits = state_bits
                 desc.rot_seed_left = seed_l
@@ -1781,7 +1781,7 @@ def _encode_stacked_p1_bank(
             cfg = SioqTrellisCfg(
                 rate_q4=rate_q4,
                 state_bits=state_bits,
-                codebook=SIOQ_CB_EXL3_HASH16,
+                codebook=SIOQ_CB_POP25,
                 open_chain=open_chain,
                 max_closures=3,
                 scale_override=0.0,
@@ -1846,7 +1846,7 @@ def _encode_stacked_p1_bank(
                     0,
                     rate_q4,
                     open_chain,
-                    SIOQ_CB_EXL3_HASH16,
+                    SIOQ_CB_POP25,
                     seed_l,
                     seed_r,
                     e_st_ptr,
@@ -1860,7 +1860,7 @@ def _encode_stacked_p1_bank(
             cfg = SioqTrellisCfg(
                 rate_q4=rate_q4,
                 state_bits=state_bits,
-                codebook=SIOQ_CB_EXL3_HASH16,
+                codebook=SIOQ_CB_POP25,
                 open_chain=open_chain,
                 max_closures=3,
                 scale_override=0.0,
@@ -1910,7 +1910,7 @@ def _encode_stacked_p1_bank(
     desc.act_mode = SIOQ_ACT_FP16
     desc.rotation = SIOQ_ROT_H128
     desc.scale_mode = SIOQ_SCALE_TILE128_FP16
-    desc.codebook = SIOQ_CB_EXL3_HASH16
+    desc.codebook = SIOQ_CB_POP25
     desc.rate_q4 = rate_q4
     desc.state_bits = state_bits
     desc.rows = total_rows
@@ -2201,7 +2201,7 @@ def convert_glm53_hybrid(
             "state_bits": state_bits,
             "open_chain": open_chain,
             "rotation": "fwht128_2d_signs",
-            "codebook": "exl3_hash16",
+            "codebook": "pop25",
             "shard_gib": shard_gib,
             "num_experts": num_experts_seen,
             "converted_layers": selected_layers,
@@ -2824,7 +2824,7 @@ def convert_dsv41(
             "state_bits": 0 if mode == "dsv41-l0" else state_bits,
             "open_chain": False if mode == "dsv41-l0" else open_chain,
             "rotation": "none" if mode == "dsv41-l0" else "fwht128_2d_signs",
-            "codebook": "none" if mode == "dsv41-l0" else "exl3_hash16",
+            "codebook": "none" if mode == "dsv41-l0" else "pop25",
             "shard_gib": shard_gib,
             "num_experts": len(next(iter(layer_exps.values()))) if layer_exps else 384,
             "converted_layers": selected_layers,
@@ -3303,7 +3303,7 @@ def convert_dsv41_v6_mixed(
                             cfg = SioqTrellisCfg(
                                 rate_q4=rate_q4,
                                 state_bits=state_bits,
-                                codebook=SIOQ_CB_EXL3_HASH16,
+                                codebook=SIOQ_CB_POP25,
                                 open_chain=False,
                                 max_closures=3,
                                 scale_override=0.0,
@@ -3341,7 +3341,7 @@ def convert_dsv41_v6_mixed(
                                 0,
                                 rate_q4,
                                 False,
-                                SIOQ_CB_EXL3_HASH16,
+                                SIOQ_CB_POP25,
                                 seed_l,
                                 seed_r,
                                 e_st.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
@@ -3353,7 +3353,7 @@ def convert_dsv41_v6_mixed(
                             cfg = SioqTrellisCfg(
                                 rate_q4=rate_q4,
                                 state_bits=state_bits,
-                                codebook=SIOQ_CB_EXL3_HASH16,
+                                codebook=SIOQ_CB_POP25,
                                 open_chain=False,
                                 max_closures=3,
                                 scale_override=0.0,
@@ -3384,7 +3384,7 @@ def convert_dsv41_v6_mixed(
                             expert_id=e,
                             sub_tier=SIOQ_TIER_TRELLIS_I8,
                             rate_q4=rate_q4,
-                            codebook=SIOQ_CB_EXL3_HASH16,
+                            codebook=SIOQ_CB_POP25,
                             flags=(1 << 4) if state_bits == 12 else 0,
                             data_bytes=len(d_bytes_e),
                             data_rel_off=d_off,
@@ -3408,7 +3408,7 @@ def convert_dsv41_v6_mixed(
                 desc.act_mode = SIOQ_ACT_FP16
                 desc.rotation = SIOQ_ROT_H128
                 desc.scale_mode = SIOQ_SCALE_NONE
-                desc.codebook = SIOQ_CB_EXL3_HASH16
+                desc.codebook = SIOQ_CB_POP25
                 desc.rate_q4 = 11
                 desc.state_bits = state_bits
                 desc.rows = out_dim
@@ -3613,7 +3613,7 @@ def convert_dsv41_v6_mixed(
             "hot_cold_split": True,
             "state_bits": state_bits,
             "rotation": "fwht128_2d_signs",
-            "codebook": "exl3_hash16",
+            "codebook": "pop25",
             "num_experts": num_experts,
             "converted_layers": selected_layers,
             "passthrough_tensors": passthrough_names,

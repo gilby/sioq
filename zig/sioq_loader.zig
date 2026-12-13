@@ -360,7 +360,7 @@ pub fn scaleBufferIsFinite(dtype: ScaleDtype, buf: []const u8) bool {
 }
 
 pub const Codebook = enum(u32) {
-    exl3_hash16 = 0,
+    none = 0,
     // 1..7 unassigned
     pop25 = 8,
     // 9+ unassigned
@@ -447,7 +447,7 @@ pub fn tierSupportedByVersion(tier: u32, max_version_major: u16) bool {
 }
 
 pub fn codebookIsValid(codebook: u32) bool {
-    return codebook == @intFromEnum(Codebook.exl3_hash16) or
+    return codebook == @intFromEnum(Codebook.none) or
         codebook == @intFromEnum(Codebook.pop25);
 }
 
@@ -699,6 +699,11 @@ pub const SioqLoader = struct {
                 return error.Unsupported;
             }
             if (!codebookIsValid(d.codebook) or !scaleModeIsValid(d.scale_mode)) {
+                return error.Unsupported;
+            }
+            if (d.tier == @intFromEnum(Tier.trellis_i8) and
+                d.codebook != @intFromEnum(Codebook.pop25))
+            {
                 return error.Unsupported;
             }
             if (max_version_major <= VERSION_MAJOR_V8 and
@@ -1059,7 +1064,7 @@ test "sioq_loader wire sizes, crc32c, hot-fast tiers, pop25, and memory policy" 
     for ([_]u32{ 7, 8, 10, 11, 15, 18, 19 }) |t| {
         try std.testing.expect(!tierSupportedByVersion(t, VERSION_MAJOR_V9));
     }
-    try std.testing.expect(codebookIsValid(@intFromEnum(Codebook.exl3_hash16)));
+    try std.testing.expect(codebookIsValid(@intFromEnum(Codebook.none)));
     try std.testing.expect(codebookIsValid(@intFromEnum(Codebook.pop25)));
     for ([_]u32{ 1, 2, 3, 4, 5, 6, 7, 9 }) |cb| {
         try std.testing.expect(!codebookIsValid(cb));

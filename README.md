@@ -25,7 +25,7 @@ One shared 256-byte container format produces lean, page-aligned weight packs fo
 - **Strict Two-Layer Separation + Lossless Single-Pass Repack (`SIOQ_ABI_CANONICAL = 16`, `tools/sioq_repack.py`):** Quantize once into a canonical unswizzled distribution pack (`-canonical-i8` or `-canonical-mxfp`, `SIOQ_HDR_FLAG_CANONICAL = 1u << 24`) and losslessly repack in one sequential I/O pass (`sioq_repack_abi()`) to any runtime GPU ABI (`nax`, `sm12x`, `gfx115x`, `xe2`, `sm90`, `cdna3`, `cdna4`, `rdna4`) with **bit-identical library-computed `weights_sha256` (`sioq_compute_weights_sha256()`)**, `0-ULP` dequant parity, and automatic `AMD CDNA 3` `FP8 E4M3FN → E4M3FNUZ` (`0x80 → 0x00` NaN scrub + exact `×2` scale re-bias).
 - **Standardized Family H (`HI8` / `HI6` / `HI4` + Native `MXFP4` / `NVFP4` / `FP6_E2M3` / `FP8_E4M3`):**
   - Clean-room canonical Hadamard direct-`INT8` tiers (`SIOQ_TIER_HI8 = 17`, `SIOQ_TIER_HI6 = 23`, `SIOQ_TIER_HI4 = 24`) with mandatory MSE-clipping (`SIOQ_TFLAG_MSE_CLIPPED`), `scales`-packed `HI4` super-scales (`aux_bytes = 0`), selective Wide-FWHT (`SIOQ_ROT_HWIDE = 2` on `o_proj`/`shared_down`/`lm_head`), shared per-layer MoE rotation seeds (`SIOQ_TFLAG_SHARED_MOE_SEED`), and zero-drain **`SIOQ_SCALE_HI4_ROW_U4 = 15`** (`q_i8 = q_s4 * m_g ∈ [-112, +112]`).
-- **Standardized Family T (`POP25`, `SIOQ_CB_POP25 = 8`, `0.75–3.00 bpw`):** Universal direct-`INT8` closed `ring128` trellis codebook (`w=24`, `[-12..+12]`, `1 IMAD + 1 popc`) matching FP16 EXL3 through `3.00 bpw` with zero LUTs.
+- **Standardized Family T (`POP25`, `SIOQ_CB_POP25 = 8`, `0.75–3.00 bpw`):** Universal direct-`INT8` closed `ring128` trellis codebook (`w=24`, `[-12..+12]`, `1 IMAD + 1 popc`) with zero LUTs.
 - **Cross-Silicon Zero-Drain v0.9 Kernels (Hardware-Verified `0-ULP`):** Verified `0/8192` bit-exact parity for `k_sioq_act_rot_hwide_i8_tok`, `k_sioq_hi8_prefill_row`, `k_sioq_hi4_prefill_row`, `k_sioq_pop25_prefill`, and `k_sioq_pop25_decode` across **Apple Metal 4.1 NAX** (`metal/sioq_hi_kernels.metal`), **NVIDIA CUDA `sm_121a`** (`cuda/sioq_sm12x.cu`), **AMD ROCm/HIP `gfx1151`** (`hip/sioq_gfx115x.hip`), plus **Vulkan 1.3 `VK_KHR_cooperative_matrix`** (`vulkan/*.comp` + `vulkan/sioq_vulkan.c`, all 6 SPIR-V variants `spirv-val` verified, with Intel `Xe2` `SIMD16` `8×16×32` and `64 MiB` discrete PCIe VRAM staging).
 - **SAGE Sensitivity Bit Allocator & Offline Static-Graph Exporter (`tools/sioq_planner.py`, `tools/sioq_export.py`):** Greedy marginal-distortion-per-byte tier allocator enforcing whole-tensor floors (`router/ssm/norm = BF16`, `lm_head >= 6 bpw`, `non_lm <= 1.2 GiB`) and fail-closed `sioq_export_graph` targeting `ane-coreml`, `xdna2-aie`, `intel-npu-ov`, `hexagon-qnn`, `tpu-pallas`, and `trainium2-neuron` (strictly rejecting procedural Family T `POP25`).
 
@@ -140,11 +140,24 @@ python3 tools/sioq_planner.py --all
 # Evaluate HI8 / HI6 / HI4_ROW_U4 / HI4_G128_U4 vs Q6_g64 / Q4_g64 / NVFP4 offline codec quality gate
 python3 tools/sioq_hi_eval.py --self-test
 
-# Pack a canonical v0.9.0 container (quantize once: --recipe hi-i8 or mxfp)
+# Pack a canonical v0.9.1 container (quantize once: --recipe hi-i8 or mxfp; supports resumable --work-dir/--resume & --expert-tier POP25_*)
 python3 tools/sioq_pack_model.py \
     --input /path/to/model_dir \
     --output /path/to/model_canonical_sioq \
-    --abi canonical --recipe hi-i8
+    --abi canonical --recipe hi-i8 --work-dir /tmp/sioq_work --resume
+
+# Distributed / multi-worker layer-sharded packing (bit-identical weights_sha256 to single-process pack)
+python3 tools/sioq_pack_dist.py \
+    --input /path/to/model_dir \
+    --output /path/to/model_canonical_sioq \
+    --work-dir /tmp/sioq_dist_work --local-workers 4 \
+    --abi canonical --recipe hi-i8 --expert-tier POP25_250 --gpu
+
+# Generate & fail-closed validate a .sioq-scales (SIOQSC01) Hessian-weighted FP16 scale-only calibration sidecar
+python3 tools/sioq_heal_scales.py \
+    --base /path/to/model_canonical_sioq \
+    --ref /path/to/model_dir \
+    --out /path/to/model_canonical_sioq/model.sioq-scales
 
 # Losslessly repack canonical container to any silicon ABI (0-ULP, identical weights_sha256)
 python3 tools/sioq_repack.py /path/to/model_canonical_sioq /path/to/model_nax_sioq --abi nax
@@ -159,6 +172,34 @@ python3 tools/sioq_convert.py \
     --mode dsv41-v6-mixed --profile P1_MIXED \
     --router-histogram /path/to/router_histogram.json --verify
 ```
+
+## Credits & Acknowledgements
+
+SiOQ is an independent, clean-room binary container specification and kernel/tooling stack that builds upon open research, industry numeric standards, and foundational systems algorithms:
+
+### Serving Engine
+- **[TensorFold](https://github.com/ashhart/TensorFold)** (`ashhart/TensorFold`): Upstream Zig/Metal/CUDA/ROCm inference engine forked at [`gilby/TensorFold` (`sioq` branch)](https://github.com/gilby/TensorFold/tree/sioq) for native SiOQ serving and cross-silicon verification.
+
+### Quantization, Rotation & Trellis Research
+- **QTIP & QuIP#** (Tseng et al., *QTIP: Quantization with Trellises and Incoherence Processing*; *QuIP#: Even Better LLM Quantization with Hadamard Incoherence and Lattice Codebooks*): Theoretical foundation for 2-sided randomized Fast Walsh-Hadamard incoherence processing (`ROT_H128` / `ROT_HWIDE`), circular trellis coding, and Viterbi quantization.
+- **Popcount-Binomial Direct-INT8 Trellis** (`@mmastrac` / `q7x`): Inspiration for SiOQ's zero-LUT `1 IMAD + 1 popcount` binomial direct-`INT8` trellis design (`SIOQ_CB_POP25`, `[-12..+12]`).
+- **GPTQ / OBQ** (Frantar et al., *GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers*): Block Cholesky / `LDL^T` Hessian error feedback used in SiOQ's router-weighted Hessian quantizer (`src/encoder/sioq_hessian.c`).
+- **QuaRot & SpinQuant** (Ashkboos et al.; Liu et al.): End-to-end Hadamard activation/weight rotation and online post-RoPE FWHT KV-cache rotation (`SIOQ_ACT_I8_ROT`, `SIOQ_KV_FMT_FWHT128_FP4`).
+- **QLoRA `NF4`** (Dettmers et al., *QLoRA: Efficient Finetuning of Quantized LLMs*): 16-level NormalFloat4 quantile LUT (`SIOQ_NF4_LUT[16]`) used in `SIOQ_PLE_ENC_NF4_ROW` compact Host PLE tables.
+- **MLX** (`ml-explore/mlx`): Affine group-64 `w = s * q + b` quantization convention reflected in `SIOQ_TIER_AFFINE_Q4_G64` and `SIOQ_TIER_AFFINE_Q6_G64`.
+
+### Numeric & Hardware Standards
+- **OCP Microscaling Formats (MX) Specification v1.0**: `FP8 E4M3FN`, `FP6 E2M3`, `MXFP4` (`E2M1`), and `UE8M0` shared block exponent formats.
+- **NVIDIA `NVFP4`** (Blackwell `K=16` `E2M1` + `E4M3FN` block scale + `FP32` tensor scale) & **CUDA** (`sm_70`–`sm_121a`).
+- **Apple Metal 4.1 NAX & Metal 3.2 SIMD** (cooperative tensors and `16 KiB` VM-aligned zero-copy `newBufferWithBytesNoCopy`).
+- **AMD ROCm/HIP** (`gfx1151` RDNA 3.5 WMMA, `hipHostRegisterMapped`, and CDNA 3 `E4M3FNUZ` guard) & **Khronos Vulkan** (`VK_KHR_cooperative_matrix`).
+- **Hugging Face `safetensors`**: Source checkpoint container ingested by SiOQ's conversion and packing tools.
+
+### Compression, Caching & Core Primitives
+- **tANS / Asymmetric Numeral Systems** (Jarek Duda): Row-framed 12-bit entropy coding used in `SIOQ_TIER_ENGRAM_TANS_FP8` (`src/core/sioq_tans.c`).
+- **ARC (Adaptive Replacement Cache)** (Nimrod Megiddo & Dharmendra S. Modha): Disk quota eviction policy for `.sioq-kv` prefix caches (`src/core/sioq_kv_cache.c`, `zig/siokv_cache.zig`).
+- **Suffix Automaton (SAM-Decoding)** (Blumer et al.): Linear-time `O(1)` amortized exact draft-token matching in `zig/sam_lookup.zig`.
+- **Hashing & PRNG Primitives**: **SplitMix64** (Steele, Lea, & Flood) for deterministic Hadamard sign generation, **CRC32C** (Castagnoli) for container and cache integrity, **XXH3** (Yann Collet) for `.sioq-kv` token-prefix hashing, and **FIPS 180-4 SHA-256** for provenance-independent `weights_sha256` identity.
 
 ## License
 

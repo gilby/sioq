@@ -273,7 +273,7 @@ static void test_non_monotone_ep_and_validators(void) {
         entries[eid].expert_id = eid;
         entries[eid].sub_tier = is_hot ? (uint16_t)SIOQ_TIER_MXFP4 : (uint16_t)SIOQ_TIER_TRELLIS_I8;
         entries[eid].rate_q4 = is_hot ? 16u : (uint16_t)SIOQ_RATE_250;
-        entries[eid].codebook = is_hot ? 0u : (uint16_t)SIOQ_CB_EXL3_HASH16;
+        entries[eid].codebook = is_hot ? (uint16_t)SIOQ_CB_NONE : (uint16_t)SIOQ_CB_POP25;
         entries[eid].flags = is_hot ? SIOQ_EXPERT_FLAG_HOT_CONTIG : 0u;
         entries[eid].data_bytes = eb;
         entries[eid].data_rel_off = (uint64_t)slot * eb;

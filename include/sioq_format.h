@@ -21,8 +21,8 @@ extern "C" {
  *     Family H (4.0-8.25 bpw) : Block-Hadamard direct-INT8 (HI8, HI6, HI4 with
  *                               MSE-clipped HI4_G128_U4 & zero-drain HI4_ROW_U4)
  *                               + Native OCP microscaling (MXFP4, NVFP4, FP6_E2M3, FP8_E4M3)
- *     Family T (0.75-3.00 bpw): Direct-INT8 closed ring128 trellis (POP25 universal,
- *                               EXL3_HASH16 compat) for capacity/fit tiers
+ *     Family T (0.75-3.00 bpw): Direct-INT8 closed ring128 trellis (POP25)
+ *                               for capacity/fit tiers
  * - Strict Two-Layer Separation: canonical unswizzled distribution (SIOQ_ABI_CANONICAL=16)
  *   + single-pass lossless tile repack (sioq_repack_abi) preserving library-computed
  *   logical identity (sioq_compute_weights_sha256).
@@ -106,7 +106,7 @@ typedef enum {
     SIOQ_TIER_FP8_E4M3          = 3,   /* Native OCP FP8 E4M3 (8.25 bpw) */
     SIOQ_TIER_MXFP4             = 4,   /* Native OCP MXFP4 K=32 E2M1 + UE8M0 (4.25 bpw) */
     SIOQ_TIER_NVFP4             = 5,   /* Native NVFP4 K=16 E2M1 + E4M3 + FP32 global scale (4.50 bpw) */
-    SIOQ_TIER_TRELLIS_I8        = 6,   /* 32x128 closed circular ring trellis (0.75..5.00 bpw, POP25 / EXL3 compat) */
+    SIOQ_TIER_TRELLIS_I8        = 6,   /* 32x128 closed circular ring trellis (0.75..5.00 bpw, POP25 direct-INT8) */
     /* 7, 8: unassigned (available for future reuse) */
     SIOQ_TIER_ENGRAM_TANS_FP8   = 9,   /* 256B row-framed tANS FP8 + packed E8M0 scales */
     /* 10, 11: unassigned (available for future reuse) */
@@ -284,9 +284,10 @@ typedef enum {
 #define SIOQ_SCALE_MAX          ((uint32_t)SIOQ_SCALE_HI4_ROW_U4)
 
 /* Active trellis codebooks (numeric wire IDs kept stable; unassigned slots
- * 1..7 and >=9 are rejected fail-closed and available for future reuse). */
+ * 1..7 and >=9 are rejected fail-closed and available for future reuse).
+ * Non-trellis tiers set codebook = SIOQ_CB_NONE (0); TRELLIS_I8 requires SIOQ_CB_POP25 (8). */
 typedef enum {
-    SIOQ_CB_EXL3_HASH16         = 0,   /* Procedural 16-bit hash -> fp16 (published pack compat) */
+    SIOQ_CB_NONE                = 0,   /* Non-trellis tensors (no trellis codebook) */
     /* 1..7: unassigned (available for future reuse) */
     SIOQ_CB_POP25               = 8    /* v0.9.0: Universal 25-level popcount(mix16(s) >> 8) - 12 in {-12..+12} (0.75-3.00 bpw) */
 } sioq_codebook_t;
@@ -320,7 +321,7 @@ typedef struct __attribute__((packed)) {
     uint32_t expert_id;            /* 0 .. num_experts - 1 */
     uint16_t sub_tier;             /* SIOQ_TIER_MXFP4, NVFP4, AFFINE_Q4_G64, HI4, TRELLIS_I8 */
     uint16_t rate_q4;              /* 0 for native/Family H; 3..20 for trellis tiers */
-    uint16_t codebook;             /* sioq_codebook_t (EXL3_HASH16 or POP25) */
+    uint16_t codebook;             /* sioq_codebook_t (NONE for non-trellis; POP25 for TRELLIS_I8) */
     uint16_t flags;                /* SIOQ_EXPERT_FLAG_* */
     uint32_t data_bytes;           /* byte size of this expert's code slice */
     uint64_t data_rel_off;         /* 128B-aligned byte offset relative to tensor data_offset */
@@ -526,9 +527,9 @@ static inline bool sioq_tier_supported_by_version(uint32_t tier, uint16_t max_ve
     }
 }
 
-/* Utility: returns true if a codebook ID is active (EXL3_HASH16 or POP25; rejects unassigned slots). */
+/* Utility: returns true if a codebook ID is active (NONE or POP25; rejects unassigned slots). */
 static inline bool sioq_codebook_is_valid(uint32_t cb) {
-    return cb == (uint32_t)SIOQ_CB_EXL3_HASH16 || cb == (uint32_t)SIOQ_CB_POP25;
+    return cb == (uint32_t)SIOQ_CB_NONE || cb == (uint32_t)SIOQ_CB_POP25;
 }
 
 /* Utility: returns true if a scale mode ID is active (rejects unassigned slots 4, 8, 14, >15). */

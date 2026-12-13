@@ -568,7 +568,7 @@ static uint16_t choose_tile_scale_f16(const float tile[128 * 128],
         return sioq_f32_to_f16(0.0f);
     }
 
-    /* Normalize initial scale by codebook RMS (1.24411 for 1-mul half2 codebook). */
+    /* Normalize initial scale by codebook RMS (sqrt(6) ~= 2.44949 for POP25). */
     uint32_t lut_n = 1u << (uint32_t)cfg->state_bits;
     double cb_sq = 0.0;
     uint32_t cb_cnt = 0;
@@ -580,7 +580,7 @@ static uint16_t choose_tile_scale_f16(const float tile[128 * 128],
     float cb_rms = (cb_cnt > 0 && cb_sq > 0.0) ? (float)sqrt(cb_sq / (double)cb_cnt) : 1.0f;
     float base_sc = rms / cb_rms;
 
-    static const float cand_mult[3] = { 0.94f, 1.02f, 1.12f };
+    static const float cand_mult[3] = { 0.78f, 0.94f, 1.06f };
     sioq_trellis_cfg_t probe_cfg = *cfg;
     probe_cfg.open_chain = true;
 
@@ -645,6 +645,9 @@ sioq_status_t sioq_trellis_encode_matrix(const float *W,
     }
     if (!trellis_rate_valid(cfg->rate_q4) || (cfg->state_bits != 12u && cfg->state_bits != 16u)) {
         return SIOQ_ERR_INVALID_ARG;
+    }
+    if (cfg->codebook != SIOQ_CB_POP25) {
+        return SIOQ_ERR_UNSUPPORTED;
     }
     if (cfg->open_chain && !out_open_seeds) {
         return SIOQ_ERR_INVALID_ARG;
@@ -777,6 +780,9 @@ sioq_status_t sioq_trellis_decode_matrix(const uint8_t *striped,
     }
     if (!trellis_rate_valid(cfg->rate_q4) || (cfg->state_bits != 12u && cfg->state_bits != 16u)) {
         return SIOQ_ERR_INVALID_ARG;
+    }
+    if (cfg->codebook != SIOQ_CB_POP25) {
+        return SIOQ_ERR_UNSUPPORTED;
     }
     if (cfg->open_chain && !open_seeds) {
         return SIOQ_ERR_INVALID_ARG;
