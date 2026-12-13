@@ -722,261 +722,13 @@ hipError_t sioq_gfx115x_q6_aff_g64(
     return hipGetLastError();
 }
 
-/* =========================================================================
- * KERNEL 3: sioq_gfx115x_syav_iu8_wmma
- * Direct-INT8 SyAv t3 (3.0 bpw, 16x16 tiles) -> sdot4 decode & iu8 WMMA prefill
- * Exact 0-ULP parity vs sioq_u8_trellis_gemm_a8_ref(SIOQ_U8_CODE_T3, ...)!
- * ========================================================================= */
-
-__device__ __forceinline__ uint32_t d_syav_t3_step_i8x4(const uint32_t *tw, uint32_t step) {
-    static constexpr uint32_t kSyAv[4] = {0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu};
-    const uint32_t end_bit = (step + 1u) * 12u;
-    const uint32_t start   = (end_bit + 768u - 32u) % 768u;
-    const uint32_t w0      = start >> 5u;
-    const uint32_t boff    = start & 31u;
-    const uint32_t w1      = (w0 + 1u == 24u) ? 0u : (w0 + 1u);
-    const uint32_t x       = (boff == 0u) ? tw[w0] : ((tw[w0] << boff) | (tw[w1] >> (32u - boff)));
-    const uint32_t r1      = x * kSyAv[step & 3u];
-    const uint32_t m       = r1 & 0x87878787u;
-    const uint32_t q4      = (m + (m << 4u)) + r1;
-    return q4 ^ 0x80808080u;
-}
-
 __device__ __forceinline__ int32_t d_sdot4(uint32_t a4, uint32_t b4, int32_t acc) {
     /* RDNA 3 / 3.5 (gfx1151) native v_dot4_i32_iu8 (signed x signed) */
     return __builtin_amdgcn_sudot4(true, (int)a4, true, (int)b4, acc, false);
 }
 
-template <int MAX_M>
-__global__ void __launch_bounds__(64) k_syav_t3_decode_sdot4(
-    const int8_t   *__restrict__ A_i8,
-    const float    *__restrict__ act_row_scales,
-    const int32_t  *__restrict__ act_row_sums,
-    const uint32_t *__restrict__ W_tiles,
-    const uint16_t *__restrict__ w_row_scales_f16,
-    float           unit,
-    float          *__restrict__ Out,
-    uint32_t M, uint32_t N, uint32_t K) {
-    const uint32_t ti = blockIdx.x;
-    const uint32_t tid = threadIdx.x; /* 0..63 -> 2 Wave32s */
-    const uint32_t rr = tid >> 2u;    /* 0..15 */
-    const uint32_t cg = tid & 3u;     /* 0..3 */
-    const uint32_t n  = ti * 16u + rr;
-    if (ti * 16u >= N) return;
-
-    const uint32_t n_tiles_k = K >> 4u;
-    const uint32_t *tile_row_base = W_tiles + (size_t)ti * n_tiles_k * 24u;
-
-    __shared__ uint32_t smTW[24];
-
-    int32_t acc_s[MAX_M];
-    #pragma unroll
-    for (int m = 0; m < MAX_M; ++m) acc_s[m] = 0;
-
-    for (uint32_t tj = 0u; tj < n_tiles_k; ++tj) {
-        if (tid < 24u) smTW[tid] = tile_row_base[(size_t)tj * 24u + tid];
-        __syncthreads();
-
-        const uint32_t qs4 = d_syav_t3_step_i8x4(smTW, tid);
-        const uint32_t k_off = tj * 16u + cg * 4u;
-        #pragma unroll
-        for (int m = 0; m < MAX_M; ++m) {
-            if ((uint32_t)m < M) {
-                const uint32_t a4 = *(const uint32_t *)(A_i8 + (size_t)m * K + k_off);
-                acc_s[m] = d_sdot4(a4, qs4, acc_s[m]);
-            }
-        }
-        __syncthreads();
-    }
-
-    const float c_shift = (float)(32768 - 32347) * (1.0f / 256.0f);
-    const float w_sc = (n < N) ? d_f16_bits_to_f32(w_row_scales_f16[n]) : 0.0f;
-
-    #pragma unroll
-    for (int m = 0; m < MAX_M; ++m) {
-        if ((uint32_t)m < M) {
-            int32_t s = acc_s[m];
-            s += __shfl_down(s, 2, 32);
-            s += __shfl_down(s, 1, 32);
-            if (cg == 0u && n < N) {
-                const float centered = (float)s + c_shift * (float)act_row_sums[m];
-                Out[(size_t)m * N + n] = ((centered * act_row_scales[m]) * unit) * w_sc;
-            }
-        }
-    }
-}
-
-/* Prefill SyAv t3 GEMM (M > 16): BM=64 x BN=64 x BK=64 feeding native RDNA 3.5
- * v_wmma_i32_16x16x16_iu8_w32! Exact int32 accumulation -> 0-ULP parity vs CPU ref! */
-__global__ void __launch_bounds__(128) k_syav_t3_prefill_iu8_wmma(
-    const int8_t   *__restrict__ A_i8,
-    const float    *__restrict__ act_row_scales,
-    const int32_t  *__restrict__ act_row_sums,
-    const uint32_t *__restrict__ W_tiles,
-    const uint16_t *__restrict__ w_row_scales_f16,
-    float           unit,
-    float          *__restrict__ Out,
-    uint32_t M, uint32_t N, uint32_t K) {
-    constexpr int BM = 64;
-    constexpr int BN = 64;
-    constexpr int BK = 64;
-
-    const uint32_t bm = blockIdx.y * BM;
-    const uint32_t bn = blockIdx.x * BN;
-    const uint32_t tid = threadIdx.x;
-    const uint32_t wave_id = tid >> 5u;
-    const uint32_t lane    = tid & 31u;
-    const uint32_t lane16  = lane & 15u;
-    const uint32_t half_w  = lane >> 4u;
-    const uint32_t wave_m  = (wave_id >> 1u) * 32u;
-    const uint32_t wave_n  = (wave_id & 1u) * 32u;
-
-    __shared__ int8_t   smA[BM][BK];
-    __shared__ int8_t   smW[BN][BK];
-    __shared__ uint32_t smTW[16][24];
-
-    i32x8 iacc[2][2];
-    #pragma unroll
-    for (int mi = 0; mi < 2; ++mi)
-        #pragma unroll
-        for (int ni = 0; ni < 2; ++ni)
-            iacc[mi][ni] = {0, 0, 0, 0, 0, 0, 0, 0};
-
-    const uint32_t n_tiles_k = K >> 4u;
-    const uint32_t ti_base   = bn >> 4u;
-
-    for (uint32_t k0 = 0u; k0 < K; k0 += BK) {
-        const uint32_t tj_base = k0 >> 4u;
-
-        /* 1. Cooperative load A [64][64] (2 x uint4 per thread) */
-        #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const uint32_t idx16 = tid + i * 128u;
-            const uint32_t r = idx16 >> 2u;
-            const uint32_t c = (idx16 & 3u) << 4u;
-            if (bm + r < M) {
-                *(uint4 *)&smA[r][c] = *(const uint4 *)(A_i8 + (size_t)(bm + r) * K + k0 + c);
-            } else {
-                *(uint4 *)&smA[r][c] = make_uint4(0, 0, 0, 0);
-            }
-        }
-
-        /* 2. Cooperative load 16 SyAv tiles (384 uint32 = 3 per thread) */
-        #pragma unroll
-        for (int i = 0; i < 3; ++i) {
-            const uint32_t widx = tid + i * 128u;
-            const uint32_t t_local = widx / 24u;
-            const uint32_t w_in_t  = widx % 24u;
-            const uint32_t ti = ti_base + (t_local >> 2u);
-            const uint32_t tj = tj_base + (t_local & 3u);
-            if (ti * 16u < N) {
-                smTW[t_local][w_in_t] = W_tiles[((size_t)ti * n_tiles_k + tj) * 24u + w_in_t];
-            } else {
-                smTW[t_local][w_in_t] = 0u;
-            }
-        }
-        __syncthreads();
-
-        /* 3. Decode all 16 SyAv tiles -> smW [64][64] signed int8 */
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const uint32_t sidx    = tid + i * 128u;
-            const uint32_t t_local = sidx >> 6u;
-            const uint32_t step    = sidx & 63u;
-            const uint32_t r = (t_local >> 2u) * 16u + (step >> 2u);
-            const uint32_t c = (t_local & 3u) * 16u + (step & 3u) * 4u;
-            *(uint32_t *)&smW[r][c] = d_syav_t3_step_i8x4(smTW[t_local], step);
-        }
-        __syncthreads();
-
-        /* 4. 4 K=16 stages of native v_wmma_i32_16x16x16_iu8_w32! */
-        #pragma unroll
-        for (int ks = 0; ks < 4; ++ks) {
-            const uint32_t k_sub = ks * 16u;
-            i32x4 a_frag[2], b_frag[2];
-            #pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
-                const uint32_t m_row = wave_m + mi * 16u + lane16;
-                const uint4 v = *(const uint4 *)&smA[m_row][k_sub];
-                a_frag[mi] = {(int)v.x, (int)v.y, (int)v.z, (int)v.w};
-            }
-            #pragma unroll
-            for (int ni = 0; ni < 2; ++ni) {
-                const uint32_t n_row = wave_n + ni * 16u + lane16;
-                const uint4 v = *(const uint4 *)&smW[n_row][k_sub];
-                b_frag[ni] = {(int)v.x, (int)v.y, (int)v.z, (int)v.w};
-            }
-            #pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
-                #pragma unroll
-                for (int ni = 0; ni < 2; ++ni) {
-                    iacc[mi][ni] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
-                        true, a_frag[mi], true, b_frag[ni], iacc[mi][ni], false);
-                }
-            }
-        }
-        __syncthreads();
-    }
-
-    const float c_shift = (float)(32768 - 32347) * (1.0f / 256.0f);
-    #pragma unroll
-    for (int ni = 0; ni < 2; ++ni) {
-        const uint32_t col = bn + wave_n + ni * 16u + lane16;
-        if (col >= N) continue;
-        const float w_sc = d_f16_bits_to_f32(w_row_scales_f16[col]);
-        #pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const uint32_t row = bm + wave_m + mi * 16u + (uint32_t)(2 * i) + half_w;
-                if (row < M) {
-                    const float centered = (float)iacc[mi][ni][i] + c_shift * (float)act_row_sums[row];
-                    Out[(size_t)row * N + col] = ((centered * act_row_scales[row]) * unit) * w_sc;
-                }
-            }
-        }
-    }
-}
-
-hipError_t sioq_gfx115x_syav_iu8_wmma(
-    const int8_t   *A_i8,
-    const float    *act_row_scales,
-    const int32_t  *act_row_sums,
-    const uint32_t *W_tiles,
-    const uint16_t *w_row_scales_f16,
-    float           unit,
-    float          *Out,
-    uint32_t        M,
-    uint32_t        N,
-    uint32_t        K,
-    hipStream_t     stream) {
-    if (!A_i8 || !act_row_scales || !act_row_sums || !W_tiles || !w_row_scales_f16 || !Out ||
-        M == 0u || (N & 15u) != 0u || (K & 15u) != 0u) {
-        return hipErrorInvalidValue;
-    }
-    if (M == 1u) {
-        dim3 grid(N >> 4u);
-        hipLaunchKernelGGL(k_syav_t3_decode_sdot4<1>, grid, 64, 0, stream,
-                           A_i8, act_row_scales, act_row_sums, W_tiles, w_row_scales_f16, unit, Out, M, N, K);
-    } else if (M <= 8u) {
-        dim3 grid(N >> 4u);
-        hipLaunchKernelGGL(k_syav_t3_decode_sdot4<8>, grid, 64, 0, stream,
-                           A_i8, act_row_scales, act_row_sums, W_tiles, w_row_scales_f16, unit, Out, M, N, K);
-    } else if (M <= 16u) {
-        dim3 grid(N >> 4u);
-        hipLaunchKernelGGL(k_syav_t3_decode_sdot4<16>, grid, 64, 0, stream,
-                           A_i8, act_row_scales, act_row_sums, W_tiles, w_row_scales_f16, unit, Out, M, N, K);
-    } else {
-        if ((K & 63u) != 0u) return hipErrorInvalidValue;
-        dim3 grid((N + 63u) / 64u, (M + 63u) / 64u);
-        hipLaunchKernelGGL(k_syav_t3_prefill_iu8_wmma, grid, 128, 0, stream,
-                           A_i8, act_row_scales, act_row_sums, W_tiles, w_row_scales_f16, unit, Out, M, N, K);
-    }
-    return hipGetLastError();
-}
-
 /* =========================================================================
- * KERNEL 4: sioq_gfx115x_nvfp4_swar
+ * KERNEL 3: sioq_gfx115x_nvfp4_swar
  * Wave32 Lossless NVFP4 (E2M1 + per-16 E4M3FN + tensor scale)
  * ========================================================================= */
 
@@ -1446,73 +1198,87 @@ hipError_t sioq_gfx115x_act_rot_hwide_i8_tok(
     return hipGetLastError();
 }
 
-/* Zero-Drain HI8_ROW RDNA 3.5 iu8 WMMA Prefill (BM=64, BN=64, BK=128, 4 waves, 0 mid-K drain!) */
-__global__ void __launch_bounds__(128) k_sioq_hi8_prefill_row(
+/* Zero-Drain HI8_ROW RDNA 3.5 iu8 WMMA Prefill
+ * (BM=128, BN=128, BK=64, 8 waves, 2x4 wave tiles, GROUP_M=4 L2 swizzle, reg-prefetch, +16-padded LDS -> 0 bank conflicts!) */
+__global__ void __launch_bounds__(256, 2) k_sioq_hi8_prefill_row(
     const int8_t   *__restrict__ act_i8,
     const float    *__restrict__ act_scale,
     const int8_t   *__restrict__ hi_codes,
     const uint16_t *__restrict__ hi_super_f16,
     float          *__restrict__ out_C,
     uint32_t M, uint32_t N, uint32_t K) {
-    constexpr int BM = 64, BN = 64, BK = 128;
-    const uint32_t bm = blockIdx.y * BM;
-    const uint32_t bn = blockIdx.x * BN;
+    constexpr int BM = 128, BN = 128, BK = 64, LDS_STRIDE = 80, GM = 4;
+    const uint32_t grid_n = (N + BN - 1u) / BN;
+    const uint32_t grid_m = (M + BM - 1u) / BM;
+    const uint32_t pid = blockIdx.x;
+    const uint32_t num_pid_in_group = GM * grid_n;
+    const uint32_t group_id = pid / num_pid_in_group;
+    const uint32_t first_pid_m = group_id * GM;
+    const uint32_t group_size_m = min((uint32_t)GM, grid_m - first_pid_m);
+    const uint32_t pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m);
+    const uint32_t pid_n = (pid % num_pid_in_group) / group_size_m;
+    const uint32_t bm = pid_m * BM;
+    const uint32_t bn = pid_n * BN;
+
     const uint32_t tid = threadIdx.x;
     const uint32_t wave_id = tid >> 5u;
     const uint32_t lane    = tid & 31u;
     const uint32_t lane16  = lane & 15u;
     const uint32_t half_w  = lane >> 4u;
     const uint32_t wave_m  = (wave_id >> 1u) * 32u;
-    const uint32_t wave_n  = (wave_id & 1u) * 32u;
+    const uint32_t wave_n  = (wave_id & 1u) * 64u;
 
-    __shared__ int8_t smA[BM][BK];
-    __shared__ int8_t smW[BN][BK];
+    __shared__ int8_t smA[BM][LDS_STRIDE];
+    __shared__ int8_t smW[BN][LDS_STRIDE];
 
-    i32x8 iacc[2][2];
+    i32x8 iacc[2][4];
     #pragma unroll
     for (int mi = 0; mi < 2; ++mi)
         #pragma unroll
-        for (int ni = 0; ni < 2; ++ni)
+        for (int ni = 0; ni < 4; ++ni)
             iacc[mi][ni] = {0, 0, 0, 0, 0, 0, 0, 0};
 
-    const uint32_t r_loc = tid >> 1u;
-    const uint32_t half_k = tid & 1u;
+    const uint32_t r64 = tid >> 2u;         /* 0..63 */
+    const uint32_t c16 = (tid & 3u) * 16u;  /* 0, 16, 32, 48 */
+
+    uint4 ga0 = (bm + r64 < M) ? *(const uint4 *)(act_i8 + (size_t)(bm + r64) * K + c16) : make_uint4(0, 0, 0, 0);
+    uint4 ga1 = (bm + r64 + 64u < M) ? *(const uint4 *)(act_i8 + (size_t)(bm + r64 + 64u) * K + c16) : make_uint4(0, 0, 0, 0);
+    uint4 gw0 = (bn + r64 < N) ? *(const uint4 *)(hi_codes + (size_t)(bn + r64) * K + c16) : make_uint4(0, 0, 0, 0);
+    uint4 gw1 = (bn + r64 + 64u < N) ? *(const uint4 *)(hi_codes + (size_t)(bn + r64 + 64u) * K + c16) : make_uint4(0, 0, 0, 0);
 
     for (uint32_t k0 = 0u; k0 < K; k0 += BK) {
-        const uint4 *src_a = (const uint4 *)(act_i8 + (size_t)(bm + r_loc) * K + k0 + half_k * 64u);
-        const uint4 *src_w = (const uint4 *)(hi_codes + (size_t)(bn + r_loc) * K + k0 + half_k * 64u);
-        uint4 *dst_a = (uint4 *)&smA[r_loc][half_k * 64u];
-        uint4 *dst_w = (uint4 *)&smW[r_loc][half_k * 64u];
-        if (bm + r_loc < M) {
-            dst_a[0] = src_a[0]; dst_a[1] = src_a[1]; dst_a[2] = src_a[2]; dst_a[3] = src_a[3];
-        } else {
-            dst_a[0] = dst_a[1] = dst_a[2] = dst_a[3] = make_uint4(0, 0, 0, 0);
-        }
-        if (bn + r_loc < N) {
-            dst_w[0] = src_w[0]; dst_w[1] = src_w[1]; dst_w[2] = src_w[2]; dst_w[3] = src_w[3];
-        } else {
-            dst_w[0] = dst_w[1] = dst_w[2] = dst_w[3] = make_uint4(0, 0, 0, 0);
-        }
+        *(uint4 *)&smA[r64][c16]       = ga0;
+        *(uint4 *)&smA[r64 + 64u][c16] = ga1;
+        *(uint4 *)&smW[r64][c16]       = gw0;
+        *(uint4 *)&smW[r64 + 64u][c16] = gw1;
         __syncthreads();
 
+        if (k0 + BK < K) {
+            const uint32_t kn = k0 + BK + c16;
+            ga0 = (bm + r64 < M) ? *(const uint4 *)(act_i8 + (size_t)(bm + r64) * K + kn) : make_uint4(0, 0, 0, 0);
+            ga1 = (bm + r64 + 64u < M) ? *(const uint4 *)(act_i8 + (size_t)(bm + r64 + 64u) * K + kn) : make_uint4(0, 0, 0, 0);
+            gw0 = (bn + r64 < N) ? *(const uint4 *)(hi_codes + (size_t)(bn + r64) * K + kn) : make_uint4(0, 0, 0, 0);
+            gw1 = (bn + r64 + 64u < N) ? *(const uint4 *)(hi_codes + (size_t)(bn + r64 + 64u) * K + kn) : make_uint4(0, 0, 0, 0);
+        }
+
         #pragma unroll
-        for (int ks = 0; ks < 8; ++ks) {
+        for (int ks = 0; ks < 4; ++ks) {
             const uint32_t k_sub = ks * 16u;
-            i32x4 a_frag[2], b_frag[2];
+            i32x4 a_frag[2], b_frag[4];
             #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
                 const uint4 v = *(const uint4 *)&smA[wave_m + mi * 16u + lane16][k_sub];
                 a_frag[mi] = {(int)v.x, (int)v.y, (int)v.z, (int)v.w};
             }
             #pragma unroll
-            for (int ni = 0; ni < 2; ++ni) {
+            for (int ni = 0; ni < 4; ++ni) {
                 const uint4 v = *(const uint4 *)&smW[wave_n + ni * 16u + lane16][k_sub];
                 b_frag[ni] = {(int)v.x, (int)v.y, (int)v.z, (int)v.w};
             }
             #pragma unroll
             for (int mi = 0; mi < 2; ++mi)
                 #pragma unroll
-                for (int ni = 0; ni < 2; ++ni)
+                for (int ni = 0; ni < 4; ++ni)
                     iacc[mi][ni] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
                         true, a_frag[mi], true, b_frag[ni], iacc[mi][ni], false);
         }
@@ -1520,7 +1286,7 @@ __global__ void __launch_bounds__(128) k_sioq_hi8_prefill_row(
     }
 
     #pragma unroll
-    for (int ni = 0; ni < 2; ++ni) {
+    for (int ni = 0; ni < 4; ++ni) {
         const uint32_t col = bn + wave_n + ni * 16u + lane16;
         if (col >= N) continue;
         const float w_sc = d_f16_bits_to_f32(hi_super_f16[col]);
@@ -1547,100 +1313,125 @@ hipError_t sioq_gfx115x_hi8_prefill_row(
     uint32_t        N,
     uint32_t        K,
     hipStream_t     stream) {
-    if (!act_i8 || !act_scale || !hi_codes || !hi_super_f16 || !out_C || M == 0u || N == 0u || (K & 127u) != 0u) {
+    if (!act_i8 || !act_scale || !hi_codes || !hi_super_f16 || !out_C || M == 0u || N == 0u || (K & 63u) != 0u) {
         return hipErrorInvalidValue;
     }
-    dim3 grid((N + 63u) / 64u, (M + 63u) / 64u);
-    hipLaunchKernelGGL(k_sioq_hi8_prefill_row, grid, 128, 0, stream,
+    const uint32_t blocks = ((N + 127u) / 128u) * ((M + 127u) / 128u);
+    hipLaunchKernelGGL(k_sioq_hi8_prefill_row, dim3(blocks), 256, 0, stream,
                        act_i8, act_scale, hi_codes, hi_super_f16, out_C, M, N, K);
     return hipGetLastError();
 }
 
-/* Zero-Drain HI4_ROW_U4 RDNA 3.5 iu8 WMMA Prefill (BM=64, BN=64, BK=128, 0 mid-K drain!) */
-__global__ void __launch_bounds__(128) k_sioq_hi4_prefill_row(
+static __device__ __forceinline__ uint32_t d_hi4_pack4(uint16_t two_bytes, int mg) {
+    const uint32_t b0 = (uint32_t)((uint8_t)(((int)(two_bytes & 0x0Fu) - 8) * mg));
+    const uint32_t b1 = (uint32_t)((uint8_t)(((int)((two_bytes >> 4u) & 0x0Fu) - 8) * mg));
+    const uint32_t b2 = (uint32_t)((uint8_t)(((int)((two_bytes >> 8u) & 0x0Fu) - 8) * mg));
+    const uint32_t b3 = (uint32_t)((uint8_t)(((int)((two_bytes >> 12u) & 0x0Fu) - 8) * mg));
+    return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+}
+
+/* Zero-Drain HI4_ROW_U4 RDNA 3.5 iu8 WMMA Prefill
+ * (BM=128, BN=128, BK=64, 8 waves, 2x4 wave tiles, GROUP_M=4 swizzle, reg-prefetch, +16-padded LDS, uint4 unpack -> 34.4 TOPS!) */
+__global__ void __launch_bounds__(256, 2) k_sioq_hi4_prefill_row(
     const int8_t  *__restrict__ act_i8,
     const float   *__restrict__ act_scale,
     const uint8_t *__restrict__ hi_codes,
     const uint8_t *__restrict__ hi4_scales,
     float         *__restrict__ out_C,
     uint32_t M, uint32_t N, uint32_t K) {
-    constexpr int BM = 64, BN = 64, BK = 128;
-    const uint32_t bm = blockIdx.y * BM;
-    const uint32_t bn = blockIdx.x * BN;
+    constexpr int BM = 128, BN = 128, BK = 64, LDS_STRIDE = 80, GM = 4;
+    const uint32_t grid_n = (N + BN - 1u) / BN;
+    const uint32_t grid_m = (M + BM - 1u) / BM;
+    const uint32_t pid = blockIdx.x;
+    const uint32_t num_pid_in_group = GM * grid_n;
+    const uint32_t group_id = pid / num_pid_in_group;
+    const uint32_t first_pid_m = group_id * GM;
+    const uint32_t group_size_m = min((uint32_t)GM, grid_m - first_pid_m);
+    const uint32_t pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m);
+    const uint32_t pid_n = (pid % num_pid_in_group) / group_size_m;
+    const uint32_t bm = pid_m * BM;
+    const uint32_t bn = pid_n * BN;
+
     const uint32_t tid = threadIdx.x;
     const uint32_t wave_id = tid >> 5u;
     const uint32_t lane    = tid & 31u;
     const uint32_t lane16  = lane & 15u;
     const uint32_t half_w  = lane >> 4u;
     const uint32_t wave_m  = (wave_id >> 1u) * 32u;
-    const uint32_t wave_n  = (wave_id & 1u) * 32u;
+    const uint32_t wave_n  = (wave_id & 1u) * 64u;
 
-    __shared__ int8_t smA[BM][BK];
-    __shared__ int8_t smW[BN][BK];
+    __shared__ int8_t smA[BM][LDS_STRIDE];
+    __shared__ int8_t smW[BN][LDS_STRIDE];
 
-    i32x8 iacc[2][2];
+    i32x8 iacc[2][4];
     #pragma unroll
     for (int mi = 0; mi < 2; ++mi)
         #pragma unroll
-        for (int ni = 0; ni < 2; ++ni)
+        for (int ni = 0; ni < 4; ++ni)
             iacc[mi][ni] = {0, 0, 0, 0, 0, 0, 0, 0};
 
     const uint16_t *hi_super_f16 = (const uint16_t *)hi4_scales;
     const uint8_t  *hi4_sub_u4   = hi4_scales + (size_t)N * 2u;
-    const uint32_t r_loc = tid >> 1u;
-    const uint32_t half_k = tid & 1u;
+    const uint32_t r64 = tid >> 2u;          /* 0..63 */
+    const uint32_t c16 = (tid & 3u) * 16u;   /* 0, 16, 32, 48 */
+    const uint32_t w_row = tid >> 1u;        /* 0..127 */
+    const uint32_t w_half = tid & 1u;        /* 0 or 1 (32 weights = 16 packed bytes) */
+
+    uint4 ga0 = (bm + r64 < M) ? *(const uint4 *)(act_i8 + (size_t)(bm + r64) * K + c16) : make_uint4(0, 0, 0, 0);
+    uint4 ga1 = (bm + r64 + 64u < M) ? *(const uint4 *)(act_i8 + (size_t)(bm + r64 + 64u) * K + c16) : make_uint4(0, 0, 0, 0);
+    uint4 gpk = (bn + w_row < N) ? *(const uint4 *)(hi_codes + (size_t)(bn + w_row) * (K >> 1u) + w_half * 16u) : make_uint4(0, 0, 0, 0);
+    uint8_t gsb = (bn + w_row < N) ? hi4_sub_u4[(size_t)(bn + w_row) * (K >> 5u) + w_half] : 0u;
 
     for (uint32_t k0 = 0u; k0 < K; k0 += BK) {
-        const uint4 *src_a = (const uint4 *)(act_i8 + (size_t)(bm + r_loc) * K + k0 + half_k * 64u);
-        uint4 *dst_a = (uint4 *)&smA[r_loc][half_k * 64u];
-        if (bm + r_loc < M) {
-            dst_a[0] = src_a[0]; dst_a[1] = src_a[1]; dst_a[2] = src_a[2]; dst_a[3] = src_a[3];
+        *(uint4 *)&smA[r64][c16]       = ga0;
+        *(uint4 *)&smA[r64 + 64u][c16] = ga1;
+        if (bn + w_row < N) {
+            const int mg0 = (int)(gsb & 0x0Fu) + 1;
+            const int mg1 = (int)(gsb >> 4u) + 1;
+            *(uint4 *)&smW[w_row][w_half * 32u]       = make_uint4(
+                d_hi4_pack4((uint16_t)(gpk.x & 0xFFFFu), mg0),
+                d_hi4_pack4((uint16_t)(gpk.x >> 16u),    mg0),
+                d_hi4_pack4((uint16_t)(gpk.y & 0xFFFFu), mg0),
+                d_hi4_pack4((uint16_t)(gpk.y >> 16u),    mg0));
+            *(uint4 *)&smW[w_row][w_half * 32u + 16u] = make_uint4(
+                d_hi4_pack4((uint16_t)(gpk.z & 0xFFFFu), mg1),
+                d_hi4_pack4((uint16_t)(gpk.z >> 16u),    mg1),
+                d_hi4_pack4((uint16_t)(gpk.w & 0xFFFFu), mg1),
+                d_hi4_pack4((uint16_t)(gpk.w >> 16u),    mg1));
         } else {
-            dst_a[0] = dst_a[1] = dst_a[2] = dst_a[3] = make_uint4(0, 0, 0, 0);
-        }
-
-        int8_t *dst_w = &smW[r_loc][half_k * 64u];
-        if (bn + r_loc < N) {
-            const uint8_t *cp = hi_codes + (size_t)(bn + r_loc) * (K >> 1u) + (k0 >> 1u) + half_k * 32u;
-            const uint8_t *sp = hi4_sub_u4 + (size_t)(bn + r_loc) * (K >> 5u) + (k0 >> 5u) + half_k * 2u;
-            const int m4[4] = {
-                (int)(sp[0] & 0x0Fu) + 1, (int)(sp[0] >> 4u) + 1,
-                (int)(sp[1] & 0x0Fu) + 1, (int)(sp[1] >> 4u) + 1
-            };
-            #pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                const int mg = m4[g];
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const uint8_t by = cp[g * 8 + i];
-                    dst_w[g * 16 + i * 2 + 0] = (int8_t)(((int)(by & 0x0Fu) - 8) * mg);
-                    dst_w[g * 16 + i * 2 + 1] = (int8_t)(((int)(by >> 4u) - 8) * mg);
-                }
-            }
-        } else {
-            uint4 *dw4 = (uint4 *)dst_w;
-            dw4[0] = dw4[1] = dw4[2] = dw4[3] = make_uint4(0, 0, 0, 0);
+            *(uint4 *)&smW[w_row][w_half * 32u]       = make_uint4(0, 0, 0, 0);
+            *(uint4 *)&smW[w_row][w_half * 32u + 16u] = make_uint4(0, 0, 0, 0);
         }
         __syncthreads();
 
+        if (k0 + BK < K) {
+            const uint32_t kn = k0 + BK;
+            ga0 = (bm + r64 < M) ? *(const uint4 *)(act_i8 + (size_t)(bm + r64) * K + kn + c16) : make_uint4(0, 0, 0, 0);
+            ga1 = (bm + r64 + 64u < M) ? *(const uint4 *)(act_i8 + (size_t)(bm + r64 + 64u) * K + kn + c16) : make_uint4(0, 0, 0, 0);
+            if (bn + w_row < N) {
+                gpk = *(const uint4 *)(hi_codes + (size_t)(bn + w_row) * (K >> 1u) + (kn >> 1u) + w_half * 16u);
+                gsb = hi4_sub_u4[(size_t)(bn + w_row) * (K >> 5u) + (kn >> 5u) + w_half];
+            }
+        }
+
         #pragma unroll
-        for (int ks = 0; ks < 8; ++ks) {
+        for (int ks = 0; ks < 4; ++ks) {
             const uint32_t k_sub = ks * 16u;
-            i32x4 a_frag[2], b_frag[2];
+            i32x4 a_frag[2], b_frag[4];
             #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
                 const uint4 v = *(const uint4 *)&smA[wave_m + mi * 16u + lane16][k_sub];
                 a_frag[mi] = {(int)v.x, (int)v.y, (int)v.z, (int)v.w};
             }
             #pragma unroll
-            for (int ni = 0; ni < 2; ++ni) {
+            for (int ni = 0; ni < 4; ++ni) {
                 const uint4 v = *(const uint4 *)&smW[wave_n + ni * 16u + lane16][k_sub];
                 b_frag[ni] = {(int)v.x, (int)v.y, (int)v.z, (int)v.w};
             }
             #pragma unroll
             for (int mi = 0; mi < 2; ++mi)
                 #pragma unroll
-                for (int ni = 0; ni < 2; ++ni)
+                for (int ni = 0; ni < 4; ++ni)
                     iacc[mi][ni] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
                         true, a_frag[mi], true, b_frag[ni], iacc[mi][ni], false);
         }
@@ -1648,7 +1439,7 @@ __global__ void __launch_bounds__(128) k_sioq_hi4_prefill_row(
     }
 
     #pragma unroll
-    for (int ni = 0; ni < 2; ++ni) {
+    for (int ni = 0; ni < 4; ++ni) {
         const uint32_t col = bn + wave_n + ni * 16u + lane16;
         if (col >= N) continue;
         const float w_sc = d_f16_bits_to_f32(hi_super_f16[col]);
@@ -1675,11 +1466,11 @@ hipError_t sioq_gfx115x_hi4_prefill_row(
     uint32_t       N,
     uint32_t       K,
     hipStream_t    stream) {
-    if (!act_i8 || !act_scale || !hi_codes || !hi4_scales || !out_C || M == 0u || N == 0u || (K & 127u) != 0u) {
+    if (!act_i8 || !act_scale || !hi_codes || !hi4_scales || !out_C || M == 0u || N == 0u || (K & 63u) != 0u) {
         return hipErrorInvalidValue;
     }
-    dim3 grid((N + 63u) / 64u, (M + 63u) / 64u);
-    hipLaunchKernelGGL(k_sioq_hi4_prefill_row, grid, 128, 0, stream,
+    const uint32_t blocks = ((N + 127u) / 128u) * ((M + 127u) / 128u);
+    hipLaunchKernelGGL(k_sioq_hi4_prefill_row, dim3(blocks), 256, 0, stream,
                        act_i8, act_scale, hi_codes, hi4_scales, out_C, M, N, K);
     return hipGetLastError();
 }

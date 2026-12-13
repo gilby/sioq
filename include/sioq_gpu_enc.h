@@ -33,7 +33,7 @@ void sioq_gpu_enc_destroy(void *ctx);
  * into SIOQ v5 P1 coalesced 32-lane stripes + per-128x128 tile fp16 scales.
  *   rate_q4   : quarter-step rate in {8,9,10,11,12,13,14,16}
  *   open_chain: 0 = 2-pass closed ring128 (0B seed overhead); 1 = 1-pass open_seg
- *   codebook  : 0 = SIOQ_CB_EXL3_HASH16; 1 = SIOQ_CB_EXLR8_E4M3_HASH16
+ *   codebook  : 0 = SIOQ_CB_EXL3_HASH16; 8 = SIOQ_CB_POP25
  *   out_open_seeds: required when open_chain != 0 (rows * (cols/128) uint16_t); NULL ok if 0
  *   out_snr_db: optional; if non-NULL, receives GPU-verified post-decode SNR in dB.
  * Returns SIOQ_OK (0) on success or negative sioq_status_t on error. */

@@ -39,28 +39,26 @@ pub const HdrFlags = struct {
     pub const K64_ASC: u32 = 1 << 1;
     pub const PER_EXPERT_TIER: u32 = 1 << 2;
     pub const PAIR_MAJOR: u32 = 1 << 3;
-    pub const SUBNORMAL_4096_FOLD: u32 = 1 << 4;
+    // Bit 4 unassigned (reusable; fails closed if required).
     pub const I8_HEAD: u32 = 1 << 5;
     pub const DRAFT_FP4: u32 = 1 << 6;
     pub const WOA_MXFP8_EXACT: u32 = 1 << 7;
     pub const EP_IN_TP: u32 = 1 << 8;
     pub const LAYER_MAJOR_HESSIAN: u32 = 1 << 9;
-    pub const PER_ROWBLK_RATE: u32 = 1 << 10;
+    // Bit 10 unassigned (reusable).
     pub const FUSED_SV_FWHT: u32 = 1 << 11;
     pub const HOT_COLD_SPLIT: u32 = 1 << 12;
     pub const FP4_HEAD: u32 = 1 << 13;
     pub const A8_PREFILL: u32 = 1 << 14;
     pub const INLINE_NON_EXPERT: u32 = 1 << 15;
     pub const L0_HOT_CLUSTERED: u32 = 1 << 16;
-    pub const SYAV_INT8: u32 = 1 << 17;
-    pub const PACKED_ROW_TABLE: u32 = 1 << 18;
+    // Bits 17, 18 unassigned (reusable).
     pub const WIDE_FWHT: u32 = 1 << 19;
     pub const WEIGHTS_SHA256: u32 = 1 << 20;
     pub const HAS_KV_PROFILE: u32 = 1 << 21;
     pub const HAS_AUX_REQUIRED: u32 = 1 << 22;
     pub const HAS_AUX_OPTIONAL: u32 = 1 << 23;
     pub const CANONICAL: u32 = 1 << 24;
-    pub const PORTABLE_CANONICAL: u32 = CANONICAL;
 };
 
 pub const TensorFlags = struct {
@@ -82,19 +80,16 @@ pub const Tier = enum(u32) {
     mxfp4 = 4,
     nvfp4 = 5,
     trellis_i8 = 6,
-    trellis_open_seg = 7,
-    uniform4_int8_p3 = 8,
+    // 7, 8 unassigned
     engram_tans_fp8 = 9,
-    trellis_tfq5_weyl = 10,
-    trellis_stq_pair = 11,
+    // 10, 11 unassigned
     i8_head = 12,
     draft_mxfp4 = 13,
     mixed_expert_bank = 14,
-    mixed_rowblk_bank = 15,
+    // 15 unassigned
     fp4_head = 16,
     hi8 = 17,
-    trellis_syav_int8 = 18,
-    trellis_row_table = 19,
+    // 18, 19 unassigned
     fp6_e2m3 = 20,
     affine_q4_g64 = 21,
     affine_q6_g64 = 22,
@@ -108,17 +103,17 @@ pub const ScaleMode = enum(u32) {
     tile128_fp16 = 1,
     ue8m0_raw = 2,
     ue8m0_top3_pack = 3,
-    row_fp32 = 4,
+    // 4 unassigned
     g32_fp16_i8head = 5,
     g32_fp16_fp4head = 6,
     g32_fp16_a8 = 7,
-    row_fp16_unit = 8,
+    // 8 unassigned
     g16_e4m3_tensor = 9,
     g64_affine_sb16 = 10,
     hi_row_f16 = 11,
     hi_g128_f16 = 12,
     hi4_g128_u4 = 13,
-    g128_log4_sub16 = 14,
+    // 14 unassigned
     hi4_row_u4 = 15,
 };
 
@@ -366,23 +361,10 @@ pub fn scaleBufferIsFinite(dtype: ScaleDtype, buf: []const u8) bool {
 
 pub const Codebook = enum(u32) {
     exl3_hash16 = 0,
-    exlr8_e4m3_hash16 = 1,
-    tfq5_weyl16 = 2,
-    stq_subnormal4096 = 3,
-    syav_u8 = 4,
-    split_q2_u8 = 5,
-    split_q3_u8 = 6,
-    pop7 = 7,
+    // 1..7 unassigned
     pop25 = 8,
-    reserved_9 = 9,
+    // 9+ unassigned
 };
-
-/// Direct-to-INT8 septenary POP7 codebook (SIOQ_CB_POP7 = 7):
-/// m = (state16 * 0xCBAC1FED + 0x9E3779B9) >> 26; returns popcount(m) - 3 in {-3..+3}.
-pub fn pop7EvalI8(state16: u16) i8 {
-    const m: u32 = (@as(u32, state16) *% 0xCBAC1FED +% 0x9E3779B9) >> 26;
-    return @as(i8, @intCast(@popCount(m))) - 3;
-}
 
 /// Direct-to-INT8 universal 25-level POP25 codebook (SIOQ_CB_POP25 = 8, v0.9.0):
 /// m = (state16 * 0xCBAC1FED + 0x9E3779B9) >> 8; returns popcount(m) - 12 in {-12..+12}.
@@ -455,8 +437,25 @@ pub fn tierIsHotFast(sub_tier: u16) bool {
 }
 
 pub fn tierSupportedByVersion(tier: u32, max_version_major: u16) bool {
+    const valid = switch (tier) {
+        0, 1, 2, 3, 4, 5, 6, 9, 12, 13, 14, 16, 17, 20, 21, 22, 23, 24, 25 => true,
+        else => false,
+    };
+    if (!valid) return false;
     if (max_version_major <= VERSION_MAJOR_V7) return tier <= TIER_MAX_V7;
     return tier <= TIER_MAX;
+}
+
+pub fn codebookIsValid(codebook: u32) bool {
+    return codebook == @intFromEnum(Codebook.exl3_hash16) or
+        codebook == @intFromEnum(Codebook.pop25);
+}
+
+pub fn scaleModeIsValid(scale_mode: u32) bool {
+    return switch (scale_mode) {
+        0, 1, 2, 3, 5, 6, 7, 9, 10, 11, 12, 13, 15 => true,
+        else => false,
+    };
 }
 
 pub const KvProfile = extern struct {
@@ -489,13 +488,6 @@ pub const ExpertTierEntry = extern struct {
     data_rel_off: u64,
     scale_rel_off: u32,
     scale_bytes: u32,
-};
-
-pub const RowblkRateEntry = extern struct {
-    rowblk_id: u32,
-    rate_q4: u16,
-    flags: u16,
-    data_rel_off: u64,
 };
 
 pub const FileHeader = extern struct {
@@ -573,7 +565,6 @@ comptime {
     if (@sizeOf(TensorDesc) != 256) @compileError("TensorDesc must be exact 256 bytes");
     if (@sizeOf(KvProfile) != 16) @compileError("KvProfile must be exact 16 bytes");
     if (@sizeOf(ExpertTierEntry) != 32) @compileError("ExpertTierEntry must be exact 32 bytes");
-    if (@sizeOf(RowblkRateEntry) != 16) @compileError("RowblkRateEntry must be exact 16 bytes");
     if (@sizeOf(PleTableHeader) != 64) @compileError("PleTableHeader must be exact 64 bytes");
     if (@sizeOf(ScaleOverlayHeader) != 128) @compileError("ScaleOverlayHeader must be exact 128 bytes");
     if (@sizeOf(ScaleOverlayEntry) != 192) @compileError("ScaleOverlayEntry must be exact 192 bytes");
@@ -707,7 +698,9 @@ pub const SioqLoader = struct {
             {
                 return error.Unsupported;
             }
-            if (d.codebook >= @intFromEnum(Codebook.reserved_9)) return error.Unsupported;
+            if (!codebookIsValid(d.codebook) or !scaleModeIsValid(d.scale_mode)) {
+                return error.Unsupported;
+            }
             if (max_version_major <= VERSION_MAJOR_V8 and
                 (d.codebook == @intFromEnum(Codebook.pop25) or
                     d.scale_mode == @intFromEnum(ScaleMode.hi4_row_u4)))
@@ -715,8 +708,7 @@ pub const SioqLoader = struct {
                 return error.Unsupported;
             }
             if (d.shard_index >= loader.shard_count) return error.InvalidArg;
-            if ((d.tier == @intFromEnum(Tier.uniform4_int8_p3) or
-                d.tier == @intFromEnum(Tier.hi8) or
+            if ((d.tier == @intFromEnum(Tier.hi8) or
                 d.tier == @intFromEnum(Tier.hi6) or
                 d.tier == @intFromEnum(Tier.hi4)) and d.cols > INT8_K_MAX)
             {
@@ -887,8 +879,8 @@ pub const ScaleOverlay = struct {
         for (entries, 0..) |e, idx| {
             if (e.name[0] == 0 or e.name[MAX_NAME_LEN - 1] != 0 or
                 e.expected_tier == @intFromEnum(Tier.aux_blob) or
-                e.expected_tier > TIER_MAX or
-                e.expected_scale_mode > @intFromEnum(ScaleMode.hi4_row_u4) or
+                !tierSupportedByVersion(e.expected_tier, VERSION_MAJOR_V9) or
+                !scaleModeIsValid(e.expected_scale_mode) or
                 e.scale_dtype > @intFromEnum(ScaleDtype.ue8m0) or
                 e.data_bytes == 0 or
                 (e.data_offset & (SCALE_OVERLAY_ENTRY_ALIGN - 1)) != 0 or
@@ -1063,6 +1055,18 @@ test "sioq_loader wire sizes, crc32c, hot-fast tiers, pop25, and memory policy" 
     try std.testing.expect(!tierSupportedByVersion(@intFromEnum(Tier.hi6), VERSION_MAJOR_V7));
     try std.testing.expect(tierSupportedByVersion(@intFromEnum(Tier.aux_blob), VERSION_MAJOR_V9));
     try std.testing.expect(!tierSupportedByVersion(26, VERSION_MAJOR_V9));
+    // Unassigned / freed wire IDs must fail closed
+    for ([_]u32{ 7, 8, 10, 11, 15, 18, 19 }) |t| {
+        try std.testing.expect(!tierSupportedByVersion(t, VERSION_MAJOR_V9));
+    }
+    try std.testing.expect(codebookIsValid(@intFromEnum(Codebook.exl3_hash16)));
+    try std.testing.expect(codebookIsValid(@intFromEnum(Codebook.pop25)));
+    for ([_]u32{ 1, 2, 3, 4, 5, 6, 7, 9 }) |cb| {
+        try std.testing.expect(!codebookIsValid(cb));
+    }
+    for ([_]u32{ 4, 8, 14, 16 }) |sm| {
+        try std.testing.expect(!scaleModeIsValid(sm));
+    }
 
     // Verify POP25 matches C formula exactly over all 65536 states
     var min_v: i8 = 127;

@@ -55,22 +55,7 @@ hipError_t sioq_gfx115x_q6_aff_g64(
     uint32_t        K,
     hipStream_t     stream);
 
-/* 3. Direct-INT8 SyAv t3 (3.0 bpw, 16x16 tiles) feeding native RDNA 3.5
- *    sdot4 (decode) & v_wmma_i32_16x16x16_iu8_w32 (prefill). 0-ULP exact vs CPU ref! */
-hipError_t sioq_gfx115x_syav_iu8_wmma(
-    const int8_t   *A_i8,
-    const float    *act_row_scales,
-    const int32_t  *act_row_sums,
-    const uint32_t *W_tiles,
-    const uint16_t *w_row_scales_f16,
-    float           unit,
-    float          *Out,
-    uint32_t        M,
-    uint32_t        N,
-    uint32_t        K,
-    hipStream_t     stream);
-
-/* 4. Wave32 Lossless NVFP4 SWAR (E2M1 + per-16 E4M3FN + tensor scale)
+/* 3. Wave32 Lossless NVFP4 SWAR (E2M1 + per-16 E4M3FN + tensor scale)
  *    Decode GEMV (0-ULP) + v_wmma_f32_16x16x16_bf16_w32 prefill. */
 hipError_t sioq_gfx115x_nvfp4_swar(
     const float   *X_f32,

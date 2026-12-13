@@ -772,7 +772,7 @@ kernel void sioq_dsv41_plan_to_jobs_mixed(
             jobs[u].token_offset = off;
             jobs[u].token_count  = cnt;
             jobs[u].m_tiles      = (cnt + 15u) >> 4u;
-            const uint is_rot = (tier_table[eid].sub_tier != SIOQ_TIER_NATIVE_MXFP4) ? 1u : 0u;
+            const uint is_rot = (tier_table[eid].sub_tier != SIOQ_TIER_MXFP4) ? 1u : 0u;
             for (uint k = 0u; k < cnt; ++k) {
                 slot_is_rot[off + k] = is_rot;
             }
@@ -1467,5 +1467,113 @@ void sioq_glm_cert_scatter_fb(
     const uint n_fb = cert_stats[3];
     for (uint i = t; i < n_fb; i += 32u) {
         picks_out[fb_rows[i]] = fb_picks[i];
+    }
+}
+
+// ============================================================================
+// Fused RotAddNorm Kernel (residual += x; RMSNorm; D_R * H_128 + optional INT8)
+// ============================================================================
+
+struct SioqRotAddNormParams {
+    uint  num_rows;
+    uint  hidden_dim;  // Multiple of 128
+    float eps;         // RMSNorm epsilon (e.g. 1e-6f)
+    uint  emit_int8;   // 1 = also write row-local INT8 + fp32 row_scales
+};
+
+kernel void sioq_fused_rot_add_norm(
+    device half*                 residual       [[buffer(0)]],
+    device const half*           x_in           [[buffer(1)]],
+    device const half*           norm_weight    [[buffer(2)]],
+    device const float*          signs_right    [[buffer(3)]],
+    device half*                 out_half       [[buffer(4)]],
+    device int8_t*               out_int8       [[buffer(5)]],
+    device float*                out_row_scales [[buffer(6)]],
+    constant SioqRotAddNormParams& params       [[buffer(7)]],
+    uint                         row            [[threadgroup_position_in_grid]],
+    uint                         sgi            [[simdgroup_index_in_threadgroup]],
+    uint                         lane           [[thread_index_in_simdgroup]])
+{
+    if (row >= params.num_rows) {
+        return;
+    }
+
+    threadgroup float tg_ss[4];
+    threadgroup float tg_amax[4];
+
+    const uint D       = params.hidden_dim;
+    const uint n_blk   = D >> 7u; // D / 128
+    const ulong base   = ulong(row) * ulong(D);
+
+    device half4*        res4 = (device half4*)(residual + base);
+    device const half4*  x4   = (device const half4*)(x_in + base);
+    device const half4*  w4   = (device const half4*)norm_weight;
+    device const float4* s4   = (device const float4*)signs_right;
+    device half4*        oh4  = (device half4*)(out_half + base);
+
+    float local_ss = 0.0f;
+    for (uint blk = sgi; blk < n_blk; blk += 4u) {
+        const uint idx4 = (blk << 5u) + lane;
+        const float4 h  = float4(res4[idx4]) + float4(x4[idx4]);
+        res4[idx4] = half4(h);
+        local_ss += dot(h, h);
+    }
+
+    const float sg_ss = simd_sum(local_ss);
+    if (lane == 0u) {
+        tg_ss[sgi] = sg_ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float total_ss = ((tg_ss[0] + tg_ss[1]) + tg_ss[2]) + tg_ss[3];
+    const float inv_rms  = rsqrt(total_ss / float(D) + params.eps);
+
+    float local_amax = 0.0f;
+    for (uint blk = sgi; blk < n_blk; blk += 4u) {
+        const uint idx4 = (blk << 5u) + lane;
+        const float4 h  = float4(res4[idx4]);
+        const float4 nw = float4(w4[idx4]);
+        const float4 sg = s4[idx4];
+        const float4 v  = (h * inv_rms) * nw * sg;
+        const float4 yr = sioq_simd_fwht128(v, lane);
+        oh4[idx4] = half4(clamp(yr, float4(-65504.0f), float4(65504.0f)));
+
+        if (params.emit_int8 != 0u) {
+            const float4 ay = abs(yr);
+            local_amax = max(local_amax, max(max(ay.x, ay.y), max(ay.z, ay.w)));
+        }
+    }
+
+    if (params.emit_int8 != 0u) {
+        const float sg_amax = simd_max(local_amax);
+        if (lane == 0u) {
+            tg_amax[sgi] = sg_amax;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float row_amax  = max(max(tg_amax[0], tg_amax[1]), max(tg_amax[2], tg_amax[3]));
+        const float row_scale = (row_amax > 0.0f) ? (row_amax / 127.0f) : 1.0f;
+        const float inv_scale = 1.0f / row_scale;
+
+        if (sgi == 0u && lane == 0u) {
+            out_row_scales[row] = row_scale;
+        }
+
+        device char4* oi4 = (device char4*)(out_int8 + base);
+        for (uint blk = sgi; blk < n_blk; blk += 4u) {
+            const uint idx4 = (blk << 5u) + lane;
+            float4 yr_val;
+            if (row_amax > 65504.0f) {
+                const float4 h  = float4(res4[idx4]);
+                const float4 nw = float4(w4[idx4]);
+                const float4 sg = s4[idx4];
+                yr_val = sioq_simd_fwht128((h * inv_rms) * nw * sg, lane);
+            } else {
+                yr_val = float4(oh4[idx4]);
+            }
+            const float4 qf = clamp(rint(yr_val * inv_scale),
+                                    float4(-127.0f), float4(127.0f));
+            oi4[idx4] = char4(int8_t(qf.x), int8_t(qf.y), int8_t(qf.z), int8_t(qf.w));
+        }
     }
 }

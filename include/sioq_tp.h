@@ -47,13 +47,10 @@ typedef struct {
     uint32_t       scale_count;    /* local tile-scale elements */
 } sioq_tp_slice_t;
 
-/* Compute 128-aligned Col-TP slice (slices output rows N across world ranks).
- * For SIOQ_TIER_MIXED_ROWBLK_BANK, pass rb_entries[N/128] to compute exact
- * byte offsets across heterogeneous row-block widths; pass NULL for uniform rate. */
+/* Compute 128-aligned Col-TP slice (slices output rows N across world ranks). */
 sioq_status_t sioq_tp_plan_col(uint32_t rows,
                                uint32_t cols,
                                sioq_rate_q4_t uniform_rate_q4,
-                               const sioq_rowblk_rate_entry_t *rb_entries,
                                uint32_t rank,
                                uint32_t world,
                                sioq_tp_slice_t *out_slice);
@@ -75,13 +72,6 @@ sioq_status_t sioq_tp_plan_experts(uint32_t num_experts,
                                    uint32_t rank,
                                    uint32_t world,
                                    sioq_tp_slice_t *out_slice);
-
-/* Slice & rebase a per-128-row-block rate table for a Col-TP rank.
- * out_entries must hold (slice->row_count / 128) entries. */
-sioq_status_t sioq_tp_slice_rowblk_table(const sioq_rowblk_rate_entry_t *src_entries,
-                                         uint32_t total_rowblks,
-                                         const sioq_tp_slice_t *col_slice,
-                                         sioq_rowblk_rate_entry_t *out_entries);
 
 /* Slice & rebase a SIOQ_TIER_MIXED_EXPERT_BANK descriptor array for an EP-in-TP rank.
  * out_entries must hold slice->expert_count entries. */

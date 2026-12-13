@@ -409,10 +409,10 @@ void *sioq_gpu_enc_create(const char *metal_dir) {
         c->psoPack        = psoPack;
         c->psoHessianProx = psoHessianProx;
 
-        // Precompute exact 12-bit codebook RMS for supported procedural codebooks (0, 1, 7=POP7, 8=POP25)
+        // Precompute exact 12-bit codebook RMS for supported procedural codebooks (0=EXL3_HASH16, 8=POP25)
         float lut[4096];
-        const int cbs[4] = { 0, 1, 7, 8 };
-        for (int ci = 0; ci < 4; ++ci) {
+        const int cbs[2] = { 0, 8 };
+        for (int ci = 0; ci < 2; ++ci) {
             int cb = cbs[ci];
             sioq_codebook_fill_lut12((sioq_codebook_t)cb, lut);
             double ss = 0.0;

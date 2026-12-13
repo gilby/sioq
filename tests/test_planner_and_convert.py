@@ -300,7 +300,7 @@ class TestConverterEndToEndCtypes(unittest.TestCase):
         rng = random.Random(seed)
         return [rng.gauss(0.0, 0.04) for _ in range(rows * cols)]
 
-    def test_p1_ring128_300bpw_and_open_chain_snr(self) -> None:
+    def test_p1_ring128_300bpw_snr_and_multishard(self) -> None:
         rows, cols = 128, 256
         w_ref = self._make_gaussian(rows, cols, seed=101)
         w_ref2 = self._make_gaussian(rows, cols, seed=202)
@@ -314,59 +314,36 @@ class TestConverterEndToEndCtypes(unittest.TestCase):
                     "layers.0.mlp.up_proj.weight": ("BF16", [rows, cols], w_ref2),
                 },
             )
-            # 1) Closed ring128 @ 3.00 bpw (12-bit fast state)
+            # 1) Closed ring128 @ 3.00 bpw (12-bit fast state) with multi-shard rollover
             out_ring = Path(td) / "out_p1_ring"
             res = conv.convert_safetensors_to_sioq(
-                sf, out_ring, profile="P1", rate=3.00, state_bits=12, open_chain=False, verify=True, quiet=True
-            )
-            self.assertTrue(res["verified"])
-            self.assertEqual(res["verified_tensor_count"], 2)
-
-            decoded, meta = conv.decode_sioq_tensor_f32(out_ring, "layers.0.mlp.gate_proj.weight")
-            snr = conv.compute_snr_db(w_ref, decoded)
-            self.assertEqual(meta["rows"], rows)
-            self.assertEqual(meta["cols"], cols)
-            self.assertGreaterEqual(snr, 16.5, f"Expected P1 3.00 bpw ring128 SNR >= 16.5 dB, got {snr:.2f} dB")
-
-            # 2) Open-chain 1-pass @ 3.00 bpw
-            out_open = Path(td) / "out_p1_open"
-            res_open = conv.convert_safetensors_to_sioq(
-                sf, out_open, profile="P1", rate=3.00, state_bits=12, open_chain=True, verify=True, quiet=True
-            )
-            self.assertTrue(res_open["verified"])
-            dec_open, _ = conv.decode_sioq_tensor_f32(out_open, "layers.0.mlp.gate_proj.weight")
-            snr_open = conv.compute_snr_db(w_ref, dec_open)
-            self.assertGreaterEqual(
-                snr_open, 16.5, f"Expected P1 3.00 bpw open-chain SNR >= 16.5 dB, got {snr_open:.2f} dB"
-            )
-
-    def test_p3_uniform4_swar_int8_conversion_and_multishard(self) -> None:
-        rows, cols = 128, 256
-        w0 = self._make_gaussian(rows, cols, seed=303)
-        w1 = self._make_gaussian(rows, cols, seed=404)
-
-        with tempfile.TemporaryDirectory() as td:
-            sf = Path(td) / "p3.safetensors"
-            conv.write_mock_safetensors(
                 sf,
-                {
-                    "layers.0.self_attn.q_proj.weight": ("F32", [rows, cols], w0),
-                    "layers.0.self_attn.k_proj.weight": ("F16", [rows, cols], w1),
-                },
-            )
-            out_p3 = Path(td) / "out_p3"
-            # Force multi-shard rollover with a tiny 64 KiB shard cap
-            res = conv.convert_safetensors_to_sioq(
-                sf, out_p3, profile="P3", shard_gib=64.0 / (1024.0 ** 2), verify=True, quiet=True
+                out_ring,
+                profile="P1",
+                rate=3.00,
+                state_bits=12,
+                open_chain=False,
+                shard_gib=64.0 / (1024.0 ** 2),
+                verify=True,
+                quiet=True,
             )
             self.assertTrue(res["verified"])
             self.assertEqual(res["verified_tensor_count"], 2)
             self.assertGreaterEqual(res["shard_count"], 2, "Expected multi-shard rollover with 64 KiB cap")
 
-            dec0, meta0 = conv.decode_sioq_tensor_f32(out_p3, "layers.0.self_attn.q_proj.weight")
-            self.assertEqual(meta0["tier"], conv.SIOQ_TIER_UNIFORM4_INT8_P3)
-            snr0 = conv.compute_snr_db(w0, dec0)
-            self.assertGreaterEqual(snr0, 17.5, f"Expected P3 uniform-4b SNR >= 17.5 dB, got {snr0:.2f} dB")
+            decoded, meta = conv.decode_sioq_tensor_f32(out_ring, "layers.0.mlp.gate_proj.weight")
+            snr = conv.compute_snr_db(w_ref, decoded)
+            self.assertEqual(meta["rows"], rows)
+            self.assertEqual(meta["cols"], cols)
+            self.assertEqual(meta["tier"], conv.SIOQ_TIER_TRELLIS_I8)
+            self.assertGreaterEqual(snr, 16.5, f"Expected P1 3.00 bpw ring128 SNR >= 16.5 dB, got {snr:.2f} dB")
+
+            # 2) Removed open_chain wire tier must fail closed
+            out_open = Path(td) / "out_p1_open"
+            with self.assertRaises(ValueError):
+                conv.convert_safetensors_to_sioq(
+                    sf, out_open, profile="P1", rate=3.00, state_bits=12, open_chain=True, verify=True, quiet=True
+                )
 
     def test_l0_ue8m0_scale_packing_and_engram_tans(self) -> None:
         rng = random.Random(505)
@@ -510,25 +487,6 @@ class TestConverterEndToEndCtypes(unittest.TestCase):
                 self.assertEqual(eg_blob[-8:], b"\x00" * 8)
             finally:
                 lib.sioq_reader_close(reader)
-
-    def test_make_dsv41_l0_v6_cli_hardening(self) -> None:
-        import subprocess
-        exe = REPO_ROOT / "build" / "make_dsv41_l0_v6"
-        if not exe.exists():
-            return
-        with tempfile.TemporaryDirectory() as td:
-            # Bad hex in --source-sha256 must fail with non-zero exit
-            r_hex = subprocess.run(
-                [str(exe), "--sioq-dir", td, "--bf16-dir", td, "--source-sha256", "1z" * 32],
-                capture_output=True, text=True,
-            )
-            self.assertNotEqual(r_hex.returncode, 0)
-            # Unknown flag must fail with non-zero exit
-            r_unk = subprocess.run(
-                [str(exe), "--sioq-dir", td, "--bf16-dir", td, "--not-a-real-flag"],
-                capture_output=True, text=True,
-            )
-            self.assertNotEqual(r_unk.returncode, 0)
 
     def test_v07_multi_abi_pack_model_and_tier_snr(self) -> None:
         rows, cols = 16, 128
@@ -755,7 +713,7 @@ class TestProductionHybridModesNumpy(unittest.TestCase):
         for eid in range(e_cnt):
             e_id, sub_t, rq4, cb, flg, d_len, d_off, s_off, s_len = struct.unpack_from("<IHHHHIQII", aux_buf, eid * 32)
             self.assertEqual(e_id, eid)
-            self.assertEqual(sub_t, conv.SIOQ_TIER_NATIVE_MXFP4)
+            self.assertEqual(sub_t, conv.SIOQ_TIER_MXFP4)
             self.assertTrue(flg & (1 << 6), "Expected FLAG_ROW_MAJOR_FP4 bit 6")
             self.assertEqual(d_off & 127, 0)
             self.assertEqual(s_off & 15, 0)

@@ -48,35 +48,31 @@ SIOQ_PROFILE_P1_TRELLIS = 1
 SIOQ_PROFILE_P2_FAST_PROMPT = 2
 SIOQ_PROFILE_P3_INT8_EXACT = 3
 SIOQ_PROFILE_P1_MIXED_V6 = 4
-SIOQ_PROFILE_C_MAX_TPS = 5
 
 SIOQ_HDR_FLAG_ZERO_ULP = 1 << 0
 SIOQ_HDR_FLAG_K64_ASC = 1 << 1
 SIOQ_HDR_FLAG_PER_EXPERT_TIER = 1 << 2
 SIOQ_HDR_FLAG_PAIR_MAJOR = 1 << 3
-SIOQ_HDR_FLAG_SUBNORMAL_4096_FOLD = 1 << 4
+# Bit 4 unassigned (reusable)
 SIOQ_HDR_FLAG_I8_HEAD = 1 << 5
 SIOQ_HDR_FLAG_DRAFT_FP4 = 1 << 6
 SIOQ_HDR_FLAG_WOA_MXFP8_EXACT = 1 << 7
 SIOQ_HDR_FLAG_EP_IN_TP = 1 << 8
 SIOQ_HDR_FLAG_LAYER_MAJOR_HESSIAN = 1 << 9
-SIOQ_HDR_FLAG_PER_ROWBLK_RATE = 1 << 10
+# Bit 10 unassigned (reusable)
 SIOQ_HDR_FLAG_FUSED_SV_FWHT = 1 << 11
 SIOQ_HDR_FLAG_HOT_COLD_SPLIT = 1 << 12
 SIOQ_HDR_FLAG_FP4_HEAD = 1 << 13
 SIOQ_HDR_FLAG_A8_PREFILL = 1 << 14
 SIOQ_HDR_FLAG_INLINE_NON_EXPERT = 1 << 15
 SIOQ_HDR_FLAG_L0_HOT_CLUSTERED = 1 << 16
-SIOQ_HDR_FLAG_SYAV_INT8 = 1 << 17
-SIOQ_HDR_FLAG_PACKED_ROW_TABLE = 1 << 18
-SIOQ_HDR_FLAG_ROW_TABLE = SIOQ_HDR_FLAG_PACKED_ROW_TABLE
+# Bits 17, 18 unassigned (reusable)
 SIOQ_HDR_FLAG_WIDE_FWHT = 1 << 19
 SIOQ_HDR_FLAG_WEIGHTS_SHA256 = 1 << 20
 SIOQ_HDR_FLAG_HAS_KV_PROFILE = 1 << 21
 SIOQ_HDR_FLAG_HAS_AUX_REQUIRED = 1 << 22
 SIOQ_HDR_FLAG_HAS_AUX_OPTIONAL = 1 << 23
 SIOQ_HDR_FLAG_CANONICAL = 1 << 24
-SIOQ_HDR_FLAG_PORTABLE_CANONICAL = SIOQ_HDR_FLAG_CANONICAL
 SIOQ_STATE_BITS_DEFAULT_V61 = 16
 
 SIOQ_TFLAG_CLASS_B_A16_DECODE = 1 << 0
@@ -90,35 +86,22 @@ SIOQ_TIER_FP8_E4M3 = 3
 SIOQ_TIER_MXFP4 = 4
 SIOQ_TIER_NVFP4 = 5
 SIOQ_TIER_TRELLIS_I8 = 6
-SIOQ_TIER_TRELLIS_OPEN_SEG = 7
-SIOQ_TIER_UNIFORM4_INT8_P3 = 8
+# 7, 8 unassigned
 SIOQ_TIER_ENGRAM_TANS_FP8 = 9
-SIOQ_TIER_TRELLIS_TFQ5_WEYL = 10
-SIOQ_TIER_TRELLIS_STQ_PAIR = 11
+# 10, 11 unassigned
 SIOQ_TIER_I8_HEAD = 12
 SIOQ_TIER_DRAFT_MXFP4 = 13
 SIOQ_TIER_MIXED_EXPERT_BANK = 14
-SIOQ_TIER_MIXED_ROWBLK_BANK = 15
+# 15 unassigned
 SIOQ_TIER_FP4_HEAD = 16
 SIOQ_TIER_HI8 = 17
-SIOQ_TIER_TRELLIS_SYAV_INT8 = 18
-SIOQ_TIER_TRELLIS_ROW_TABLE = 19
+# 18, 19 unassigned
 SIOQ_TIER_FP6_E2M3 = 20
 SIOQ_TIER_AFFINE_Q4_G64 = 21
 SIOQ_TIER_AFFINE_Q6_G64 = 22
 SIOQ_TIER_HI6 = 23
 SIOQ_TIER_HI4 = 24
 SIOQ_TIER_AUX_BLOB = 25
-
-# Legacy v0.5..v0.8 tier aliases
-SIOQ_TIER_NATIVE_FP8_E4M3 = SIOQ_TIER_FP8_E4M3
-SIOQ_TIER_NATIVE_MXFP4 = SIOQ_TIER_MXFP4
-SIOQ_TIER_NATIVE_NVFP4 = SIOQ_TIER_NVFP4
-SIOQ_TIER_TRELLIS_RING128 = SIOQ_TIER_TRELLIS_I8
-SIOQ_TIER_A8_PREFILL = SIOQ_TIER_HI8
-SIOQ_TIER_NATIVE_FP6_E2M3 = SIOQ_TIER_FP6_E2M3
-SIOQ_TIER_HINT6_G128 = SIOQ_TIER_HI6
-SIOQ_TIER_HINT4_G16 = SIOQ_TIER_HI4
 
 SIOQ_ABI_DEFAULT = 0
 SIOQ_ABI_APPLE_NAX = 1
@@ -134,55 +117,37 @@ SIOQ_ABI_AMD_CDNA4 = 10
 SIOQ_ABI_AMD_RDNA4 = 11
 SIOQ_ABI_INTEL_XE2 = 12
 SIOQ_ABI_CANONICAL = 16
-SIOQ_ABI_PORTABLE_CANONICAL = SIOQ_ABI_CANONICAL
 
 SIOQ_ACT_FP16 = 0
 SIOQ_ACT_BF16 = 1
 SIOQ_ACT_I8_ROT = 2
-SIOQ_ACT_HALF = SIOQ_ACT_FP16
-SIOQ_ACT_INT8_ROT = SIOQ_ACT_I8_ROT
 
 SIOQ_ROT_NONE = 0
 SIOQ_ROT_H128 = 1
 SIOQ_ROT_HWIDE = 2
-SIOQ_ROT_FWHT128_2D_SIGNS = SIOQ_ROT_H128
-SIOQ_ROT_FWHT_2D_WIDE = SIOQ_ROT_HWIDE
 
 SIOQ_SCALE_NONE = 0
 SIOQ_SCALE_TILE128_FP16 = 1
 SIOQ_SCALE_UE8M0_RAW = 2
 SIOQ_SCALE_UE8M0_TOP3_PACK = 3
-SIOQ_SCALE_ROW_FP32 = 4
+# 4 unassigned
 SIOQ_SCALE_G32_FP16_I8HEAD = 5
 SIOQ_SCALE_G32_FP16_FP4HEAD = 6
 SIOQ_SCALE_G32_FP16_A8 = 7
-SIOQ_SCALE_ROW_FP16_UNIT = 8
+# 8 unassigned
 SIOQ_SCALE_G16_E4M3_TENSOR = 9
 SIOQ_SCALE_G64_AFFINE_SB16 = 10
 SIOQ_SCALE_HI_ROW_F16 = 11
 SIOQ_SCALE_HI_G128_F16 = 12
 SIOQ_SCALE_HI4_G128_U4 = 13
-SIOQ_SCALE_G128_LOG4_SUB16 = 14
+# 14 unassigned
 SIOQ_SCALE_HI4_ROW_U4 = 15
-SIOQ_SCALE_ROW_FP16_HINT = SIOQ_SCALE_HI_ROW_F16
-SIOQ_SCALE_G128_FP16_HINT = SIOQ_SCALE_HI_G128_F16
-SIOQ_SCALE_G128_U4_SUB16 = SIOQ_SCALE_HI4_G128_U4
-SIOQ_SCALE_ROW_FP16_U4_SUB16 = SIOQ_SCALE_HI4_ROW_U4
 
 SIOQ_EXPERT_FLAG_HOT_CONTIG = 1 << 3
 
 SIOQ_CB_EXL3_HASH16 = 0
-SIOQ_CB_EXLR8_E4M3_HASH16 = 1
-SIOQ_CB_TFQ5_WEYL16 = 2
-SIOQ_CB_STQ_SUBNORMAL4096 = 3
-SIOQ_CB_SYAV_U8 = 4
-SIOQ_CB_SPLIT_Q2_U8 = 5
-SIOQ_CB_SPLIT_Q3_U8 = 6
-SIOQ_CB_POP7 = 7
+# 1..7 unassigned
 SIOQ_CB_POP25 = 8
-SIOQ_CB_RESERVED_9 = 9
-SIOQ_CB_POP7_I8 = SIOQ_CB_POP7
-SIOQ_CB_POP25_I8 = SIOQ_CB_POP25
 
 SIOQ_INT8_K_MAX = 131008
 SIOQ_OK = 0
@@ -202,7 +167,6 @@ RATE_BPW_TO_Q4: Dict[float, int] = {
     3.50: 14,
     4.00: 16,
     5.00: 20,
-    6.00: 24,
 }
 
 PROFILE_NAME_TO_ENUM: Dict[str, int] = {
@@ -211,18 +175,11 @@ PROFILE_NAME_TO_ENUM: Dict[str, int] = {
     "P2": SIOQ_PROFILE_P2_FAST_PROMPT,
     "P3": SIOQ_PROFILE_P3_INT8_EXACT,
     "P1_MIXED": SIOQ_PROFILE_P1_MIXED_V6,
-    "C_MAX_TPS": SIOQ_PROFILE_C_MAX_TPS,
 }
 
 CODEBOOK_NAME_TO_ENUM: Dict[str, int] = {
     "exl3": SIOQ_CB_EXL3_HASH16,
-    "exlr8": SIOQ_CB_EXLR8_E4M3_HASH16,
-    "tfq5": SIOQ_CB_TFQ5_WEYL16,
-    "stq": SIOQ_CB_STQ_SUBNORMAL4096,
-    "syav": SIOQ_CB_SYAV_U8,
-    "split_q2": SIOQ_CB_SPLIT_Q2_U8,
-    "split_q3": SIOQ_CB_SPLIT_Q3_U8,
-    "pop7": SIOQ_CB_POP7_I8,
+    "pop25": SIOQ_CB_POP25,
 }
 
 
@@ -602,25 +559,6 @@ def load_libsioq(lib_path: Optional[Union[str, Path]] = None) -> ctypes.CDLL:
         ctypes.POINTER(SioqHessianStats),
     ]
     lib.sioq_hessian_quantize_matrix.restype = ctypes.c_int
-
-    # P3 Uniform-4b SWAR INT8 API
-    lib.sioq_quantize_p3_uniform4.argtypes = [
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.c_uint32,
-        ctypes.c_uint32,
-        ctypes.POINTER(ctypes.c_uint8),
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.sioq_quantize_p3_uniform4.restype = ctypes.c_int
-
-    lib.sioq_dequantize_p3_uniform4.argtypes = [
-        ctypes.POINTER(ctypes.c_uint8),
-        ctypes.POINTER(ctypes.c_float),
-        ctypes.c_uint32,
-        ctypes.c_uint32,
-        ctypes.POINTER(ctypes.c_float),
-    ]
-    lib.sioq_dequantize_p3_uniform4.restype = None
 
     # L0 UE8M0 Packer API
     lib.sioq_ue8m0_pack.argtypes = [
@@ -1617,9 +1555,13 @@ def convert_safetensors_to_sioq(
                     t_info["total_rings"] = tot_rings
                     t_info["backend"] = "cpu"
 
-                desc.tier = SIOQ_TIER_TRELLIS_OPEN_SEG if open_chain else SIOQ_TIER_TRELLIS_RING128
-                desc.act_mode = SIOQ_ACT_HALF
-                desc.rotation = SIOQ_ROT_FWHT128_2D_SIGNS
+                if open_chain:
+                    raise ValueError(
+                        "open_chain / SIOQ_TIER_TRELLIS_OPEN_SEG was removed; use closed ring128 (SIOQ_TIER_TRELLIS_I8)."
+                    )
+                desc.tier = SIOQ_TIER_TRELLIS_I8
+                desc.act_mode = SIOQ_ACT_FP16
+                desc.rotation = SIOQ_ROT_H128
                 desc.scale_mode = SIOQ_SCALE_TILE128_FP16
                 desc.codebook = SIOQ_CB_EXL3_HASH16
                 desc.rate_q4 = rate_q4
@@ -1629,38 +1571,8 @@ def convert_safetensors_to_sioq(
 
                 data_buf, data_len = out_striped, striped_bytes
                 scale_buf, scale_len = out_scales, tile_count * 2
-                if open_chain and out_seeds is not None:
-                    aux_buf, aux_len = out_seeds, seed_count * 2
 
-                t_info["tier"] = "TRELLIS_OPEN_SEG" if open_chain else "TRELLIS_RING128"
-
-            # --- Profile P3: Static All-Rows Uniform-4b SWAR INT8 ---
-            elif (
-                profile == "P3"
-                and dtype in ("F32", "F16", "BF16")
-                and is_2d
-                and (cols % 2 == 0)
-                and cols <= SIOQ_INT8_K_MAX
-            ):
-                w_f32 = bytes_to_f32_array(dtype, raw)
-                packed_len = rows * (cols // 2)
-                out_u4 = (ctypes.c_uint8 * packed_len)()
-                out_row_scales = (ctypes.c_float * rows)()
-
-                rc = lib.sioq_quantize_p3_uniform4(w_f32, rows, cols, out_u4, out_row_scales)
-                if rc != SIOQ_OK:
-                    raise RuntimeError(f"sioq_quantize_p3_uniform4('{name}') failed: {rc}")
-
-                desc.tier = SIOQ_TIER_UNIFORM4_INT8_P3
-                desc.act_mode = SIOQ_ACT_INT8_ROT
-                desc.rotation = SIOQ_ROT_NONE
-                desc.scale_mode = SIOQ_SCALE_ROW_FP32
-                desc.rate_q4 = 16
-                desc.state_bits = 0
-
-                data_buf, data_len = out_u4, packed_len
-                scale_buf, scale_len = out_row_scales, rows * 4
-                t_info["tier"] = "UNIFORM4_INT8_P3"
+                t_info["tier"] = "TRELLIS_RING128"
 
             # --- Profile L0: UE8M0 Top-3 Popcount Scale Packing ---
             elif (
@@ -1675,8 +1587,8 @@ def convert_safetensors_to_sioq(
                 t_info["is_raw_fallback"] = is_raw
                 t_info["dict"] = d3
 
-                desc.tier = SIOQ_TIER_NATIVE_MXFP4
-                desc.act_mode = SIOQ_ACT_HALF
+                desc.tier = SIOQ_TIER_MXFP4
+                desc.act_mode = SIOQ_ACT_FP16
                 # Always emit SIOQ_SCALE_UE8M0_TOP3_PACK because packed_blob carries the 4-byte
                 # [d0, d1, d2, is_raw] header consumed by ue8m0ParseHeader / ue8m0DecodeBlob.
                 desc.scale_mode = SIOQ_SCALE_UE8M0_TOP3_PACK
@@ -1714,7 +1626,7 @@ def convert_safetensors_to_sioq(
                     lib.sioq_tans_free(ctypes.byref(table))
 
                 desc.tier = SIOQ_TIER_ENGRAM_TANS_FP8
-                desc.act_mode = SIOQ_ACT_HALF
+                desc.act_mode = SIOQ_ACT_FP16
                 data_buf = ctypes.create_string_buffer(tans_blob, len(tans_blob))
                 data_len = len(tans_blob)
                 aux_buf = None
@@ -1726,12 +1638,12 @@ def convert_safetensors_to_sioq(
                     "BF16": SIOQ_TIER_NATIVE_BF16,
                     "F16": SIOQ_TIER_NATIVE_FP16,
                     "F32": SIOQ_TIER_NATIVE_FP32,
-                    "F8_E4M3": SIOQ_TIER_NATIVE_FP8_E4M3,
-                    "U8": SIOQ_TIER_NATIVE_MXFP4,
-                    "I8": SIOQ_TIER_NATIVE_MXFP4,
+                    "F8_E4M3": SIOQ_TIER_FP8_E4M3,
+                    "U8": SIOQ_TIER_MXFP4,
+                    "I8": SIOQ_TIER_MXFP4,
                 }
                 desc.tier = tier_map.get(dtype, SIOQ_TIER_NATIVE_FP32)
-                desc.act_mode = SIOQ_ACT_BF16 if dtype == "BF16" else SIOQ_ACT_HALF
+                desc.act_mode = SIOQ_ACT_BF16 if dtype == "BF16" else SIOQ_ACT_FP16
                 desc.rotation = SIOQ_ROT_NONE
                 desc.scale_mode = SIOQ_SCALE_NONE
                 data_buf = ctypes.create_string_buffer(raw, len(raw))
@@ -1988,11 +1900,15 @@ def _encode_stacked_p1_bank(
     elapsed = time.perf_counter() - t0
     snr_db = 10.0 * math.log10(total_sig / total_err) if (total_sig > 0 and total_err > 1e-30) else 0.0
 
+    if open_chain:
+        raise ValueError(
+            "open_chain / SIOQ_TIER_TRELLIS_OPEN_SEG was removed; use closed ring128 (SIOQ_TIER_TRELLIS_I8)."
+        )
     desc = SioqTensorDesc()
     desc.name = out_name.encode("utf-8")[:127]
-    desc.tier = SIOQ_TIER_TRELLIS_OPEN_SEG if open_chain else SIOQ_TIER_TRELLIS_RING128
-    desc.act_mode = SIOQ_ACT_HALF
-    desc.rotation = SIOQ_ROT_FWHT128_2D_SIGNS
+    desc.tier = SIOQ_TIER_TRELLIS_I8
+    desc.act_mode = SIOQ_ACT_FP16
+    desc.rotation = SIOQ_ROT_H128
     desc.scale_mode = SIOQ_SCALE_TILE128_FP16
     desc.codebook = SIOQ_CB_EXL3_HASH16
     desc.rate_q4 = rate_q4
@@ -2008,7 +1924,7 @@ def _encode_stacked_p1_bank(
         "name": out_name,
         "num_experts": num_experts,
         "shape": [num_experts, out_dim, in_dim],
-        "tier": "TRELLIS_OPEN_SEG" if open_chain else "TRELLIS_RING128",
+        "tier": "TRELLIS_RING128",
         "rate_q4": rate_q4,
         "snr_db": round(snr_db, 3),
         "elapsed_s": round(elapsed, 3),
@@ -2415,8 +2331,8 @@ def _dsv41_pack_l0_expert_bank(
 
         desc = SioqTensorDesc()
         desc.name = out_name.encode("utf-8")[:127]
-        desc.tier = SIOQ_TIER_NATIVE_MXFP4
-        desc.act_mode = SIOQ_ACT_HALF
+        desc.tier = SIOQ_TIER_MXFP4
+        desc.act_mode = SIOQ_ACT_FP16
         desc.rotation = SIOQ_ROT_NONE
         desc.scale_mode = SIOQ_SCALE_UE8M0_TOP3_PACK
         desc.codebook = 0
@@ -2549,7 +2465,7 @@ def _pack_engram_tables(
             desc = SioqTensorDesc()
             desc.name = out_name.encode("utf-8")[:127]
             desc.tier = SIOQ_TIER_ENGRAM_TANS_FP8
-            desc.act_mode = SIOQ_ACT_HALF
+            desc.act_mode = SIOQ_ACT_FP16
             desc.rotation = SIOQ_ROT_NONE
             desc.scale_mode = SIOQ_SCALE_UE8M0_TOP3_PACK
             desc.rows = n_rows
@@ -3076,7 +2992,7 @@ def pack_l0_hot_clustered_bank(
         entries[eid] = struct.pack(
             "<IHHHHIQII",
             eid,
-            SIOQ_TIER_NATIVE_MXFP4,
+            SIOQ_TIER_MXFP4,
             16,
             0,
             flags,
@@ -3358,7 +3274,7 @@ def convert_dsv41_v6_mixed(
                         scale_bank.extend(packed_s_blob)
                         entries[e] = SioqExpertTierEntry(
                             expert_id=e,
-                            sub_tier=SIOQ_TIER_NATIVE_MXFP4,
+                            sub_tier=SIOQ_TIER_MXFP4,
                             rate_q4=16,
                             codebook=0,
                             flags=FLAG_ROW_MAJOR_FP4,
@@ -3466,7 +3382,7 @@ def convert_dsv41_v6_mixed(
                         scale_bank.extend(s_bytes_e)
                         entries[e] = SioqExpertTierEntry(
                             expert_id=e,
-                            sub_tier=SIOQ_TIER_TRELLIS_RING128,
+                            sub_tier=SIOQ_TIER_TRELLIS_I8,
                             rate_q4=rate_q4,
                             codebook=SIOQ_CB_EXL3_HASH16,
                             flags=(1 << 4) if state_bits == 12 else 0,
@@ -3489,8 +3405,8 @@ def convert_dsv41_v6_mixed(
                 desc = SioqTensorDesc()
                 desc.name = out_name.encode("utf-8")[:127]
                 desc.tier = SIOQ_TIER_MIXED_EXPERT_BANK
-                desc.act_mode = SIOQ_ACT_HALF
-                desc.rotation = SIOQ_ROT_FWHT128_2D_SIGNS
+                desc.act_mode = SIOQ_ACT_FP16
+                desc.rotation = SIOQ_ROT_H128
                 desc.scale_mode = SIOQ_SCALE_NONE
                 desc.codebook = SIOQ_CB_EXL3_HASH16
                 desc.rate_q4 = 11
@@ -3801,12 +3717,12 @@ def decode_sioq_tensor_f32(
         n_elems = desc.rows * desc.cols
         out_w = (ctypes.c_float * n_elems)()
 
-        if desc.tier in (SIOQ_TIER_TRELLIS_RING128, SIOQ_TIER_TRELLIS_OPEN_SEG):
+        if desc.tier == SIOQ_TIER_TRELLIS_I8:
             cfg = SioqTrellisCfg(
                 rate_q4=desc.rate_q4,
                 state_bits=desc.state_bits,
                 codebook=desc.codebook,
-                open_chain=(desc.tier == SIOQ_TIER_TRELLIS_OPEN_SEG),
+                open_chain=False,
                 max_closures=3,
                 scale_override=0.0,
             )
@@ -3840,14 +3756,6 @@ def decode_sioq_tensor_f32(
                 )
                 if rc != SIOQ_OK:
                     raise RuntimeError(f"sioq_trellis_decode_matrix failed: {rc}")
-        elif desc.tier == SIOQ_TIER_UNIFORM4_INT8_P3:
-            lib.sioq_dequantize_p3_uniform4(
-                ctypes.cast(p_data, ctypes.POINTER(ctypes.c_uint8)),
-                ctypes.cast(p_scales, ctypes.POINTER(ctypes.c_float)),
-                desc.rows,
-                desc.cols,
-                out_w,
-            )
         else:
             raise ValueError(f"decode_sioq_tensor_f32 does not decode tier={desc.tier}")
 
@@ -3916,7 +3824,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--profile",
-        choices=["L0", "P1", "P3", "P1_MIXED", "C_MAX_TPS"],
+        choices=["L0", "P1", "P3", "P1_MIXED"],
         default="P1",
         help="SIOQ quantization profile for generic mode (default: P1)",
     )
@@ -3925,20 +3833,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=None,
         help="Path to [40][384] router histogram JSON for v0.6 histogram-guided mixed-tier allocation",
     )
-    parser.add_argument(
-        "--trellis-backend",
-        choices=["ring128", "open_seg", "tfq5", "stq"],
-        default="ring128",
-        help="SIOQ v0.6 trellis backend/codebook (default: ring128)",
-    )
     parser.add_argument("--pair-major", action="store_true", help="Emit [OT/2][IT][2][n] pair-major tiles")
-    parser.add_argument("--subnormal-4096-fold", action="store_true", help="Enable subnormal *4096.0f MMA epilogue fold")
-    parser.add_argument("--i8-head", action="store_true", help="Stamp SIOQ v0.6 permanent I8Head CERT_HEAD flag")
-    parser.add_argument("--draft-fp4", action="store_true", help="Stamp Class-A target-exact MXFP4 DSpark drafter flag")
+    parser.add_argument("--i8-head", action="store_true", help="Stamp SIOQ permanent I8Head CERT_HEAD flag")
+    parser.add_argument("--draft-fp4", action="store_true", help="Stamp Class-A target-exact MXFP4 drafter flag")
     parser.add_argument("--woa-mxfp8-exact", action="store_true", help="Stamp exact wo_a MXFP8 round-trip flag")
     parser.add_argument("--layer-major-hessian", action="store_true", help="Record layer-major Hessian/imatrix calibration")
-    parser.add_argument("--per-rowblk-rate", action="store_true", help="v0.6.1: enable per-128-row-block mixed rates (TFQ5-style)")
-    parser.add_argument("--fused-sv-fwht", action="store_true", help="v0.6.1: stamp fused sv * FWHT-128 epilogue flag")
+    parser.add_argument("--fused-sv-fwht", action="store_true", help="Stamp fused sv * FWHT-128 epilogue flag")
     parser.add_argument(
         "--rate",
         type=float,
@@ -4060,14 +3960,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         flag
         for flag, active in (
             ("--pair-major", args.pair_major),
-            ("--subnormal-4096-fold", args.subnormal_4096_fold),
             ("--i8-head", args.i8_head),
             ("--draft-fp4", args.draft_fp4),
             ("--woa-mxfp8-exact", args.woa_mxfp8_exact),
             ("--layer-major-hessian", args.layer_major_hessian),
-            ("--per-rowblk-rate", args.per_rowblk_rate),
             ("--fused-sv-fwht", args.fused_sv_fwht),
-            (f"--trellis-backend={args.trellis_backend}", args.trellis_backend != "ring128"),
         )
         if active
     ]

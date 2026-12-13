@@ -37,7 +37,7 @@ static sioq_kv_meta_t make_meta(uint8_t model_tag, uint8_t prefix_tag,
     m.kv_profile.profile_crc32c = sioq_kv_profile_compute_crc(&m.kv_profile);
     m.key.kv_profile_crc32c = m.kv_profile.profile_crc32c;
     m.layout_kind = layout;
-    m.act_mode = SIOQ_ACT_INT8_ROT;
+    m.act_mode = SIOQ_ACT_I8_ROT;
     m.parity_class = SIOQ_PARITY_CLASS_A;
     m.num_layers = 4u;
     m.num_kv_heads = 4u;

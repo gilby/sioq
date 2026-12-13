@@ -174,15 +174,12 @@ static int run_parity_suite(void) {
     size_t q6_code_bytes = (size_t)N * (K / 4u) * 3u;
     size_t sb_bytes      = (size_t)N * (K / 64u) * sizeof(uint32_t);
     size_t nvfp4_sc_bytes = (size_t)N * (K / 16u);
-    size_t syav_tile_words = (size_t)(N / 16u) * (K / 16u) * 24u;
 
     uint8_t  *h_q4_c = (uint8_t *)malloc(q4_code_bytes);
     uint8_t  *h_q6_c = (uint8_t *)malloc(q6_code_bytes);
     uint32_t *h_sb   = (uint32_t *)malloc(sb_bytes);
     uint8_t  *h_nv_c = (uint8_t *)malloc(q4_code_bytes);
     uint8_t  *h_nv_s = (uint8_t *)malloc(nvfp4_sc_bytes);
-    uint32_t *h_sy_w = (uint32_t *)malloc(syav_tile_words * sizeof(uint32_t));
-    uint16_t *h_sy_s = (uint16_t *)malloc(N * sizeof(uint16_t));
 
     for (size_t i = 0; i < q4_code_bytes; ++i) {
         h_q4_c[i] = (uint8_t)(rng_next(&rng) & 0xFFu);
@@ -201,11 +198,7 @@ static int run_parity_suite(void) {
         uint8_t m = (uint8_t)(rng_next(&rng) & 7u);
         h_nv_s[i] = (uint8_t)((e << 3u) | m);
     }
-    for (size_t i = 0; i < syav_tile_words; ++i) h_sy_w[i] = (uint32_t)rng_next(&rng);
-    for (uint32_t n = 0; n < N; ++n) h_sy_s[n] = sioq_f32_to_f16(0.05f + 0.01f * (float)(n % 23u));
-
     const float nv_tensor_scale = 0.375f;
-    const float syav_unit = sioq_u8_trellis_spec(SIOQ_U8_CODE_T3)->default_unit;
 
     /* Write a real .sioq v0.7 shard directory with layout_abi = 4 (4096 B aligned) */
     char dir_path[256];
@@ -237,21 +230,8 @@ static int run_parity_suite(void) {
     if (sioq_writer_add_tensor(w, &td, h_q6_c, q6_code_bytes, h_sb, sb_bytes, NULL, 0u) != SIOQ_OK) return 1;
 
     memset(&td, 0, sizeof(td));
-    snprintf(td.name, sizeof(td.name), "test.syav_t3");
-    td.tier = SIOQ_TIER_TRELLIS_SYAV_INT8;
-    td.act_mode = SIOQ_ACT_INT8_ROT;
-    td.rotation = SIOQ_ROT_FWHT128_2D_SIGNS;
-    td.scale_mode = SIOQ_SCALE_ROW_FP16_UNIT;
-    td.codebook = SIOQ_CB_SYAV_U8;
-    td.rate_q4 = SIOQ_RATE_300;
-    td.state_bits = 32u;
-    td.rows = N; td.cols = K; td.num_experts = 1u;
-    sioq_desc_set_v63_meta(&td, 7u, 0u, SIOQ_U8_CODE_T3, syav_unit);
-    if (sioq_writer_add_tensor(w, &td, h_sy_w, syav_tile_words * sizeof(uint32_t), h_sy_s, N * sizeof(uint16_t), NULL, 0u) != SIOQ_OK) return 1;
-
-    memset(&td, 0, sizeof(td));
     snprintf(td.name, sizeof(td.name), "test.nvfp4");
-    td.tier = SIOQ_TIER_NATIVE_NVFP4;
+    td.tier = SIOQ_TIER_NVFP4;
     td.scale_mode = SIOQ_SCALE_G16_E4M3_TENSOR;
     td.rows = N; td.cols = K; td.num_experts = 1u;
     if (sioq_writer_add_tensor(w, &td, h_nv_c, q4_code_bytes, h_nv_s, nvfp4_sc_bytes, &nv_tensor_scale, sizeof(float)) != SIOQ_OK) return 1;
@@ -277,11 +257,9 @@ static int run_parity_suite(void) {
 
     const void *d_q4_c = NULL, *d_q4_sb = NULL;
     const void *d_q6_c = NULL, *d_q6_sb = NULL;
-    const void *d_sy_w = NULL, *d_sy_s  = NULL;
     const void *d_nv_c = NULL, *d_nv_s  = NULL;
     sioq_gfx115x_tensor_dev_views(zr, sioq_reader_find_tensor(core, "test.q4_g64"), &d_q4_c, &d_q4_sb, NULL);
     sioq_gfx115x_tensor_dev_views(zr, sioq_reader_find_tensor(core, "test.q6_g64"), &d_q6_c, &d_q6_sb, NULL);
-    sioq_gfx115x_tensor_dev_views(zr, sioq_reader_find_tensor(core, "test.syav_t3"), &d_sy_w, &d_sy_s, NULL);
     sioq_gfx115x_tensor_dev_views(zr, sioq_reader_find_tensor(core, "test.nvfp4"), &d_nv_c, &d_nv_s, NULL);
 
     const uint32_t test_Ms[4] = {1u, 8u, 16u, 64u};
@@ -357,28 +335,7 @@ static int run_parity_suite(void) {
                M, tol_bad, (size_t)M * N, bad, max_e, ok ? ((bad == 0u) ? "PASS (0-ULP)" : "PASS (exact FP32)") : "FAIL");
         if (!ok) failures++;
 
-        /* 3. Direct-INT8 SyAv t3 -> sdot4 / iu8 WMMA (0-ULP exact!) */
-        if (sioq_u8_trellis_gemm_a8_ref(SIOQ_U8_CODE_T3, h_A_i8, h_asc, h_asum,
-                                        h_sy_w, h_sy_s, syav_unit, M, N, K, h_ref) != SIOQ_OK) {
-            fprintf(stderr, "FAIL: sioq_u8_trellis_gemm_a8_ref\n");
-            failures++;
-        }
-        HIP_CHECK(sioq_gfx115x_syav_iu8_wmma(d_A_i8, d_asc, d_asum,
-                                             (const uint32_t *)d_sy_w, (const uint16_t *)d_sy_s,
-                                             syav_unit, d_Out, M, N, K, 0));
-        HIP_CHECK(hipDeviceSynchronize());
-        HIP_CHECK(hipMemcpy(h_gpu, d_Out, (size_t)M * N * sizeof(float), hipMemcpyDeviceToHost));
-        bad = 0u; max_e = 0.0f;
-        for (size_t i = 0; i < (size_t)M * N; ++i) {
-            if (f32_bits(h_gpu[i]) != f32_bits(h_ref[i])) bad++;
-            float e = fabsf(h_gpu[i] - h_ref[i]);
-            if (e > max_e) max_e = e;
-        }
-        printf("  [M=%2u] syav_iu8_wmma   : bit_mismatches=%u/%zu max_abs_err=%.3e %s\n",
-               M, bad, (size_t)M * N, max_e, (bad == 0u) ? "PASS (0-ULP)" : "FAIL");
-        if (bad != 0u) failures++;
-
-        /* 4. NVFP4 SWAR */
+        /* 3. NVFP4 SWAR */
         cpu_ref_nvfp4(h_X_f32, h_nv_c, h_nv_s, nv_tensor_scale, h_ref, M, N, K);
         HIP_CHECK(sioq_gfx115x_nvfp4_swar(d_X_f32, (const uint8_t *)d_nv_c,
                                           (const uint8_t *)d_nv_s, nv_tensor_scale, d_Out, M, N, K, 0));
@@ -459,7 +416,7 @@ static int run_parity_suite(void) {
 
     sioq_gfx115x_reader_close(zr);
     if (system(rm_cmd) != 0) {}
-    free(h_q4_c); free(h_q6_c); free(h_sb); free(h_nv_c); free(h_nv_s); free(h_sy_w); free(h_sy_s);
+    free(h_q4_c); free(h_q6_c); free(h_sb); free(h_nv_c); free(h_nv_s);
     printf("Parity result: %d failure(s)\n\n", failures);
     return failures;
 }
@@ -573,48 +530,7 @@ static void bench_shape(const char *label, uint32_t N, uint32_t K) {
         HIP_CHECK(hipFree(d_c)); HIP_CHECK(hipFree(d_s));
     }
 
-    /* 3. syav_iu8_wmma (t3, 3.0 bpw) */
-    {
-        size_t w_words = (size_t)(N / 16u) * (K / 16u) * 24u;
-        size_t c_sz = w_words * sizeof(uint32_t);
-        size_t s_sz = (size_t)N * sizeof(uint16_t);
-        size_t w_sz = c_sz + s_sz;
-        uint32_t banks = (uint32_t)((min_pool + w_sz - 1u) / w_sz);
-        if (banks < 2u) banks = 2u;
-        uint32_t *d_w = NULL; uint16_t *d_s = NULL;
-        HIP_CHECK(hipMalloc(&d_w, (size_t)banks * c_sz));
-        HIP_CHECK(hipMalloc(&d_s, (size_t)banks * s_sz));
-        HIP_CHECK(hipMemset(d_w, 0x55, (size_t)banks * c_sz));
-        HIP_CHECK(hipMemset(d_s, 0x3C, (size_t)banks * s_sz));
-        const float unit = sioq_u8_trellis_spec(SIOQ_U8_CODE_T3)->default_unit;
-
-        for (int mi = 0; mi < 5; ++mi) {
-            uint32_t M = Ms[mi];
-            int iters = (M <= 16u) ? 40 : ((N > 100000u) ? 6 : 16);
-            for (int w = 0; w < 3; ++w) {
-                uint32_t b = (uint32_t)(w % banks);
-                HIP_CHECK(sioq_gfx115x_syav_iu8_wmma(d_A_i8, d_asc, d_asum, d_w + b * w_words, d_s + b * N, unit, d_Out, M, N, K, 0));
-            }
-            HIP_CHECK(hipDeviceSynchronize());
-            HIP_CHECK(hipEventRecord(ev0));
-            for (int it = 0; it < iters; ++it) {
-                uint32_t b = (uint32_t)(it % banks);
-                HIP_CHECK(sioq_gfx115x_syav_iu8_wmma(d_A_i8, d_asc, d_asum, d_w + b * w_words, d_s + b * N, unit, d_Out, M, N, K, 0));
-            }
-            HIP_CHECK(hipEventRecord(ev1));
-            HIP_CHECK(hipEventSynchronize(ev1));
-            float ms = 0.0f;
-            HIP_CHECK(hipEventElapsedTime(&ms, ev0, ev1));
-            double us = ((double)ms * 1000.0) / iters;
-            double total_bytes = (double)w_sz + (double)M * K + (double)M * N * 4.0;
-            double gbs = total_bytes / (us * 1e3);
-            double tops = (2.0 * (double)M * (double)N * (double)K) / (us * 1e6);
-            printf("%-18s | %5u | %9.1f | %9.1f | %8.2f | %5u\n", "syav_iu8_wmma", M, us, gbs, tops, banks);
-        }
-        HIP_CHECK(hipFree(d_w)); HIP_CHECK(hipFree(d_s));
-    }
-
-    /* 4. nvfp4_swar */
+    /* 3. nvfp4_swar */
     {
         size_t c_sz = (size_t)N * (K / 2u);
         size_t s_sz = (size_t)N * (K / 16u);

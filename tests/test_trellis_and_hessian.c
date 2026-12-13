@@ -95,8 +95,9 @@ static double eval_rate_snr(sioq_rate_q4_t rate_q4, uint16_t state_bits,
     sioq_trellis_cfg_t probe_cfg = cfg;
     probe_cfg.open_chain = true;
 
+    const float cb_scale_adj = (cb == SIOQ_CB_POP25) ? 0.50f : 1.0f;
     for (int si = 0; si < 5; si++) {
-        float sc = scale_grid[si];
+        float sc = scale_grid[si] * cb_scale_adj;
         double perr = 0.0;
         uint32_t np = (n_vecs < 4u) ? n_vecs : 4u;
         for (uint32_t v = 0; v < np; v++) {
@@ -209,13 +210,13 @@ static void test_all_rates_and_topologies(void) {
            snr16_ring[4], group_mix_snr_250, gain_250);
     CHECK(gain_250 > 0.30, "Intra-chain 2.50b gain %.2f dB <= 0.30 dB", gain_250);
 
-    /* Quick sanity test of EXLR8-E4M3 codebook */
-    sioq_codebook_fill_lut12(SIOQ_CB_EXLR8_E4M3_HASH16, lut12);
-    double m_e4m3 = 0.0;
-    double snr_e4m3 = eval_rate_snr(SIOQ_RATE_300, 12u, false, SIOQ_CB_EXLR8_E4M3_HASH16,
-                                    lut12, vecs, 16u, &m_e4m3);
-    printf("  EXLR8-E4M3 12b ring128 @ 3.00b SNR: %.2f dB\n", snr_e4m3);
-    CHECK(snr_e4m3 >= 15.5, "EXLR8-E4M3 12b @ 3.00b SNR %.2f < 15.5 dB", snr_e4m3);
+    /* Quick sanity test of POP25 codebook */
+    sioq_codebook_fill_lut12(SIOQ_CB_POP25, lut12);
+    double m_pop25 = 0.0;
+    double snr_pop25 = eval_rate_snr(SIOQ_RATE_300, 12u, false, SIOQ_CB_POP25,
+                                     lut12, vecs, 16u, &m_pop25);
+    printf("  POP25 12b ring128 @ 3.00b SNR: %.2f dB\n", snr_pop25);
+    CHECK(snr_pop25 >= 15.5, "POP25 12b @ 3.00b SNR %.2f < 15.5 dB", snr_pop25);
 
     free(vecs);
     free(lut12);
@@ -671,31 +672,23 @@ static void test_edge_cases(void) {
     printf("  PASS: All edge cases verified.\n");
 }
 
-static void test_pop7_septenary_codebook_and_low_rates(void) {
-    printf("[Test 6] POP7 septenary popcount6 codebook (SIOQ_CB_POP7_I8) & sub-1-bit..2.00 bpw rates...\n");
+static void test_pop25_codebook_and_low_rates(void) {
+    printf("[Test 6] POP25 25-level popcount24 codebook (SIOQ_CB_POP25) & sub-1-bit..2.00 bpw rates...\n");
 
-    /* 1. Verify exact {-3..+3} range and Binomial(6,0.5)-3 histogram on all 65,536 states */
-    uint32_t hist[7] = {0};
+    /* 1. Verify exact {-12..+12} range and Binomial(24,0.5)-12 stats on all 65,536 states */
     double sum = 0.0, sum_sq = 0.0;
     for (uint32_t s = 0; s < 65536u; s++) {
-        int8_t qi = sioq_pop7_eval_i8((uint16_t)s);
-        float  qf = sioq_codebook_eval((uint16_t)s, SIOQ_CB_POP7_I8);
-        CHECK(qi >= -3 && qi <= 3, "POP7 value out of [-3,+3]: %d", (int)qi);
-        CHECK(qf == (float)qi, "POP7 float mismatch at state %u", s);
-        hist[qi + 3]++;
+        int8_t qi = sioq_pop25_eval_i8((uint16_t)s);
+        float  qf = sioq_codebook_eval((uint16_t)s, SIOQ_CB_POP25);
+        CHECK(qi >= -12 && qi <= 12, "POP25 value out of [-12,+12]: %d", (int)qi);
+        CHECK(qf == (float)qi, "POP25 float mismatch at state %u", s);
         sum += (double)qi;
         sum_sq += (double)qi * (double)qi;
     }
     const double mean = sum / 65536.0;
     const double rms  = sqrt(sum_sq / 65536.0);
-    CHECK(fabs(mean) < 0.01, "POP7 mean drifted: %.5f", mean);
-    CHECK(fabs(rms - sqrt(1.5)) < 0.01, "POP7 RMS drifted: %.5f vs %.5f", rms, sqrt(1.5));
-    /* Ideal Binomial(6,0.5) counts over 65536: {1024, 6144, 15360, 20480, 15360, 6144, 1024} */
-    const uint32_t ideal[7] = {1024u, 6144u, 15360u, 20480u, 15360u, 6144u, 1024u};
-    for (int i = 0; i < 7; i++) {
-        int diff = (int)hist[i] - (int)ideal[i];
-        CHECK(abs(diff) <= 8, "POP7 binomial bin %d off: got %u vs ideal %u", i, hist[i], ideal[i]);
-    }
+    CHECK(fabs(mean) < 0.02, "POP25 mean drifted: %.5f", mean);
+    CHECK(fabs(rms - sqrt(6.0)) < 0.03, "POP25 RMS drifted: %.5f vs %.5f", rms, sqrt(6.0));
 
     /* 2. Round-trip 128x128 Gaussian matrix at 0.75, 1.00, 1.25, 1.50, 2.00 bpw (ring128 + open) */
     const sioq_rate_q4_t rates[] = {
@@ -712,14 +705,14 @@ static void test_pop7_septenary_codebook_and_low_rates(void) {
     for (size_t ri = 0; ri < sizeof(rates) / sizeof(rates[0]); ri++) {
         const sioq_rate_q4_t rq4 = rates[ri];
         const size_t grp_b = sioq_ring128_group_bytes(rq4);
-        CHECK(grp_b == (size_t)rq4 * 128u, "POP7 group bytes mismatch");
+        CHECK(grp_b == (size_t)rq4 * 128u, "POP25 group bytes mismatch");
 
         for (int open = 0; open <= 1; open++) {
             sioq_trellis_cfg_t cfg;
             memset(&cfg, 0, sizeof(cfg));
             cfg.rate_q4      = rq4;
             cfg.state_bits   = 12u;
-            cfg.codebook     = SIOQ_CB_POP7_I8;
+            cfg.codebook     = SIOQ_CB_POP25;
             cfg.open_chain   = (open != 0);
             cfg.max_closures = 2u;
 
@@ -730,11 +723,11 @@ static void test_pop7_septenary_codebook_and_low_rates(void) {
 
             CHECK(sioq_trellis_encode_matrix(W, R, C, &cfg, 0x1111ULL, 0x2222ULL,
                                              striped, scales, seeds, &st) == SIOQ_OK,
-                  "POP7 encode_matrix failed rate_q4=%d open=%d", (int)rq4, open);
-            CHECK(st.closed_rings == st.total_rings, "POP7 rings did not close");
+                  "POP25 encode_matrix failed rate_q4=%d open=%d", (int)rq4, open);
+            CHECK(st.closed_rings == st.total_rings, "POP25 rings did not close");
             CHECK(sioq_trellis_decode_matrix(striped, scales, seeds, R, C, &cfg,
                                              0x1111ULL, 0x2222ULL, Wh) == SIOQ_OK,
-                  "POP7 decode_matrix failed rate_q4=%d open=%d", (int)rq4, open);
+                  "POP25 decode_matrix failed rate_q4=%d open=%d", (int)rq4, open);
 
             double sig = 0.0, err = 0.0;
             for (size_t i = 0; i < (size_t)R * C; i++) {
@@ -743,12 +736,12 @@ static void test_pop7_septenary_codebook_and_low_rates(void) {
                 err += d * d;
             }
             double snr = 10.0 * log10(sig / (err + 1e-30));
-            CHECK(isfinite(snr) && snr > 2.5, "POP7 SNR too low at rate_q4=%d open=%d: %.2f dB",
+            CHECK(isfinite(snr) && snr > 2.5, "POP25 SNR too low at rate_q4=%d open=%d: %.2f dB",
                   (int)rq4, open, snr);
             if (!open) {
-                printf("    POP7 %.2f bpw (ring128, %zu B/grp): SNR = %.2f dB\n",
+                printf("    POP25 %.2f bpw (ring128, %zu B/grp): SNR = %.2f dB\n",
                        (double)rq4 / 4.0, grp_b, snr);
-                CHECK(snr > prev_snr - 0.1, "POP7 SNR non-monotonic: %.2f -> %.2f", prev_snr, snr);
+                CHECK(snr > prev_snr - 0.1, "POP25 SNR non-monotonic: %.2f -> %.2f", prev_snr, snr);
                 prev_snr = snr;
             }
             free(striped);
@@ -758,17 +751,17 @@ static void test_pop7_septenary_codebook_and_low_rates(void) {
     }
     free(W);
     free(Wh);
-    printf("  PASS: POP7 septenary codebook & 0.75..2.00 bpw trellis verified.\n");
+    printf("  PASS: POP25 codebook & 0.75..2.00 bpw trellis verified.\n");
 }
 
 int main(void) {
-    printf("=== SIOQ v0.5 Trellis & Router-Weighted Hessian LDL^T Test Suite ===\n");
+    printf("=== SIOQ Trellis & Router-Weighted Hessian LDL^T Test Suite ===\n");
     test_rate_patterns();
     test_all_rates_and_topologies();
     test_heavy_tailed_matrix_roundtrip();
     test_router_weighted_hessian_ldl();
     test_edge_cases();
-    test_pop7_septenary_codebook_and_low_rates();
+    test_pop25_codebook_and_low_rates();
     printf("=== ALL TRELLIS & HESSIAN TESTS PASSED ===\n");
     return 0;
 }

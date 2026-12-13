@@ -35,7 +35,6 @@
 #define SIOQ_HOST_FLAG_OPEN_CHAIN     (1u << 0u)
 #define SIOQ_HOST_FLAG_RAW_UE8M0      (1u << 1u)
 #define SIOQ_HOST_FLAG_STREAM_BENCH   (1u << 3u)
-#define SIOQ_HOST_FLAG_SUBNORMAL_4096 (1u << 8u)
 
 typedef struct {
     uint32_t expert_id;
@@ -344,98 +343,11 @@ static bool run_parity_suite(id<MTLDevice> dev,
                              id<MTLLibrary> l0Lib,
                              id<MTLLibrary> p3Lib,
                              id<MTLLibrary> kvLib) {
-    printf("\n=== SIOQ v0.5 GPU Parity Suite ===\n");
+    printf("\n=== SIOQ GPU Parity Suite ===\n");
     bool all_ok = true;
 
     // ------------------------------------------------------------------------
-    // 1. P3 Uniform-4b SWAR INT8 Exact 0-ULP Parity vs CPU Reference
-    // ------------------------------------------------------------------------
-    {
-        id<MTLComputePipelineState> pso = make_pipeline(dev, p3Lib, @"sioq_p3_uniform4_int8", 4u);
-        if (!pso) return false;
-
-        const uint32_t M = 48u, N = 128u, K = 512u;
-        float *W_f32 = (float *)malloc((size_t)N * K * sizeof(float));
-        uint8_t *W_u4 = (uint8_t *)malloc((size_t)N * (K / 2u));
-        float *w_scales = (float *)malloc(N * sizeof(float));
-        int8_t *A_i8 = (int8_t *)malloc((size_t)M * K);
-        float *a_scales = (float *)malloc(M * sizeof(float));
-        float *cpu_ref = (float *)malloc((size_t)M * N * sizeof(float));
-
-        for (uint32_t i = 0; i < N * K; ++i) W_f32[i] = rng_float_unit() * 2.0f;
-        sioq_status_t st = sioq_quantize_p3_uniform4(W_f32, N, K, W_u4, w_scales);
-        if (st != SIOQ_OK) {
-            fprintf(stderr, "[FAIL] sioq_quantize_p3_uniform4 returned %d\n", (int)st);
-            all_ok = false;
-        }
-        for (uint32_t r = 0; r < M; ++r) {
-            a_scales[r] = 0.01f + 0.05f * fabsf(rng_float_unit());
-            for (uint32_t k = 0; k < K; ++k) {
-                A_i8[(size_t)r * K + k] = (int8_t)((int)(rng_next() % 255u) - 127);
-            }
-        }
-
-        // Exact CPU integer dot product + identical fp32 scale order
-        for (uint32_t r = 0; r < M; ++r) {
-            for (uint32_t n = 0; n < N; ++n) {
-                int32_t acc = 0;
-                const uint8_t *wrow = W_u4 + (size_t)n * (K / 2u);
-                const int8_t *arow = A_i8 + (size_t)r * K;
-                for (uint32_t k = 0; k < K; k += 2u) {
-                    uint8_t byte_v = wrow[k >> 1u];
-                    int32_t w0 = (int32_t)(byte_v & 0x0Fu) - 8;
-                    int32_t w1 = (int32_t)((byte_v >> 4u) & 0x0Fu) - 8;
-                    acc += (int32_t)arow[k] * w0 + (int32_t)arow[k + 1u] * w1;
-                }
-                cpu_ref[(size_t)r * N + n] = ((float)acc * a_scales[r]) * w_scales[n];
-            }
-        }
-
-        id<MTLBuffer> bufA  = [dev newBufferWithBytes:A_i8 length:(size_t)M * K options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufW  = [dev newBufferWithBytes:W_u4 length:(size_t)N * (K / 2u) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufAS = [dev newBufferWithBytes:a_scales length:M * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufWS = [dev newBufferWithBytes:w_scales length:N * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufC  = [dev newBufferWithLength:(size_t)M * N * sizeof(float) options:MTLResourceStorageModeShared];
-
-        HostGemmParams p = {0};
-        p.M = M; p.N = N; p.K = K; p.R_tile = 64u; p.row_offset = 0u; p.iters = 1u;
-
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:bufA  offset:0 atIndex:0];
-        [enc setBuffer:bufW  offset:0 atIndex:1];
-        [enc setBuffer:bufAS offset:0 atIndex:2];
-        [enc setBuffer:bufWS offset:0 atIndex:3];
-        [enc setBuffer:bufC  offset:0 atIndex:4];
-        [enc setBytes:&p length:sizeof(p) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(N / 32u, (M + p.R_tile - 1u) / p.R_tile, 1u)
-            threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-
-        const float *gpu_out = (const float *)bufC.contents;
-        uint32_t bit_diffs = 0;
-        for (uint32_t i = 0; i < M * N; ++i) {
-            if (float_bits(gpu_out[i]) != float_bits(cpu_ref[i])) {
-                if (bit_diffs < 4u) {
-                    fprintf(stderr, "  [P3 diff %u] r=%u n=%u gpu=%.7g (0x%08x) cpu=%.7g (0x%08x)\n",
-                            bit_diffs, i / N, i % N, gpu_out[i], float_bits(gpu_out[i]),
-                            cpu_ref[i], float_bits(cpu_ref[i]));
-                }
-                ++bit_diffs;
-            }
-        }
-        printf("[PARITY] P3 Uniform-4b SWAR INT8 vs CPU (%ux%ux%u): %u/%u bit mismatches -> %s\n",
-               M, N, K, bit_diffs, M * N, bit_diffs == 0 ? "PASS (0-ULP)" : "FAIL");
-        if (bit_diffs != 0) all_ok = false;
-
-        free(W_f32); free(W_u4); free(w_scales); free(A_i8); free(a_scales); free(cpu_ref);
-    }
-
-    // ------------------------------------------------------------------------
-    // 2. c8w-Style 0-ULP Row-Slot Invariance (M=16, 4-SG Split-K, Ascending Joins)
+    // 1. c8w-Style 0-ULP Row-Slot Invariance (M=16, 4-SG Split-K, Ascending Joins)
     //    Tests ring128 (3.00 bpw) across row offsets & batch sizes with sibling junk.
     // ------------------------------------------------------------------------
     {
@@ -1051,170 +963,6 @@ static bool run_parity_suite(id<MTLDevice> dev,
     }
 
     // ------------------------------------------------------------------------
-    // 8. SIOQ v0.6.2 STQ SUBNORMAL4096 + PAIR1 (n24..n64) CPU <-> GPU Parity
-    //    Verifies exact subnormal *4096 epilogue fold & uint3 funnel across all 6 rates.
-    // ------------------------------------------------------------------------
-    {
-        id<MTLComputePipelineState> psoProbe = make_pipeline(dev, laneLib, @"sioq_probe_cb_layout", 0u);
-        if (!psoProbe) return false;
-        id<MTLBuffer> bufLayout = [dev newBufferWithLength:32u * 64u * sizeof(uint16_t) options:MTLResourceStorageModeShared];
-        {
-            id<MTLCommandBuffer> cb = [queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:psoProbe];
-            [enc setBuffer:bufLayout offset:0 atIndex:0];
-            [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-        }
-        const uint16_t *cb_nk = (const uint16_t *)bufLayout.contents;
-
-        float *lut_sub = (float *)malloc(65536u * sizeof(float));
-        sioq_codebook_fill_lut16(SIOQ_CB_STQ_SUBNORMAL4096, lut_sub);
-
-        const uint32_t M = 16u, N = 32u, K = 512u;
-        const uint32_t total_g128 = K / 128u;
-        uint16_t *A_h = (uint16_t *)malloc((size_t)M * K * sizeof(uint16_t));
-        for (uint32_t i = 0; i < M * K; ++i) A_h[i] = sioq_f32_to_f16(rng_float_unit() * 0.5f);
-        id<MTLBuffer> bufA = [dev newBufferWithBytes:A_h length:(size_t)M * K * sizeof(uint16_t) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufC = [dev newBufferWithLength:(size_t)M * N * sizeof(float) options:MTLResourceStorageModeShared];
-
-        static const uint32_t pair1_rn[6]   = {24u, 32u, 40u, 48u, 56u, 64u};
-        static const sioq_rate_q4_t pair1_rq4[6] = {
-            SIOQ_RATE_150, SIOQ_RATE_200, SIOQ_RATE_250,
-            SIOQ_RATE_300, SIOQ_RATE_350, SIOQ_RATE_400
-        };
-        NSString *pair1Names[6] = {
-            @"sioq_lane_stq_pair1_n24", @"sioq_lane_stq_pair1_n32", @"sioq_lane_stq_pair1_n40",
-            @"sioq_lane_stq_pair1_n48", @"sioq_lane_stq_pair1_n56", @"sioq_lane_stq_pair1_n64"
-        };
-
-        for (int ri = 0; ri < 6; ++ri) {
-            const uint32_t rq4 = (uint32_t)pair1_rq4[ri];
-            id<MTLComputePipelineState> psoP1 = make_pipeline(dev, laneLib, pair1Names[ri], 1u);
-            if (!psoP1) { all_ok = false; continue; }
-
-            sioq_trellis_cfg_t tcfg = {0};
-            tcfg.rate_q4    = pair1_rq4[ri];
-            tcfg.state_bits = 16u;
-            tcfg.codebook   = SIOQ_CB_STQ_SUBNORMAL4096;
-            tcfg.open_chain = false;
-
-            uint32_t *W_striped = (uint32_t *)calloc((size_t)total_g128 * 32u * rq4, sizeof(uint32_t));
-            uint16_t *scales_h  = (uint16_t *)calloc(total_g128, sizeof(uint16_t));
-            float *W_dec_full   = (float *)calloc((size_t)N * K, sizeof(float));
-            uint32_t lane_words[32u * 20u];
-            float lane_src[128u], lane_dec[128u];
-
-            for (uint32_t g = 0; g < total_g128; ++g) {
-                scales_h[g] = sioq_f32_to_f16(0.5f + 0.25f * (float)g);
-                const float sc_exact = sioq_f16_to_f32(scales_h[g]);
-                for (uint32_t lane = 0; lane < 32u; ++lane) {
-                    for (uint32_t t = 0; t < 128u; ++t) lane_src[t] = rng_float_unit() * 0.2f;
-                    uint16_t seed = 0;
-                    bool closed = false;
-                    sioq_trellis_encode_128(lane_src, &tcfg, lut_sub, sc_exact,
-                                            lane_words + lane * rq4, &seed, &closed);
-                    sioq_trellis_decode_128(lane_words + lane * rq4, seed, &tcfg, lut_sub, 1.0f, lane_dec);
-                    for (uint32_t h = 0; h < 2u; ++h) {
-                        for (uint32_t i = 0; i < 64u; ++i) {
-                            uint16_t nk = cb_nk[lane * 64u + i];
-                            uint32_t n_loc = (uint32_t)(nk >> 8u);
-                            uint32_t k_loc = (uint32_t)(nk & 0xFFu);
-                            W_dec_full[(size_t)n_loc * K + (g * 128u + h * 64u + k_loc)] = lane_dec[h * 64u + i];
-                        }
-                    }
-                }
-                sioq_stripe_pack_32x128(lane_words, pair1_rq4[ri], W_striped + (size_t)g * 32u * rq4);
-            }
-
-            float *cpu_ref = (float *)calloc((size_t)M * N, sizeof(float));
-            for (uint32_t m = 0; m < M; ++m) {
-                for (uint32_t n = 0; n < N; ++n) {
-                    double acc = 0.0;
-                    for (uint32_t g = 0; g < total_g128; ++g) {
-                        double sc = (double)sioq_f16_to_f32(scales_h[g]);
-                        for (uint32_t k = 0; k < 128u; ++k) {
-                            acc += sc * (double)sioq_f16_to_f32(A_h[(size_t)m * K + g * 128u + k]) *
-                                   (double)W_dec_full[(size_t)n * K + g * 128u + k];
-                        }
-                    }
-                    cpu_ref[(size_t)m * N + n] = (float)acc;
-                }
-            }
-
-            id<MTLBuffer> bufW  = [dev newBufferWithBytes:W_striped length:(size_t)total_g128 * 32u * rq4 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-            id<MTLBuffer> bufSc = [dev newBufferWithBytes:scales_h length:total_g128 * sizeof(uint16_t) options:MTLResourceStorageModeShared];
-            HostGemmParams p = {0};
-            p.M = M; p.N = N; p.K = K; p.R_tile = 16u; p.rate_q4 = rq4; p.flags = SIOQ_HOST_FLAG_SUBNORMAL_4096; p.iters = 1u;
-
-            {
-                id<MTLCommandBuffer> cb = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:psoP1];
-                [enc setBuffer:bufA  offset:0 atIndex:0];
-                [enc setBuffer:bufW  offset:0 atIndex:1];
-                [enc setBuffer:bufSc offset:0 atIndex:2];
-                [enc setBuffer:bufC  offset:0 atIndex:3];
-                [enc setBytes:&p length:sizeof(p) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-                [enc endEncoding];
-                [cb commit];
-                [cb waitUntilCompleted];
-            }
-
-            const float *gpu_out = (const float *)bufC.contents;
-            float max_abs = 0.0f;
-            bool finite_ok = true;
-            for (uint32_t i = 0; i < M * N; ++i) {
-                if (!isfinite(gpu_out[i])) finite_ok = false;
-                float err = fabsf(gpu_out[i] - cpu_ref[i]);
-                if (err > max_abs) max_abs = err;
-            }
-            bool pass = finite_ok && (max_abs < 2e-4f);
-            printf("[PARITY] STQ PAIR1 n%u (%ux%ux%u): max_abs_err=%.2e -> %s\n",
-                   pair1_rn[ri], M, N, K, max_abs, pass ? "PASS" : "FAIL");
-            if (!pass) all_ok = false;
-
-            // Also verify SIOQ_FLAG_SUBNORMAL_4096 through standard sioq_lane_ring128_300 at n48
-            if (pair1_rn[ri] == 48u) {
-                id<MTLComputePipelineState> psoR3 = make_pipeline(dev, laneLib, @"sioq_lane_ring128_300", 1u);
-                if (psoR3) {
-                    id<MTLBuffer> bufSd = [dev newBufferWithLength:64u options:MTLResourceStorageModeShared];
-                    id<MTLCommandBuffer> cb = [queue commandBuffer];
-                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                    [enc setComputePipelineState:psoR3];
-                    [enc setBuffer:bufA  offset:0 atIndex:0];
-                    [enc setBuffer:bufW  offset:0 atIndex:1];
-                    [enc setBuffer:bufSc offset:0 atIndex:2];
-                    [enc setBuffer:bufSd offset:0 atIndex:3];
-                    [enc setBuffer:bufC  offset:0 atIndex:4];
-                    [enc setBytes:&p length:sizeof(p) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-                    [enc endEncoding];
-                    [cb commit];
-                    [cb waitUntilCompleted];
-
-                    const float *gpu_sub = (const float *)bufC.contents;
-                    float max_sub = 0.0f;
-                    for (uint32_t i = 0; i < M * N; ++i) {
-                        float err = fabsf(gpu_sub[i] - cpu_ref[i]);
-                        if (err > max_sub) max_sub = err;
-                    }
-                    bool sub_pass = (max_sub < 2e-4f);
-                    printf("[PARITY] SUBNORMAL4096 ring128_300 (%ux%ux%u): max_abs_err=%.2e -> %s\n",
-                           M, N, K, max_sub, sub_pass ? "PASS" : "FAIL");
-                    if (!sub_pass) all_ok = false;
-                }
-            }
-
-            free(W_striped); free(scales_h); free(W_dec_full); free(cpu_ref);
-        }
-        free(lut_sub); free(A_h);
-    }
-
-    // ------------------------------------------------------------------------
     // 9. N3.1 / N3.2 / N3.3 MoE Parity (including u=254 & token_count=24 clamp)
     // ------------------------------------------------------------------------
     {
@@ -1552,136 +1300,6 @@ static bool run_parity_suite(id<MTLDevice> dev,
             free(A_bf); free(W_rm); free(raw_u); free(ue_w); free(ue_sb); free(ue_ex);
             free(cpu_ref); free(W_blk); free(raw_u2);
         }
-    }
-
-    // ------------------------------------------------------------------------
-    // 11. SIOQ v0.6.3 Direct-INT8 Trellis (SyAv t2..t3 + Split Q2/Q3 t3p5..t6)
-    //     0-ULP Exact GPU Parity vs CPU + Striped M5 NAX TOPS Microbench
-    // ------------------------------------------------------------------------
-    {
-        const uint32_t M = 48u, N = 128u, K = 512u;
-        int8_t  *A_i8  = (int8_t  *)malloc((size_t)M * K);
-        float   *a_sc  = (float   *)malloc(M * sizeof(float));
-        int32_t *a_sum = (int32_t *)malloc(M * sizeof(int32_t));
-        uint16_t *w_sc = (uint16_t *)malloc(N * sizeof(uint16_t));
-        float   *cpu_c = (float   *)malloc((size_t)M * N * sizeof(float));
-        for (uint32_t r = 0u; r < M; ++r) {
-            a_sc[r] = 0.01f + 0.04f * fabsf(rng_float_unit());
-            int32_t s = 0;
-            for (uint32_t k = 0u; k < K; ++k) {
-                int8_t v = (int8_t)((int)(rng_next() % 255u) - 127);
-                A_i8[(size_t)r * K + k] = v;
-                s += (int32_t)v;
-            }
-            a_sum[r] = s;
-        }
-        for (uint32_t n = 0u; n < N; ++n) {
-            w_sc[n] = sioq_f32_to_f16(0.2f + 0.5f * fabsf(rng_float_unit()));
-        }
-        id<MTLBuffer> bufA   = [dev newBufferWithBytes:A_i8  length:(size_t)M * K options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufAS  = [dev newBufferWithBytes:a_sc  length:M * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufSum = [dev newBufferWithBytes:a_sum length:M * sizeof(int32_t) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufWS  = [dev newBufferWithBytes:w_sc  length:N * sizeof(uint16_t) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufC   = [dev newBufferWithLength:(size_t)M * N * sizeof(float) options:MTLResourceStorageModeShared];
-
-        struct {
-            sioq_u8_code_id_t cid;
-            NSString         *kname;
-        } v63_tests[7] = {
-            { SIOQ_U8_CODE_T2,   @"sioq_v63_t2_int8_exact"   },
-            { SIOQ_U8_CODE_T2P5, @"sioq_v63_t2p5_int8_exact" },
-            { SIOQ_U8_CODE_T3,   @"sioq_v63_t3_int8_exact"   },
-            { SIOQ_U8_CODE_T3P5, @"sioq_v63_t3p5_int8_exact" },
-            { SIOQ_U8_CODE_T4,   @"sioq_v63_t4_int8_exact"   },
-            { SIOQ_U8_CODE_T5,   @"sioq_v63_t5_int8_exact"   },
-            { SIOQ_U8_CODE_T6,   @"sioq_v63_t6_int8_exact"   },
-        };
-        for (int ti = 0; ti < 7; ++ti) {
-            const sioq_u8_trellis_spec_t *sp = sioq_u8_trellis_spec(v63_tests[ti].cid);
-            id<MTLComputePipelineState> pso = make_pipeline(dev, p3Lib, v63_tests[ti].kname, 4u);
-            if (!sp || !pso) {
-                all_ok = false;
-                continue;
-            }
-            const size_t n_words = (size_t)(N / 16u) * (size_t)(K / 16u) * sp->W;
-            uint32_t *W_t = (uint32_t *)malloc(n_words * sizeof(uint32_t));
-            for (size_t i = 0u; i < n_words; ++i) W_t[i] = rng_next();
-            sioq_status_t st = sioq_u8_trellis_gemm_a8_ref(
-                v63_tests[ti].cid, A_i8, a_sc, a_sum, W_t, w_sc, sp->default_unit, M, N, K, cpu_c);
-            if (st != SIOQ_OK) all_ok = false;
-
-            id<MTLBuffer> bufW = [dev newBufferWithBytes:W_t length:n_words * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-            HostGemmParams p = {0};
-            p.M = M; p.N = N; p.K = K; p.R_tile = 64u; p.global_scale = sp->default_unit; p.iters = 1u;
-
-            id<MTLCommandBuffer> cb = [queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:pso];
-            [enc setBuffer:bufA   offset:0 atIndex:0];
-            [enc setBuffer:bufW   offset:0 atIndex:1];
-            [enc setBuffer:bufAS  offset:0 atIndex:2];
-            [enc setBuffer:bufSum offset:0 atIndex:3];
-            [enc setBuffer:bufWS  offset:0 atIndex:4];
-            [enc setBuffer:bufC   offset:0 atIndex:5];
-            [enc setBytes:&p length:sizeof(p) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(N / 32u, (M + p.R_tile - 1u) / p.R_tile, 1u)
-                threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-
-            const float *gpu_c = (const float *)bufC.contents;
-            uint32_t diffs = 0u;
-            for (uint32_t i = 0u; i < M * N; ++i) {
-                if (float_bits(gpu_c[i]) != float_bits(cpu_c[i])) ++diffs;
-            }
-            printf("[PARITY] SIOQ v0.6.3 Direct-INT8 %-4s vs CPU (%ux%ux%u): %u/%u bit mismatches -> %s\n",
-                   sp->name, M, N, K, diffs, M * N, diffs == 0u ? "PASS (0-ULP)" : "FAIL");
-            if (diffs != 0u) all_ok = false;
-            free(W_t);
-        }
-
-        // Quick cached compute TOPS readout for striped M5 NAX SyAv t3 (3.0b) & Split t4 (4.0b)
-        const uint32_t BM = 64u, BGROUPS = 1024u, BN = BGROUPS * 32u, BK = 512u, BITERS = 128u;
-        id<MTLBuffer> bA   = [dev newBufferWithLength:(size_t)BM * BK options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bW   = [dev newBufferWithLength:(size_t)32u << 20 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bAS  = [dev newBufferWithLength:BM * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bSum = [dev newBufferWithLength:BM * sizeof(int32_t) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bWS  = [dev newBufferWithLength:BN * sizeof(uint16_t) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bC   = [dev newBufferWithLength:(size_t)BM * BN * sizeof(float) options:MTLResourceStorageModeShared];
-        NSString *snames[2] = { @"sioq_v63_syav_t3_int8_striped", @"sioq_v63_split_t4_int8_striped" };
-        for (int si = 0; si < 2; ++si) {
-            id<MTLComputePipelineState> pso = make_pipeline(dev, p3Lib, snames[si], 4u);
-            if (!pso) { all_ok = false; continue; }
-            HostGemmParams p = {0};
-            p.M = BM; p.N = BN; p.K = BK; p.R_tile = 64u; p.flags = SIOQ_HOST_FLAG_STREAM_BENCH;
-            p.global_scale = 0.02f; p.iters = BITERS; p.slice_bytes = 0u;
-            double best_s = 1e9;
-            for (int r = 0; r < 5; ++r) {
-                id<MTLCommandBuffer> cb = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:pso];
-                [enc setBuffer:bA   offset:0 atIndex:0];
-                [enc setBuffer:bW   offset:0 atIndex:1];
-                [enc setBuffer:bAS  offset:0 atIndex:2];
-                [enc setBuffer:bSum offset:0 atIndex:3];
-                [enc setBuffer:bWS  offset:0 atIndex:4];
-                [enc setBuffer:bC   offset:0 atIndex:5];
-                [enc setBytes:&p length:sizeof(p) atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake(BGROUPS, 1u, 1u)
-                    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-                [enc endEncoding];
-                [cb commit];
-                [cb waitUntilCompleted];
-                double dt = cb.GPUEndTime - cb.GPUStartTime;
-                if (r > 0 && dt > 0.0 && dt < best_s) best_s = dt;
-            }
-            double ops = 2.0 * (double)BM * (double)BN * (double)BK * (double)BITERS;
-            printf("[BENCH]  SIOQ v0.6.3 %-32s (64r cached): %.1f TOPS\n",
-                   snames[si].UTF8String, ops / best_s / 1e12);
-        }
-
-        free(A_i8); free(a_sc); free(a_sum); free(w_sc); free(cpu_c);
     }
 
     return all_ok;
@@ -2106,77 +1724,7 @@ static void run_bench_p3(id<MTLDevice> dev,
                          id<MTLCommandQueue> queue,
                          id<MTLLibrary> p3Lib,
                          int runs) {
-    printf("\n=== SIOQ v0.5 Profile P3 SWAR INT8 & Fused RotAddNorm Benchmarks ===\n");
-    printf("# mode\trows\tkernel\tmed_TOPS\tbest_TOPS\tGB_per_s\n");
-
-    const size_t streamBytes = (size_t)256u << 20;
-    id<MTLBuffer> bufW  = [dev newBufferWithLength:streamBytes options:MTLResourceStorageModeShared];
-    id<MTLBuffer> bufA  = [dev newBufferWithLength:(size_t)64u * 16384u options:MTLResourceStorageModeShared];
-    id<MTLBuffer> bufAS = [dev newBufferWithLength:64u * sizeof(float) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> bufWS = [dev newBufferWithLength:65536u * sizeof(float) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> bufC  = [dev newBufferWithLength:4096u * 32u * sizeof(float) options:MTLResourceStorageModeShared];
-
-    memset(bufW.contents, 0x77, streamBytes);
-    memset(bufA.contents, 0x11, (size_t)64u * 16384u);
-
-    const uint32_t row_counts[3] = {16u, 32u, 64u};
-    for (int rj = 0; rj < 3; ++rj) {
-        uint32_t R = row_counts[rj];
-        id<MTLComputePipelineState> psoP3 = make_pipeline(dev, p3Lib, @"sioq_p3_uniform4_int8_striped", R / 16u);
-        if (!psoP3) continue;
-        // Compute-bound
-        {
-            const uint32_t groups = 1024u, K = 512u, iters = 128u;
-            HostGemmParams p = {0};
-            p.M = R; p.N = groups * 32u; p.K = K; p.R_tile = R;
-            p.flags = SIOQ_HOST_FLAG_STREAM_BENCH; p.iters = iters; p.slice_bytes = 0u;
-            double med = 0, best = 0, worst = 0;
-            if (time_gpu_kernel(queue, runs, 1, ^(id<MTLComputeCommandEncoder> enc) {
-                [enc setComputePipelineState:psoP3];
-                [enc setBuffer:bufA  offset:0 atIndex:0];
-                [enc setBuffer:bufW  offset:0 atIndex:1];
-                [enc setBuffer:bufAS offset:0 atIndex:2];
-                [enc setBuffer:bufWS offset:0 atIndex:3];
-                [enc setBuffer:bufC  offset:0 atIndex:4];
-                [enc setBytes:&p length:sizeof(p) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(groups, 1u, 1u)
-                    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-            }, &med, &best, &worst)) {
-                double ops = (double)groups * (double)iters * 2.0 * (double)R * 32.0 * (double)K;
-                printf("compute\t%u\tsioq_p3_uniform4_int8_striped\t%.1f\t%.1f\t-\n",
-                       R, ops / med / 1e12, ops / best / 1e12);
-            }
-        }
-        // Streamed
-        {
-            const uint32_t groups = 512u;
-            const uint32_t sg_total = groups * 4u;
-            const uint32_t g64_per_sg = (uint32_t)((streamBytes / sg_total) / 1024u);
-            const uint32_t K = g64_per_sg * 4u * 64u;
-            const uint32_t slice_b = g64_per_sg * 1024u;
-            HostGemmParams p = {0};
-            p.M = R; p.N = groups * 32u; p.K = K; p.R_tile = R;
-            p.flags = SIOQ_HOST_FLAG_STREAM_BENCH; p.iters = 1u; p.slice_bytes = slice_b;
-            double med = 0, best = 0, worst = 0;
-            if (time_gpu_kernel(queue, runs, 4, ^(id<MTLComputeCommandEncoder> enc) {
-                [enc setComputePipelineState:psoP3];
-                [enc setBuffer:bufA  offset:0 atIndex:0];
-                [enc setBuffer:bufW  offset:0 atIndex:1];
-                [enc setBuffer:bufAS offset:0 atIndex:2];
-                [enc setBuffer:bufWS offset:0 atIndex:3];
-                [enc setBuffer:bufC  offset:0 atIndex:4];
-                [enc setBytes:&p length:sizeof(p) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(groups, 1u, 1u)
-                    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-            }, &med, &best, &worst)) {
-                double ops   = 4.0 * (double)groups * 2.0 * (double)R * 32.0 * (double)K;
-                double bytes = 4.0 * (double)sg_total * (double)slice_b;
-                printf("stream\t%u\tsioq_p3_uniform4_int8_striped\t%.1f\t%.1f\t%.0f\n",
-                       R, ops / med / 1e12, ops / best / 1e12, bytes / med / 1e9);
-            }
-        }
-    }
-
+    printf("\n=== SIOQ Fused RotAddNorm Benchmark ===\n");
     // Fused RotAddNorm throughput
     id<MTLComputePipelineState> psoRot = make_pipeline(dev, p3Lib, @"sioq_fused_rot_add_norm", 0u);
     if (psoRot) {
@@ -2190,6 +1738,7 @@ static void run_bench_p3(id<MTLDevice> dev,
         id<MTLBuffer> bufOS  = [dev newBufferWithLength:64u * sizeof(float) options:MTLResourceStorageModeShared];
         sioq_gen_signs(0x12345678ULL, D, (float *)bufSgn.contents);
 
+        const uint32_t row_counts[3] = {16u, 32u, 64u};
         for (int rj = 0; rj < 3; ++rj) {
             uint32_t R = row_counts[rj];
             HostRotAddNormParams rp = {R, D, 1e-6f, 1u};
@@ -2228,6 +1777,7 @@ static void run_bench_models(id<MTLDevice> dev,
                              id<MTLLibrary> l0Lib,
                              id<MTLLibrary> p3Lib,
                              int runs) {
+    (void)p3Lib;
     printf("\n=== SIOQ v0.5 Real Model-Shape Cold-DRAM Layer Benchmarks (M5 Ultra) ===\n");
     printf("# model\tlayer\tshape(NxK)\trows\tkernel\tmed_us\tTFLOPS\tGB_per_s\n");
 
@@ -2303,7 +1853,7 @@ static void run_bench_models(id<MTLDevice> dev,
             if (kind == 0)      { kname = @"sioq_lane_ring128_300";         klib = laneLib; bpw = 3.00; rq4 = 12u; }
             else if (kind == 1) { kname = @"sioq_l0_fp8_device_r16";        klib = l0Lib;   bpw = 8.00; rq4 = 0u; }
             else if (kind == 2) { kname = @"sioq_l0_mxfp4_reg_r64";         klib = l0Lib;   bpw = 4.25; rq4 = 0u; }
-            else if (kind == 3) { kname = @"sioq_p3_uniform4_int8_striped"; klib = p3Lib;   bpw = 4.00; rq4 = 0u; }
+            else if (kind == 3) { continue; }
             else                { kname = @"sioq_lane_ring128_250";         klib = laneLib; bpw = 2.50; rq4 = 10u; }
             if (!klib) continue;
 
@@ -2626,14 +2176,12 @@ static void run_bench_gates(id<MTLDevice> dev,
         id<MTLBuffer> bufA8  = [dev newBufferWithLength:(size_t)128u * 16384u options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufSc = [dev newBufferWithLength:65536u * sizeof(uint16_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufSd = [dev newBufferWithLength:65536u * sizeof(uint16_t) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufF  = [dev newBufferWithLength:65536u * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufC  = [dev newBufferWithLength:(size_t)128u * 16384u * sizeof(float) options:MTLResourceStorageModeShared];
         memset(bufW.contents, 0x5A, streamBytes);
-        memset(bufA8.contents, 0x11, (size_t)128u * 16384u);
+        (void)bufA8;
 
         id<MTLComputePipelineState> psoR300_64 = make_pipeline(dev, laneLib, @"sioq_lane_ring128_300", 4u);
-        id<MTLComputePipelineState> psoP3_64   = make_pipeline(dev, p3Lib, @"sioq_p3_uniform4_int8_striped", 4u);
-        if (psoR300_64 && psoP3_64) {
+        if (psoR300_64) {
             const uint32_t groups = 512u, K = 512u, iters = 128u;
             HostGemmParams p = {0};
             p.M = 128u; p.N = groups * 32u; p.K = K; p.R_tile = 64u;
@@ -2652,31 +2200,17 @@ static void run_bench_gates(id<MTLDevice> dev,
                 double ops = (double)groups * (double)iters * 2.0 * 128.0 * 32.0 * (double)K;
                 printf("R=128 (2x64r)\tsioq_lane_ring128_300\tmed=%.1f TF\tbest=%.1f TF\n", ops / med / 1e12, ops / best / 1e12);
             }
-            if (time_gpu_kernel(queue, runs, 1, ^(id<MTLComputeCommandEncoder> enc) {
-                [enc setComputePipelineState:psoP3_64];
-                [enc setBuffer:bufA8 offset:0 atIndex:0];
-                [enc setBuffer:bufW  offset:0 atIndex:1];
-                [enc setBuffer:bufF  offset:0 atIndex:2];
-                [enc setBuffer:bufF  offset:0 atIndex:3];
-                [enc setBuffer:bufC  offset:0 atIndex:4];
-                [enc setBytes:&p length:sizeof(p) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(groups, 2u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-            }, &med, &best, &worst)) {
-                double ops = (double)groups * (double)iters * 2.0 * 128.0 * 32.0 * (double)K;
-                printf("R=128 (2x64r)\tsioq_p3_uniform4_int8_striped\tmed=%.1f TOPS\tbest=%.1f TOPS\n", ops / med / 1e12, ops / best / 1e12);
-            }
 
             // Per-SKU TG occupancy floor sweep (80c M5 Ultra)
-            printf("\n# occupancy_N\tTGs\tring128_300_32r_TF\tp3_int8_32r_TOPS\n");
+            printf("\n# occupancy_N\tTGs\tring128_300_32r_TF\n");
             id<MTLComputePipelineState> psoR300_32 = make_pipeline(dev, laneLib, @"sioq_lane_ring128_300", 2u);
-            id<MTLComputePipelineState> psoP3_32   = make_pipeline(dev, p3Lib, @"sioq_p3_uniform4_int8_striped", 2u);
             const uint32_t ns[6] = {512u, 1024u, 2048u, 4096u, 8192u, 16384u};
             for (int ni = 0; ni < 6; ++ni) {
                 uint32_t N = ns[ni], tg = N / 32u;
                 HostGemmParams po = {0};
                 po.M = 32u; po.N = N; po.K = 512u; po.R_tile = 32u;
                 po.rate_q4 = 12u; po.flags = SIOQ_HOST_FLAG_STREAM_BENCH; po.iters = 128u;
-                double m1 = 0, m2 = 0, b1 = 0, w1 = 0;
+                double m1 = 0, b1 = 0, w1 = 0;
                 time_gpu_kernel(queue, runs, 1, ^(id<MTLComputeCommandEncoder> enc) {
                     [enc setComputePipelineState:psoR300_32];
                     [enc setBuffer:bufA16 offset:0 atIndex:0];
@@ -2687,18 +2221,8 @@ static void run_bench_gates(id<MTLDevice> dev,
                     [enc setBytes:&po length:sizeof(po) atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(tg, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
                 }, &m1, &b1, &w1);
-                time_gpu_kernel(queue, runs, 1, ^(id<MTLComputeCommandEncoder> enc) {
-                    [enc setComputePipelineState:psoP3_32];
-                    [enc setBuffer:bufA8 offset:0 atIndex:0];
-                    [enc setBuffer:bufW  offset:0 atIndex:1];
-                    [enc setBuffer:bufF  offset:0 atIndex:2];
-                    [enc setBuffer:bufF  offset:0 atIndex:3];
-                    [enc setBuffer:bufC  offset:0 atIndex:4];
-                    [enc setBytes:&po length:sizeof(po) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(tg, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-                }, &m2, &b1, &w1);
                 double ops = (double)tg * 128.0 * 2.0 * 32.0 * 32.0 * 512.0;
-                printf("%u\t%u\t%.1f\t%.1f\n", N, tg, ops / m1 / 1e12, ops / m2 / 1e12);
+                printf("%u\t%u\t%.1f\n", N, tg, ops / m1 / 1e12);
             }
         }
     }
@@ -2713,7 +2237,7 @@ static bool validate_offline_assets_and_math(NSString *metalDir) {
         @"sioq_common.h",
         @"sioq_lane.metal",
         @"sioq_native_l0.metal",
-        @"sioq_int8_p3.metal",
+        @"sioq_hi_kernels.metal",
         @"sioq_kv_sysk.metal",
         @"sioq_bridge.metal"
     ];
@@ -2732,23 +2256,17 @@ static bool validate_offline_assets_and_math(NSString *metalDir) {
     }
 
     // Verify CPU math helpers linked from sioq_math.c match Metal formulas
-    uint32_t swar_ok = 1u;
-    for (uint32_t n = 0; n < 16u; ++n) {
-        uint32_t packed = n | (n << 8u) | (n << 16u) | (n << 24u);
-        uint32_t res = sioq_swar_u4_to_i8x4(packed);
-        int8_t got = (int8_t)(res & 0xFFu);
-        if (got != (int8_t)((int)n - 8)) swar_ok = 0u;
-    }
     uint32_t remap_inv_ok = 1u;
     for (uint32_t l = 0; l < 32u; ++l) {
         if (sioq_lane_remap_m1_m4(sioq_lane_remap_m1_m4(l)) != l) remap_inv_ok = 0u;
     }
     float cb0 = sioq_codebook_eval(0x1234u, SIOQ_CB_EXL3_HASH16);
+    int8_t pop25_v = sioq_pop25_eval_i8(0x1234u);
     printf("  [OK] ABI sizes: SioqGemmParams=%zuB, SioqMoeJob=%zuB, SioqAttnParams=%zuB\n",
            sizeof(HostGemmParams), sizeof(sioq_moe_job_t), sizeof(HostAttnParams));
-    printf("  [OK] Math self-check: SWAR=%s, M1-M4_remap=%s, cb(0x1234)=%.6f\n",
-           swar_ok ? "PASS" : "FAIL", remap_inv_ok ? "PASS" : "FAIL", cb0);
-    return ok && swar_ok && remap_inv_ok;
+    printf("  [OK] Math self-check: M1-M4_remap=%s, cb(0x1234)=%.6f, pop25=%d\n",
+           remap_inv_ok ? "PASS" : "FAIL", cb0, (int)pop25_v);
+    return ok && remap_inv_ok;
 }
 
 static void print_usage(const char *prog) {
@@ -2856,20 +2374,17 @@ int main(int argc, char **argv) {
             ? compile_shader_library(dev, metalDir, @"sioq_lane.metal") : nil;
         id<MTLLibrary> l0Lib = (do_parity || do_bench_l0 || do_bench_models)
             ? compile_shader_library(dev, metalDir, @"sioq_native_l0.metal") : nil;
-        id<MTLLibrary> p3Lib = (do_parity || do_bench_p3 || do_bench_models || do_bench_gates)
-            ? compile_shader_library(dev, metalDir, @"sioq_int8_p3.metal") : nil;
         id<MTLLibrary> kvLib = (do_parity || do_bench_gates)
             ? compile_shader_library(dev, metalDir, @"sioq_kv_sysk.metal") : nil;
-        id<MTLLibrary> bridgeLib = do_parity
+        id<MTLLibrary> bridgeLib = (do_parity || do_bench_p3 || do_bench_models || do_bench_gates)
             ? compile_shader_library(dev, metalDir, @"sioq_bridge.metal") : nil;
         id<MTLLibrary> vitLib = do_bench_gates
             ? compile_shader_library(dev, metalDir, @"sioq_viterbi_enc.metal") : nil;
 
         if ((do_parity || do_bench_lane || do_bench_models || do_bench_gates) && !laneLib)   return 1;
         if ((do_parity || do_bench_l0 || do_bench_models)                     && !l0Lib)     return 1;
-        if ((do_parity || do_bench_p3 || do_bench_models || do_bench_gates)   && !p3Lib)     return 1;
+        if ((do_parity || do_bench_p3 || do_bench_models || do_bench_gates)   && !bridgeLib) return 1;
         if ((do_parity || do_bench_gates)                                     && !kvLib)     return 1;
-        if (do_parity                                                         && !bridgeLib) return 1;
         if (do_bench_gates                                                    && !vitLib)    return 1;
         if (bridgeLib) {
             printf("[PARITY] Standalone sioq_bridge.metal compile: PASS\n");
@@ -2877,7 +2392,7 @@ int main(int argc, char **argv) {
 
         bool ok = true;
         if (do_parity) {
-            ok = run_parity_suite(dev, queue, laneLib, l0Lib, p3Lib, kvLib) && ok;
+            ok = run_parity_suite(dev, queue, laneLib, l0Lib, bridgeLib, kvLib) && ok;
         }
         if (do_bench_lane) {
             run_bench_lane(dev, queue, laneLib, runs);
@@ -2886,13 +2401,13 @@ int main(int argc, char **argv) {
             run_bench_l0(dev, queue, l0Lib, runs);
         }
         if (do_bench_p3) {
-            run_bench_p3(dev, queue, p3Lib, runs);
+            run_bench_p3(dev, queue, bridgeLib, runs);
         }
         if (do_bench_models) {
-            run_bench_models(dev, queue, laneLib, l0Lib, p3Lib, runs);
+            run_bench_models(dev, queue, laneLib, l0Lib, bridgeLib, runs);
         }
         if (do_bench_gates) {
-            run_bench_gates(dev, queue, laneLib, p3Lib, kvLib, vitLib, runs);
+            run_bench_gates(dev, queue, laneLib, bridgeLib, kvLib, vitLib, runs);
         }
 
         printf("\n=== SIOQ GPU Harness Complete (%s) ===\n", ok ? "ALL PASS" : "FAILURES DETECTED");

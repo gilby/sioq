@@ -873,7 +873,7 @@ def plan_configuration(
                 (0.20, 4.00, "L0_MXFP4"),
                 (0.25, 3.00, "P1_MIXED_V6"),
                 (0.35, 2.50, "P1_MIXED_V6"),
-                (0.20, 1.75, "P1_STQ_PAIR"),
+                (0.20, 1.75, "P1_POP25"),
             ]
             layer_allocs = build_heatalloc_layers(
                 model, mix, protect_w2_min_bpw=2.25, protect_tail_min_bpw=2.25
@@ -948,13 +948,13 @@ def plan_configuration(
             mix = [(1.0, 3.00, "P1_RING128")]
             layer_allocs = build_heatalloc_layers(model, mix)
             kv_ref_gib = 4.0 * model.kv_per_128k_seat_gib
-            kv_note = "SyAv t3 (3.00 bpw) direct-INT8 experts + Q6_g64 trunk/lm_head"
+            kv_note = "POP25 (3.00 bpw) direct-INT8 trellis experts + Q6_g64 trunk/lm_head"
             est_prefill_speedup = 1.50
         else:
             raise ValueError(f"Unsupported profile '{profile}' for {model_name}")
 
     elif model_name == "Qwen4-35B-A3B":
-        ple_gib = 10.50  # Q4/Q8 packedrow PLE table (20B n-gram table)
+        ple_gib = 10.50  # nf4_row PLE table (20B n-gram table)
         if engram_in_ram is None:
             engram_in_ram = (sku.wired_limit_gib >= 95.0)
         if engram_in_ram:
@@ -971,7 +971,7 @@ def plan_configuration(
             mix = [(1.0, 4.00, "L0_MXFP4")]
             layer_allocs = build_heatalloc_layers(model, mix)
             kv_ref_gib = 8.0 * model.kv_per_128k_seat_gib
-            kv_note = "sm12x: NVFP4 experts + E2M3/FP8 GDN/QSA/HC + Q8 MTP + packedrow PLE; 1M ctx GDN+QSA"
+            kv_note = "sm12x: NVFP4 experts + E2M3/FP8 GDN/QSA/HC + Q8 MTP + nf4_row PLE; 1M ctx GDN+QSA"
             est_prefill_speedup = 1.62
         elif profile in ("gfx115x_q4_q6", "nax_q4_q6"):
             experts_gib = params_b_to_gib(model.routed_expert_params_b, 4.50)
@@ -991,7 +991,7 @@ def plan_configuration(
             mix = [(1.0, 3.00, "P1_RING128")]
             layer_allocs = build_heatalloc_layers(model, mix)
             kv_ref_gib = 8.0 * model.kv_per_128k_seat_gib
-            kv_note = "SyAv t3 (3.00 bpw) direct-INT8 experts + Q6_g64 GDN/QSA + Q8 MTP"
+            kv_note = "POP25 (3.00 bpw) direct-INT8 trellis experts + Q6_g64 GDN/QSA + Q8 MTP"
             est_prefill_speedup = 1.52
         else:
             raise ValueError(f"Unsupported profile '{profile}' for {model_name}")
@@ -1226,7 +1226,7 @@ def allocate_histogram_expert_tiers(
 ) -> Dict[str, object]:
     """
     Assigns per-expert quantization tiers from a real [L][E] router histogram
-    (e.g. results/dsv41/router_histogram_1m.json) with Dirichlet OOD smoothing
+    (e.g. a per-layer `[L][E]` router histogram JSON) with Dirichlet OOD smoothing
     and HeatAlloc tail/post-Engram protection (protected layers never < 2.00 bpw).
 
     Returns exact [L][E] tier specs, storage_bpw, active_token_weighted_bpw, and

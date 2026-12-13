@@ -11,7 +11,6 @@ static bool is_valid_world(uint32_t world) {
 sioq_status_t sioq_tp_plan_col(uint32_t rows,
                                uint32_t cols,
                                sioq_rate_q4_t uniform_rate_q4,
-                               const sioq_rowblk_rate_entry_t *rb_entries,
                                uint32_t rank,
                                uint32_t world,
                                sioq_tp_slice_t *out_slice) {
@@ -51,42 +50,11 @@ sioq_status_t sioq_tp_plan_col(uint32_t rows,
     out_slice->scale_idx_off = (uint32_t)sc_off64;
     out_slice->scale_count = (uint32_t)sc_cnt64;
 
-    if (rb_entries != NULL) {
-        uint64_t expected_off = 0ULL;
-        uint64_t slice_off = 0ULL;
-        uint64_t total_bytes = 0ULL;
-        for (uint32_t b = 0u; b < total_rb; b++) {
-            sioq_rowblk_rate_entry_t ent;
-            memcpy(&ent, &rb_entries[b], sizeof(ent));
-            if (ent.data_rel_off != expected_off) {
-                return SIOQ_ERR_INVALID_ARG;
-            }
-            size_t grp_b = sioq_ring128_group_bytes((sioq_rate_q4_t)ent.rate_q4);
-            if (grp_b == 0u) return SIOQ_ERR_INVALID_ARG;
-            uint64_t blk_b = 4ULL * (uint64_t)g128 * (uint64_t)grp_b;
-            if (blk_b > UINT64_MAX - expected_off) {
-                return SIOQ_ERR_OVERFLOW;
-            }
-            if (b == rb_start) {
-                slice_off = ent.data_rel_off;
-            }
-            if (b >= rb_start && b < rb_start + rb_count) {
-                if (blk_b > UINT64_MAX - total_bytes) {
-                    return SIOQ_ERR_OVERFLOW;
-                }
-                total_bytes += blk_b;
-            }
-            expected_off += blk_b;
-        }
-        out_slice->data_byte_off = slice_off;
-        out_slice->data_byte_len = total_bytes;
-    } else {
-        size_t grp_b = sioq_ring128_group_bytes(uniform_rate_q4);
-        if (grp_b == 0u) return SIOQ_ERR_INVALID_ARG;
-        const uint64_t rb_bytes = 4ULL * (uint64_t)g128 * (uint64_t)grp_b;
-        out_slice->data_byte_off = (uint64_t)rb_start * rb_bytes;
-        out_slice->data_byte_len = (uint64_t)rb_count * rb_bytes;
-    }
+    size_t grp_b = sioq_ring128_group_bytes(uniform_rate_q4);
+    if (grp_b == 0u) return SIOQ_ERR_INVALID_ARG;
+    const uint64_t rb_bytes = 4ULL * (uint64_t)g128 * (uint64_t)grp_b;
+    out_slice->data_byte_off = (uint64_t)rb_start * rb_bytes;
+    out_slice->data_byte_len = (uint64_t)rb_count * rb_bytes;
     return SIOQ_OK;
 }
 
@@ -209,32 +177,6 @@ sioq_status_t sioq_tp_plan_experts(uint32_t num_experts,
         out_slice->data_byte_len = (uint64_t)local_e * uniform_expert_bytes;
         out_slice->scale_idx_off = (uint32_t)s_off64;
         out_slice->scale_count   = (uint32_t)s_cnt64;
-    }
-    return SIOQ_OK;
-}
-
-sioq_status_t sioq_tp_slice_rowblk_table(const sioq_rowblk_rate_entry_t *src_entries,
-                                         uint32_t total_rowblks,
-                                         const sioq_tp_slice_t *col_slice,
-                                         sioq_rowblk_rate_entry_t *out_entries) {
-    if (!src_entries || !col_slice || !out_entries || col_slice->mode != SIOQ_TP_COL) {
-        return SIOQ_ERR_INVALID_ARG;
-    }
-    const uint32_t rb_start = col_slice->row_start >> 7u;
-    const uint32_t rb_count = col_slice->row_count >> 7u;
-    if (rb_start + rb_count > total_rowblks) {
-        return SIOQ_ERR_INVALID_ARG;
-    }
-    const uint64_t base_off = col_slice->data_byte_off;
-    for (uint32_t b = 0u; b < rb_count; b++) {
-        sioq_rowblk_rate_entry_t ent;
-        memcpy(&ent, &src_entries[rb_start + b], sizeof(ent));
-        if (ent.data_rel_off < base_off) {
-            return SIOQ_ERR_INVALID_ARG;
-        }
-        ent.rowblk_id = b;
-        ent.data_rel_off -= base_off;
-        memcpy(&out_entries[b], &ent, sizeof(ent));
     }
     return SIOQ_OK;
 }

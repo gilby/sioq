@@ -42,10 +42,10 @@ static double rand_normal(uint64_t *s) {
 
 static void test_v08_hot_fast_generalization(void) {
     const sioq_tier_t hot_tiers[4] = {
-        SIOQ_TIER_NATIVE_MXFP4,
-        SIOQ_TIER_NATIVE_NVFP4,
+        SIOQ_TIER_MXFP4,
+        SIOQ_TIER_NVFP4,
         SIOQ_TIER_AFFINE_Q4_G64,
-        SIOQ_TIER_HINT4_G16,
+        SIOQ_TIER_HI4,
     };
     for (size_t t = 0u; t < 4u; ++t) {
         CHECK(sioq_tier_is_hot_fast((uint16_t)hot_tiers[t]), "tier %d should be hot-fast", (int)hot_tiers[t]);
@@ -55,7 +55,7 @@ static void test_v08_hot_fast_generalization(void) {
         memset(mix, 0, sizeof(mix));
         for (uint32_t e = 0u; e < 6u; ++e) {
             mix[e].expert_id = e;
-            mix[e].sub_tier = (e < 2u) ? (uint16_t)hot_tiers[t] : (uint16_t)SIOQ_TIER_TRELLIS_RING128;
+            mix[e].sub_tier = (e < 2u) ? (uint16_t)hot_tiers[t] : (uint16_t)SIOQ_TIER_TRELLIS_I8;
             mix[e].flags = (e < 2u) ? SIOQ_EXPERT_FLAG_HOT_CONTIG : 0u;
             mix[e].data_bytes = 1024u;
             mix[e].data_rel_off = (uint64_t)e * 1024ULL;
@@ -86,12 +86,12 @@ static void test_v08_hot_fast_generalization(void) {
               "l0_check_hot_cluster failed for tier=%d (hc=%u)", (int)hot_tiers[t], hc);
 
         /* Non-hot-fast tier inside L0 cluster must be rejected */
-        l0[1].sub_tier = (uint16_t)SIOQ_TIER_TRELLIS_RING128;
+        l0[1].sub_tier = (uint16_t)SIOQ_TIER_TRELLIS_I8;
         CHECK(!sioq_l0_check_hot_cluster(l0, 4u, &hc),
               "trellis tier inside l0_check_hot_cluster should fail");
     }
-    CHECK(!sioq_tier_is_hot_fast((uint16_t)SIOQ_TIER_TRELLIS_RING128), "trellis must not be hot-fast");
-    CHECK(!sioq_tier_is_hot_fast((uint16_t)SIOQ_TIER_HINT6_G128), "HINT6 must not be hot-fast");
+    CHECK(!sioq_tier_is_hot_fast((uint16_t)SIOQ_TIER_TRELLIS_I8), "trellis must not be hot-fast");
+    CHECK(!sioq_tier_is_hot_fast((uint16_t)SIOQ_TIER_HI6), "HINT6 must not be hot-fast");
     printf("[PASS] sioq_tier_is_hot_fast() generalized for MXFP4/NVFP4/Q4_G64/HINT4_G16 (both validators)\n");
 }
 
@@ -114,7 +114,7 @@ static void test_v08_kv_profile_aux_and_fail_closed(void) {
         sioq_tensor_desc_t td;
         memset(&td, 0, sizeof(td));
         snprintf(td.name, sizeof(td.name), "layers.0.q_proj");
-        td.tier = SIOQ_TIER_NATIVE_FP6_E2M3;
+        td.tier = SIOQ_TIER_FP6_E2M3;
         td.act_mode = SIOQ_ACT_BF16;
         td.scale_mode = SIOQ_SCALE_UE8M0_RAW;
         td.rows = 16u; td.cols = 128u; td.num_experts = 1u;
@@ -156,10 +156,10 @@ static void test_v08_kv_profile_aux_and_fail_closed(void) {
         sioq_tensor_desc_t td_h6;
         memset(&td_h6, 0, sizeof(td_h6));
         snprintf(td_h6.name, sizeof(td_h6.name), "layers.0.attn.q_proj.hint6");
-        td_h6.tier = SIOQ_TIER_HINT6_G128;
-        td_h6.act_mode = SIOQ_ACT_INT8_ROT;
-        td_h6.rotation = SIOQ_ROT_FWHT128_2D_SIGNS;
-        td_h6.scale_mode = SIOQ_SCALE_ROW_FP16_HINT;
+        td_h6.tier = SIOQ_TIER_HI6;
+        td_h6.act_mode = SIOQ_ACT_I8_ROT;
+        td_h6.rotation = SIOQ_ROT_H128;
+        td_h6.scale_mode = SIOQ_SCALE_HI_ROW_F16;
         td_h6.rows = 16u; td_h6.cols = 128u; td_h6.num_experts = 1u;
         CHECK(sioq_writer_add_tensor(w8, &td_h6, h6_codes, sizeof(h6_codes),
                                      h6_scales, sizeof(h6_scales), NULL, 0u) == SIOQ_OK, "add HINT6");
@@ -174,10 +174,10 @@ static void test_v08_kv_profile_aux_and_fail_closed(void) {
         sioq_tensor_desc_t td_h4;
         memset(&td_h4, 0, sizeof(td_h4));
         snprintf(td_h4.name, sizeof(td_h4.name), "layers.0.mlp.w1.hint4");
-        td_h4.tier = SIOQ_TIER_HINT4_G16;
-        td_h4.act_mode = SIOQ_ACT_INT8_ROT;
-        td_h4.rotation = SIOQ_ROT_FWHT128_2D_SIGNS;
-        td_h4.scale_mode = SIOQ_SCALE_G128_U4_SUB16;
+        td_h4.tier = SIOQ_TIER_HI4;
+        td_h4.act_mode = SIOQ_ACT_I8_ROT;
+        td_h4.rotation = SIOQ_ROT_H128;
+        td_h4.scale_mode = SIOQ_SCALE_HI4_G128_U4;
         td_h4.rows = 16u; td_h4.cols = 128u; td_h4.num_experts = 1u;
         CHECK(sioq_writer_add_tensor(w8, &td_h4, h4_codes, sizeof(h4_codes),
                                      h4_subs, sizeof(h4_subs), h4_sup, sizeof(h4_sup)) == SIOQ_OK, "add HINT4");
@@ -190,9 +190,9 @@ static void test_v08_kv_profile_aux_and_fail_closed(void) {
         snprintf(td_ple.name, sizeof(td_ple.name), "aux.ple_table");
         td_ple.tier = SIOQ_TIER_AUX_BLOB;
         td_ple.reserved[0] = 0xABu;
-        sioq_desc_set_v63_meta(&td_ple, 7u, 5u, SIOQ_U8_CODE_T3, 0.5f);
+        sioq_desc_set_rot_blocks(&td_ple, 7u, 5u);
         sioq_desc_set_aux_meta(&td_ple, SIOQ_AUX_SUBTYPE_PLE_TABLE, 1u, SIOQ_AUX_FLAG_REQUIRED);
-        CHECK(td_ple.reserved[0] == 0xABu && td_ple.reserved[1] == 7u && td_ple.reserved[3] == SIOQ_U8_CODE_T3,
+        CHECK(td_ple.reserved[0] == 0xABu && td_ple.reserved[1] == 7u && td_ple.reserved[2] == 5u,
               "sioq_desc_set_aux_meta clobbered reserved[0..7]!");
         CHECK(sioq_writer_add_tensor(w8, &td_ple, ple_blob, sizeof(ple_blob), NULL, 0u, NULL, 0u) == SIOQ_OK,
               "add PLE AUX_BLOB");
@@ -444,14 +444,14 @@ static void test_sioq_kv_cache_and_arc(void) {
 static void test_hint6_and_hint4_0ulp_parity(void) {
     /* 1. Exhaustive HINT6 (u6 << 2) ^ 0x80 scalar & SWAR check over [1..63] */
     for (uint8_t u = 1u; u <= 63u; ++u) {
-        int8_t got = sioq_hint6_u6_to_i8(u);
+        int8_t got = sioq_hi6_u6_to_i8(u);
         int8_t want = (int8_t)(4 * ((int)u - 32));
-        CHECK(got == want, "HINT6 u6=%u -> %d != %d", u, (int)got, (int)want);
+        CHECK(got == want, "HI6 u6=%u -> %d != %d", u, (int)got, (int)want);
     }
-    CHECK(sioq_hint6_u6_to_i8(32u) == 0, "HINT6 u6=32 must be exact 0");
+    CHECK(sioq_hi6_u6_to_i8(32u) == 0, "HI6 u6=32 must be exact 0");
     {
         uint32_t p = 1u | (32u << 8u) | (63u << 16u) | (17u << 24u);
-        uint32_t r = sioq_hint6_u6x4_to_i8x4(p);
+        uint32_t r = sioq_hi6_u6x4_to_i8x4(p);
         CHECK((int8_t)(r & 0xFFu) == -124 &&
               (int8_t)((r >> 8u) & 0xFFu) == 0 &&
               (int8_t)((r >> 16u) & 0xFFu) == 124 &&
@@ -478,7 +478,7 @@ static void test_hint6_and_hint4_0ulp_parity(void) {
     }
 
     /* 2. HINT6 row-scale & g128 encode/decode SNR + 0-ULP integer dot-product parity */
-    const sioq_scale_mode_t h6_modes[2] = {SIOQ_SCALE_ROW_FP16_HINT, SIOQ_SCALE_G128_FP16_HINT};
+    const sioq_scale_mode_t h6_modes[2] = {SIOQ_SCALE_HI_ROW_F16, SIOQ_SCALE_HI_G128_F16};
     for (int mi = 0; mi < 2; ++mi) {
         const sioq_scale_mode_t sm = h6_modes[mi];
         uint8_t *codes = (uint8_t *)malloc((size_t)N * (K / 4u) * 3u);
@@ -487,10 +487,10 @@ static void test_hint6_and_hint4_0ulp_parity(void) {
         float *C_got = (float *)malloc((size_t)M * N * sizeof(float));
         float *C_ref = (float *)malloc((size_t)M * N * sizeof(float));
 
-        CHECK(sioq_hint6_encode(W, N, K, sm, rot_seed, codes, scales) == SIOQ_OK, "hint6 encode");
-        CHECK(sioq_hint6_decode(codes, scales, N, K, sm, rot_seed, W_dec) == SIOQ_OK, "hint6 decode");
-        CHECK(sioq_hint6_unpack_i8(codes, N, K, w_i8) == SIOQ_OK, "hint6 unpack_i8");
-        CHECK(sioq_hint6_gemm_a8_ref(A_i8, a_sc, codes, scales, sm, M, N, K, C_got) == SIOQ_OK, "hint6 gemm");
+        CHECK(sioq_hi6_encode(W, N, K, sm, SIOQ_ROT_H128, rot_seed, codes, scales) == SIOQ_OK, "hi6 encode");
+        CHECK(sioq_hi6_decode(codes, scales, N, K, sm, SIOQ_ROT_H128, rot_seed, W_dec) == SIOQ_OK, "hi6 decode");
+        CHECK(sioq_hi6_unpack_i8(codes, N, K, w_i8) == SIOQ_OK, "hi6 unpack_i8");
+        CHECK(sioq_hi6_gemm_i8_ref(A_i8, a_sc, codes, scales, sm, M, N, K, C_got) == SIOQ_OK, "hi6 gemm");
 
         double sig = 0.0, err = 0.0;
         for (size_t i = 0; i < (size_t)N * K; ++i) {
@@ -504,7 +504,7 @@ static void test_hint6_and_hint4_0ulp_parity(void) {
         /* Direct unpacked int8 x int8 -> int32 check: must match 0-ULP (bit-exact memcmp!) */
         for (uint32_t m = 0u; m < M; ++m) {
             for (uint32_t n = 0u; n < N; ++n) {
-                if (sm == SIOQ_SCALE_ROW_FP16_HINT) {
+                if (sm == SIOQ_SCALE_HI_ROW_F16) {
                     int32_t acc = 0;
                     for (uint32_t k = 0u; k < K; ++k) acc += (int32_t)A_i8[m * K + k] * (int32_t)w_i8[n * K + k];
                     C_ref[m * N + n] = ((float)acc * a_sc[m]) * sioq_f16_to_f32(scales[n]);
@@ -525,9 +525,9 @@ static void test_hint6_and_hint4_0ulp_parity(void) {
         free(codes); free(scales); free(w_i8); free(C_got); free(C_ref);
     }
 
-    /* 3. HINT4 U4-linear & LOG4-E2M1 encode/decode SNR + range [-112..+112] + 0-ULP GEMM parity */
-    const sioq_scale_mode_t h4_modes[2] = {SIOQ_SCALE_G128_U4_SUB16, SIOQ_SCALE_G128_LOG4_SUB16};
-    for (int mi = 0; mi < 2; ++mi) {
+    /* 3. HINT4 U4-linear encode/decode SNR + range [-112..+112] + 0-ULP GEMM parity */
+    const sioq_scale_mode_t h4_modes[1] = {SIOQ_SCALE_HI4_G128_U4};
+    for (int mi = 0; mi < 1; ++mi) {
         const sioq_scale_mode_t sm = h4_modes[mi];
         uint8_t *codes = (uint8_t *)malloc((size_t)N * (K / 2u));
         uint8_t *subs = (uint8_t *)malloc((size_t)N * (K / 32u));
@@ -536,10 +536,10 @@ static void test_hint6_and_hint4_0ulp_parity(void) {
         float *C_got = (float *)malloc((size_t)M * N * sizeof(float));
         float *C_ref = (float *)malloc((size_t)M * N * sizeof(float));
 
-        CHECK(sioq_hint4_encode(W, N, K, sm, rot_seed, codes, subs, supers) == SIOQ_OK, "hint4 encode");
-        CHECK(sioq_hint4_decode(codes, subs, supers, N, K, sm, rot_seed, W_dec) == SIOQ_OK, "hint4 decode");
-        CHECK(sioq_hint4_unpack_i8(codes, subs, N, K, sm, w_i8) == SIOQ_OK, "hint4 unpack_i8");
-        CHECK(sioq_hint4_gemm_a8_ref(A_i8, a_sc, codes, subs, supers, sm, M, N, K, C_got) == SIOQ_OK, "hint4 gemm");
+        CHECK(sioq_hi4_encode(W, N, K, sm, SIOQ_ROT_H128, rot_seed, true, codes, subs, supers) == SIOQ_OK, "hi4 encode");
+        CHECK(sioq_hi4_decode(codes, subs, supers, N, K, sm, SIOQ_ROT_H128, rot_seed, W_dec) == SIOQ_OK, "hi4 decode");
+        CHECK(sioq_hi4_unpack_i8(codes, subs, N, K, sm, w_i8) == SIOQ_OK, "hi4 unpack_i8");
+        CHECK(sioq_hi4_gemm_i8_ref(A_i8, a_sc, codes, subs, supers, sm, M, N, K, C_got) == SIOQ_OK, "hi4 gemm");
 
         for (size_t i = 0; i < (size_t)N * K; ++i) {
             CHECK(w_i8[i] >= -112 && w_i8[i] <= 112, "HINT4 w_i8 out of [-112..+112]: %d", (int)w_i8[i]);

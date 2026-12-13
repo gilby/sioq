@@ -65,9 +65,9 @@ SIOQ_HDR_FLAG_HAS_AUX_OPTIONAL = 1 << 23
 SIOQ_TIER_NATIVE_BF16 = 0
 SIOQ_TIER_NATIVE_FP16 = 1
 SIOQ_TIER_NATIVE_FP32 = 2
-SIOQ_TIER_NATIVE_FP8_E4M3 = 3
-SIOQ_TIER_NATIVE_NVFP4 = 5
-SIOQ_TIER_NATIVE_FP6_E2M3 = 20
+SIOQ_TIER_FP8_E4M3 = 3
+SIOQ_TIER_NVFP4 = 5
+SIOQ_TIER_FP6_E2M3 = 20
 SIOQ_TIER_AUX_BLOB = 25
 
 SIOQ_ACT_BF16 = 1
@@ -113,7 +113,7 @@ DTYPE_TO_TIER: Dict[str, int] = {
     "BF16": SIOQ_TIER_NATIVE_BF16,
     "F16": SIOQ_TIER_NATIVE_FP16,
     "F32": SIOQ_TIER_NATIVE_FP32,
-    "F8_E4M3": SIOQ_TIER_NATIVE_FP8_E4M3,
+    "F8_E4M3": SIOQ_TIER_FP8_E4M3,
 }
 
 # Struct layouts verified byte-for-byte against include/sioq_format.h and sioq_loader.zig
@@ -702,7 +702,7 @@ def _scan_source_tensors(
             t.out_dtype = "U8"
             t.out_shape = [n, (k // 4) * 3]
             t.out_nbytes = n * ((k // 4) * 3)
-            t.tier = SIOQ_TIER_NATIVE_FP6_E2M3
+            t.tier = SIOQ_TIER_FP6_E2M3
             t.scale_mode = SIOQ_SCALE_UE8M0_RAW
             t.rate_q4 = 25
             t.e2m3_scale_tensor = sc

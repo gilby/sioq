@@ -7,7 +7,7 @@
 
 One shared 256-byte container format produces lean, page-aligned weight packs for **each silicon generation**—hardware-verified across **Apple M5 Pro / Max / Ultra Metal 4.1 NAX (`nax`)**, **Apple M1–M4 Metal 3.2 SIMD (`msimd`)**, **NVIDIA Blackwell Workstation/Edge (`sm12x`: DGX Spark GB10 `sm_121a`, RTX Pro 6000, RTX 5090)**, **NVIDIA Volta (`sm70`)**, and **AMD RDNA 3.5 (`gfx115x`: Strix Halo `gfx1151`, ROCm/HIP & Vulkan 1.3)**, with portable canonical distribution (`SIOQ_ABI_CANONICAL = 16`), single-pass lossless ABI repacking (`sioq_repack.py`), reserved tile ABIs for **NVIDIA Ampere/Ada (`sm8x`)**, **Hopper (`sm90`)**, **Datacenter Blackwell (`sm100`)**, **AMD CDNA 3 (`cdna3` with lossless `E4M3FN → E4M3FNUZ` NaN scrub)**, **AMD CDNA 4 (`cdna4`)**, **AMD RDNA 4 (`rdna4`)**, and **Intel Arc Battlemage (`xe2`, Vulkan `VK_KHR_cooperative_matrix` + 64 MiB discrete staging)**, plus offline static-graph exporters (`sioq_export.py`) for NPUs and Cloud Systolic ASICs.
 
-- **Full Wire Format & Arithmetic Specification:** [SPEC.md](SPEC.md) *(v0.9.0, wire magic `"SIOQ0001"`, normative header [`include/sioq_format.h`](include/sioq_format.h))*
+- **Full Wire Format & Arithmetic Specification:** [SPEC.md](SPEC.md) *(v0.9.1, wire magic `"SIOQ0001"`, normative header [`include/sioq_format.h`](include/sioq_format.h))*
 - **Cross-Silicon Hardware & Live Serving Receipts:** [BENCHMARKS.md](BENCHMARKS.md)
 - **Shared Reference Zig Runtime Modules:** [`zig/sioq_loader.zig`](zig/sioq_loader.zig), [`zig/siokv_cache.zig`](zig/siokv_cache.zig), [`zig/sam_lookup.zig`](zig/sam_lookup.zig)
 - **Serving Engine ([`gilby/TensorFold` fork](https://github.com/gilby/TensorFold/tree/sioq), `sioq` branch):** forked from `ashhart/TensorFold` with native SiOQ support
@@ -25,9 +25,9 @@ One shared 256-byte container format produces lean, page-aligned weight packs fo
 - **Strict Two-Layer Separation + Lossless Single-Pass Repack (`SIOQ_ABI_CANONICAL = 16`, `tools/sioq_repack.py`):** Quantize once into a canonical unswizzled distribution pack (`-canonical-i8` or `-canonical-mxfp`, `SIOQ_HDR_FLAG_CANONICAL = 1u << 24`) and losslessly repack in one sequential I/O pass (`sioq_repack_abi()`) to any runtime GPU ABI (`nax`, `sm12x`, `gfx115x`, `xe2`, `sm90`, `cdna3`, `cdna4`, `rdna4`) with **bit-identical library-computed `weights_sha256` (`sioq_compute_weights_sha256()`)**, `0-ULP` dequant parity, and automatic `AMD CDNA 3` `FP8 E4M3FN → E4M3FNUZ` (`0x80 → 0x00` NaN scrub + exact `×2` scale re-bias).
 - **Standardized Family H (`HI8` / `HI6` / `HI4` + Native `MXFP4` / `NVFP4` / `FP6_E2M3` / `FP8_E4M3`):**
   - Clean-room canonical Hadamard direct-`INT8` tiers (`SIOQ_TIER_HI8 = 17`, `SIOQ_TIER_HI6 = 23`, `SIOQ_TIER_HI4 = 24`) with mandatory MSE-clipping (`SIOQ_TFLAG_MSE_CLIPPED`), `scales`-packed `HI4` super-scales (`aux_bytes = 0`), selective Wide-FWHT (`SIOQ_ROT_HWIDE = 2` on `o_proj`/`shared_down`/`lm_head`), shared per-layer MoE rotation seeds (`SIOQ_TFLAG_SHARED_MOE_SEED`), and zero-drain **`SIOQ_SCALE_HI4_ROW_U4 = 15`** (`q_i8 = q_s4 * m_g ∈ [-112, +112]`).
-- **Standardized Family T (`POP25`, `SIOQ_CB_POP25 = 8`, `0.75–3.00 bpw`):** Universal direct-`INT8` closed `ring128` trellis codebook (`w=24`, `[-12..+12]`, `1 IMAD + 1 popc`) matching FP16 EXL3 through `3.00 bpw` with zero extra instructions over `POP7`.
+- **Standardized Family T (`POP25`, `SIOQ_CB_POP25 = 8`, `0.75–3.00 bpw`):** Universal direct-`INT8` closed `ring128` trellis codebook (`w=24`, `[-12..+12]`, `1 IMAD + 1 popc`) matching FP16 EXL3 through `3.00 bpw` with zero LUTs.
 - **Cross-Silicon Zero-Drain v0.9 Kernels (Hardware-Verified `0-ULP`):** Verified `0/8192` bit-exact parity for `k_sioq_act_rot_hwide_i8_tok`, `k_sioq_hi8_prefill_row`, `k_sioq_hi4_prefill_row`, `k_sioq_pop25_prefill`, and `k_sioq_pop25_decode` across **Apple Metal 4.1 NAX** (`metal/sioq_hi_kernels.metal`), **NVIDIA CUDA `sm_121a`** (`cuda/sioq_sm12x.cu`), **AMD ROCm/HIP `gfx1151`** (`hip/sioq_gfx115x.hip`), plus **Vulkan 1.3 `VK_KHR_cooperative_matrix`** (`vulkan/*.comp` + `vulkan/sioq_vulkan.c`, all 6 SPIR-V variants `spirv-val` verified, with Intel `Xe2` `SIMD16` `8×16×32` and `64 MiB` discrete PCIe VRAM staging).
-- **SAGE Sensitivity Bit Allocator & Offline Static-Graph Exporter (`tools/sioq_planner.py`, `tools/sioq_export.py`):** Greedy marginal-distortion-per-byte tier allocator enforcing whole-tensor floors (`router/ssm/norm = BF16`, `lm_head >= 6 bpw`, `non_lm <= 1.2 GiB`) and fail-closed `sioq_export_graph` targeting `ane-coreml`, `xdna2-aie`, `intel-npu-ov`, `hexagon-qnn`, `tpu-pallas`, and `trainium2-neuron` (strictly rejecting procedural Family T `POP25`/`POP7`).
+- **SAGE Sensitivity Bit Allocator & Offline Static-Graph Exporter (`tools/sioq_planner.py`, `tools/sioq_export.py`):** Greedy marginal-distortion-per-byte tier allocator enforcing whole-tensor floors (`router/ssm/norm = BF16`, `lm_head >= 6 bpw`, `non_lm <= 1.2 GiB`) and fail-closed `sioq_export_graph` targeting `ane-coreml`, `xdna2-aie`, `intel-npu-ov`, `hexagon-qnn`, `tpu-pallas`, and `trainium2-neuron` (strictly rejecting procedural Family T `POP25`).
 
 ### Retained from SiOQ v0.8.1
 
@@ -36,7 +36,7 @@ One shared 256-byte container format produces lean, page-aligned weight packs fo
 - **Structured Auxiliary Blobs (`SIOQ_TIER_AUX_BLOB = 25`):** Page-aligned non-weight payloads with independent `CRC32C` and fail-closed `required` semantics:
   - **`SIOQ_AUX_DRAFT_VOCAB_MAP`** (`SIOQ_AUX_SUBTYPE_DRAFT_VOCAB_MAP = 1`): frequency-/script-ordered draft vocabulary tables for fast speculative heads with full-vocab fallback.
   - **`SIOQ_AUX_PLE_TABLE`** (`SIOQ_AUX_SUBTYPE_PLE_TABLE = 2`): 2-tier hot/cold Per-Layer Embedding (PLE) / Engram lookup tables.
-- **Direct-to-`INT8` Hadamard Codecs (`HINT4` / `HINT6` / `HINT8`):** Explicit `SIOQ_TIER_HINT6_G128` (`23`, `6.000–6.125 bpw`) and `SIOQ_TIER_HINT4_G16` (`24`, `4.375 bpw`) alongside 8-bit rotated INT8 (`HINT8` via `SIOQ_TIER_A8_PREFILL` / `SIOQ_TIER_TRELLIS_SYAV_INT8`) with a strict fixed `SIOQ_ACT_INT8_ROT` contract across all batch sizes `M` and offline gate evaluator [`tools/sioq_hint_eval.py`](tools/sioq_hint_eval.py).
+- **Direct-to-`INT8` Hadamard Codecs (`HI4` / `HI6` / `HI8`):** Explicit `SIOQ_TIER_HI6` (`23`, `6.000–6.125 bpw`) and `SIOQ_TIER_HI4` (`24`, `4.250–4.375 bpw`) alongside 8-bit rotated INT8 (`SIOQ_TIER_HI8 = 17`) with a strict fixed `SIOQ_ACT_I8_ROT` contract across all batch sizes `M` and offline gate evaluator [`tools/sioq_hi_eval.py`](tools/sioq_hi_eval.py).
 - **Blackwell `sm_121a` Native `NVFP4` + Tensor Core `FP6 E2M3` + v0.8.1 Fused Shared-in-MoE (`cuda/`):** `64 MiB`-chunked `mmap -> cudaMalloc + MADV_DONTNEED` (`99%` DRAM peak vs `70%` `cudaHostRegisterMapped`), `0-ULP` Tensor Core `E2M3` (`6.25 bpw`, `38.52 dB` SQNR, `ΔKL = 0.0000192`, `100%` Top-1 on `Qwen4-35B-A3B` `lm_head`), and **v0.8.1 fused shared-expert-in-MoE** executing `E2M3`/`MXFP8`/`BF16` shared experts as extra CTAs inside the `NVFP4` MoE decode/verify launch (`202/228` `88.6%` on TensorFold `quality_suite.py`, `115.77 tok/s` `T=0` / `104.40 tok/s` `T=1.0` code, `250.88 tok/s` `c=4` sum).
 - **AMD RDNA 3.5 `gfx1151` Wave32 WMMA & Zero-Copy GTT (`hip/`):** `< 1 s` zero-copy `hipHostRegisterMapped` loads, coalesced 4-lanes/group `Q4_g64`/`Q6_g64`, `BM=64` grouped MoE `iu8` WMMA (`+30.9%` `pp2K` on `Flint-1.1`), and 4-head Wave32 BF16 WMMA FlashAttention.
 - **Apple Silicon Metal 4.1 NAX & Metal 3.2 SIMD (`metal/`):** Direct cooperative-tensor `matmul2d` MoE/router/SWA prefill (`+126%` `pp2K` & `4×` context via `Q8_g32` global KV on `Inkling-2-Mini` M5 Pro), per-layer ANE prefill overlap (`+32.7%` `pp2K` on `Ergo` M5 Ultra), and Metal 3.2 wide 4-column SIMD matvec + speculative NVMe Engram prefetch (`p99 = 0.406 ms`) on M3 Ultra (zero NAX).
@@ -60,8 +60,8 @@ One shared 256-byte container format produces lean, page-aligned weight packs fo
 - **Sensitivity-Aware Mixed Precision (`E2M3`/`Q6_g64`/`Q8_g64` Dense + `NVFP4`/`Q4_g64` Experts):** Keeps dense attention trunks, hyper-connections, and `lm_head` at `6.25–8.5 bpw` while storing sparse routed MoE experts at `4.5 bpw`—delivering `17×–282×` lower `lm_head` KL than uniform 4-bit and beating `TFQ5 + MLX4` by `+6.6%` overall (`+11.0%` MMLU parsed accuracy) on `Qwen4-35B-A3B` at `1.41×–1.63×` faster serving throughput.
 - **Histogram-Guided Mixed-Tier MoE Banks (`SIOQ_TIER_MIXED_EXPERT_BANK`, `2.9bpw`):** Packs heterogeneous per-expert tiers (e.g., 15% lossless `MXFP4` + 25% `3.00 bpw` + 60% `2.50 bpw` trellis) inside one MoE bank via 32-byte per-expert descriptors, fitting 600B-class MoE models into 256 GiB machines (`210.1 GiB` wired) with **`+4.87 dB` higher router-weighted SNR** and **3× lower KL** than uniform 3.0 bpw packs.
 
-### 3. Direct-INT8 Trellis, Wide FWHT & Decoupled NVMe Memory Hierarchy
-- Direct-INT8 `SyAv` (`t2..t3`) and split-trellis (`t3p5..t6` up to `6.0 bpw`), `packedrow` lookup tables, wide 2-sided Sylvester FWHT (`rot_in <= 4096`, `rot_out <= 128`), and `HINT4`/`HINT6`/`HINT8` rotated INT8 tiers. On Apple M5 Ultra, `3.0 bpw` `SyAv t3` reaches **`159.8 TOPS`** (`1.48×` faster than `108.3 TF` FP16 `ring128` trellis) with `0/6144` bit mismatches.
+### 3. Direct-INT8 Hadamard, `POP25` Trellis, Wide FWHT & Decoupled NVMe Memory Hierarchy
+- Unified Family H (`HI8`/`HI6`/`HI4`) and Family T (`POP25`, `0.75–3.00 bpw`), wide 2-sided Sylvester FWHT (`rot_in <= 4096`, `rot_out <= 128`), and compact `nf4_row` Host PLE tables (`-74.2%` RAM/disk).
 - Keeps large Engram / PLE tables out of wired GPU RAM (`MADV_WILLNEED` + speculative Layer-0 prefetch: `p99 = 0.406 ms` stall on M3 Ultra) and persists KV/recurrent prefix snapshots in `.sioq-kv` (`3.42–14.84 ms` cold `4K` reload across all platforms).
 
 ---
@@ -81,7 +81,7 @@ One shared 256-byte container format produces lean, page-aligned weight packs fo
 
 ## Naming Convention (`<Model>-SiOQ-<L0 | X.Ybpw>-<ISA>`)
 
-- **Precision `<L0 | X.Ybpw>`:** Either `L0` (lossless release weights with zero quantization loss relative to the upstream checkpoint) or `<X.Y>bpw` (exact measured effective bits-per-weight rounded to 1 decimal place, e.g. `2.9bpw`, `4.6bpw`, `5.2bpw`, `6.1bpw`). Codec acronyms are intentionally omitted from the model pack slug—internal per-silicon tensor codecs (`NVFP4`, `E2M3`, `Q6_g64`, `Q4_g64`, `HINT4`, `HINT6`, `HINT8`, `SyAv`, `TFQ5`, etc.) are self-described inside the `.sioq` container's tensor descriptors.
+- **Precision `<L0 | X.Ybpw>`:** Either `L0` (lossless release weights with zero quantization loss relative to the upstream checkpoint) or `<X.Y>bpw` (exact measured effective bits-per-weight rounded to 1 decimal place, e.g. `2.9bpw`, `4.6bpw`, `5.2bpw`, `6.1bpw`). Codec acronyms are intentionally omitted from the model pack slug—internal per-silicon tensor codecs (`NVFP4`, `E2M3`, `Q6_g64`, `Q4_g64`, `HI4`, `HI6`, `HI8`, `POP25`, etc.) are self-described inside the `.sioq` container's tensor descriptors.
 - **Hardware `<ISA>`:** `nax` (Apple M5+), `msimd` (Apple M1–M4), `sm12x` (NVIDIA DGX Spark GB10 / RTX Pro 6000 / RTX 50), `gfx115x` (AMD Strix Halo `gfx1151`), `sm8x` (A40 / A100), `sm70` (V100), `sm100` (B200 / GB200).
 
 ---
@@ -125,7 +125,7 @@ TF_DSV41_ENGRAM_DIR=/path/to/DeepSeek-V4.1-Flash-engram \
 ## Building, Testing & Packaging Tools
 
 ```bash
-# Build reference C99 library, tests, benchmarks & run full C (ASan+UBSan) + Spec-Sync + Python + Zig + Privacy suite
+# Build reference C11 library, tests, benchmarks & run full C (ASan+UBSan) + Spec-Sync + Python + Zig + Privacy suite
 make all && make test
 
 # Run individual verification checks
@@ -157,7 +157,7 @@ python3 tools/sioq_convert.py \
     --input /path/to/model_dir \
     --output /path/to/model_sioq \
     --mode dsv41-v6-mixed --profile P1_MIXED \
-    --router-histogram results/dsv41/router_histogram_1m.json --verify
+    --router-histogram /path/to/router_histogram.json --verify
 ```
 
 ## License

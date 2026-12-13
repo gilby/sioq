@@ -1,10 +1,24 @@
 CC       := clang
-CFLAGS   := -O3 -std=c11 -Wall -Wextra -Werror -Iinclude -fPIC
+UNAME_S  := $(shell uname -s)
+
+CFLAGS      := -O3 -std=c11 -Wall -Wextra -Werror -Iinclude -fPIC
 CFLAGS_TEST := -O2 -g -std=c11 -Wall -Wextra -Werror -Iinclude -fsanitize=address,undefined -fno-omit-frame-pointer
-LDFLAGS  := -lm -framework Accelerate
-LDFLAGS_TEST := -fsanitize=address,undefined -lm -framework Accelerate
-OBJCFLAGS := -O2 -fobjc-arc -Wall -Wextra -Iinclude
-METAL_LD := -framework Metal -framework Foundation
+
+ifeq ($(UNAME_S),Darwin)
+  LDFLAGS      := -lm -framework Accelerate
+  LDFLAGS_TEST := -fsanitize=address,undefined -lm -framework Accelerate
+  OBJCFLAGS    := -O2 -fobjc-arc -Wall -Wextra -Iinclude
+  METAL_LD     := -framework Metal -framework Foundation
+  SHLIB_EXT    := dylib
+  SHLIB_FLAGS  := -shared
+  PLATFORM_ALL := gpu-host gpu-enc
+else
+  LDFLAGS      := -lm
+  LDFLAGS_TEST := -fsanitize=address,undefined -lm
+  SHLIB_EXT    := so
+  SHLIB_FLAGS  := -shared
+  PLATFORM_ALL :=
+endif
 
 BUILD    := build
 CORE_SRC := src/core/sioq_format.c \
@@ -17,16 +31,16 @@ CORE_SRC := src/core/sioq_format.c \
             src/packers/sioq_tans.c \
             src/runtime/sioq_scheduler.c
 
-CORE_OBJ := $(patsubst src/%.c,$(BUILD)/%.o,$(CORE_SRC))
+CORE_OBJ      := $(patsubst src/%.c,$(BUILD)/%.o,$(CORE_SRC))
 CORE_OBJ_ASAN := $(patsubst src/%.c,$(BUILD)/asan/%.o,$(CORE_SRC))
-LIBA     := $(BUILD)/libsioq.a
-LIBA_ASAN := $(BUILD)/asan/libsioq_asan.a
-LIBDYLIB := $(BUILD)/libsioq.dylib
-GPUDYLIB := $(BUILD)/libsioq_gpu.dylib
-TESTGPU  := $(BUILD)/test_gpu_enc
-MAKE_V6  := $(BUILD)/make_dsv41_l0_v6
+LIBA          := $(BUILD)/libsioq.a
+LIBA_ASAN     := $(BUILD)/asan/libsioq_asan.a
+LIBDYLIB      := $(BUILD)/libsioq.$(SHLIB_EXT)
+GPUDYLIB      := $(BUILD)/libsioq_gpu.dylib
+TESTGPU       := $(BUILD)/test_gpu_enc
 
 TESTS    := $(BUILD)/test_format_and_math \
+            $(BUILD)/test_kv_cache \
             $(BUILD)/test_v08_and_kv \
             $(BUILD)/test_v09_unified \
             $(BUILD)/test_trellis_and_hessian \
@@ -38,9 +52,9 @@ BENCH    := $(BUILD)/bench_cpu_suite
 GPUBENCH := $(BUILD)/sioq_gpu_bench
 V09NAX   := $(BUILD)/sioq_v09_nax_bench
 
-.PHONY: all lib test check-privacy bench gpu-host gpu-enc make_dsv41_l0_v6 clean
+.PHONY: all lib test check-privacy bench gpu-host gpu-enc clean
 
-all: lib $(TESTS) $(BENCH) gpu-host gpu-enc $(MAKE_V6)
+all: lib $(TESTS) $(BENCH) $(PLATFORM_ALL)
 
 $(BUILD)/%.o: src/%.c include/*.h
 	@mkdir -p $(dir $@)
@@ -60,7 +74,7 @@ $(LIBA_ASAN): $(CORE_OBJ_ASAN)
 	ar rcs $@ $^
 
 $(LIBDYLIB): $(CORE_OBJ)
-	$(CC) -shared -o $@ $^ $(LDFLAGS)
+	$(CC) $(SHLIB_FLAGS) -o $@ $^ $(LDFLAGS)
 
 $(BUILD)/test_v09_unified: tests/test_v09_unified.c vulkan/sioq_vulkan.c vulkan/sioq_vulkan.h $(LIBA_ASAN)
 	@mkdir -p $(BUILD)
@@ -69,12 +83,6 @@ $(BUILD)/test_v09_unified: tests/test_v09_unified.c vulkan/sioq_vulkan.c vulkan/
 $(BUILD)/test_%: tests/test_%.c $(LIBA_ASAN)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS_TEST) $< $(LIBA_ASAN) -o $@ $(LDFLAGS_TEST)
-
-make_dsv41_l0_v6: $(MAKE_V6)
-
-$(MAKE_V6): tools/make_dsv41_l0_v6.c $(LIBA)
-	@mkdir -p $(BUILD)
-	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -ffp-contract=off -Iinclude $< $(LIBA) -o $@ -lpthread $(LDFLAGS)
 
 $(BENCH): bench/bench_cpu_suite.c $(LIBA)
 	@mkdir -p $(BUILD)
@@ -103,6 +111,7 @@ $(TESTGPU): tests/test_gpu_enc.c include/sioq_gpu_enc.h $(GPUDYLIB) $(LIBA)
 test: $(TESTS) $(LIBDYLIB)
 	@echo "=== Running SIOQ C Test Suite (ASan + UBSan) ==="
 	$(BUILD)/test_format_and_math
+	$(BUILD)/test_kv_cache
 	$(BUILD)/test_v08_and_kv
 	$(BUILD)/test_v09_unified
 	$(BUILD)/test_trellis_and_hessian

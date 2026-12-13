@@ -216,7 +216,6 @@ static int run_parity_suite(void) {
     size_t mxfp4_sc_bytes = (size_t)N * (K / 32u);
     size_t nvfp4_sc_bytes = (size_t)N * (K / 16u);
     size_t e2m3_code_bytes = (size_t)N * (K / 4u) * 3u;
-    size_t syav_tile_words = (size_t)(N / 16u) * (K / 16u) * 24u;
 
     uint8_t  *h_mxfp4_c = (uint8_t *)malloc(fp4_code_bytes);
     uint8_t  *h_mxfp4_s = (uint8_t *)malloc(mxfp4_sc_bytes);
@@ -224,8 +223,6 @@ static int run_parity_suite(void) {
     uint8_t  *h_nvfp4_s = (uint8_t *)malloc(nvfp4_sc_bytes);
     uint8_t  *h_e2m3_c  = (uint8_t *)malloc(e2m3_code_bytes);
     uint8_t  *h_e2m3_s  = (uint8_t *)malloc(mxfp4_sc_bytes);
-    uint32_t *h_syav_w  = (uint32_t *)malloc(syav_tile_words * sizeof(uint32_t));
-    uint16_t *h_syav_s  = (uint16_t *)malloc(N * sizeof(uint16_t));
 
     for (size_t i = 0; i < fp4_code_bytes; ++i) {
         h_mxfp4_c[i] = (uint8_t)(rng_next(&rng) & 0xFFu);
@@ -252,16 +249,8 @@ static int run_parity_suite(void) {
     for (size_t i = 0; i < e2m3_code_bytes; ++i) {
         h_e2m3_c[i] = (uint8_t)(rng_next(&rng) & 0xFFu);
     }
-    for (size_t i = 0; i < syav_tile_words; ++i) {
-        h_syav_w[i] = (uint32_t)(rng_next(&rng) & 0xFFFFFFFFu);
-    }
-    for (uint32_t n = 0; n < N; ++n) {
-        float sc = 0.05f + 0.01f * (float)(n % 23u);
-        h_syav_s[n] = sioq_f32_to_f16(sc);
-    }
 
     const float nvfp4_tensor_scale = 0.375f;
-    const float syav_unit = sioq_u8_trellis_spec(SIOQ_U8_CODE_T3)->default_unit;
 
     /* Write a real .sioq v0.7 shard directory with layout_abi = 3 (4096 B aligned) */
     char dir_path[256];
@@ -280,37 +269,24 @@ static int run_parity_suite(void) {
     sioq_tensor_desc_t td;
     memset(&td, 0, sizeof(td));
     snprintf(td.name, sizeof(td.name), "test.mxfp4");
-    td.tier = SIOQ_TIER_NATIVE_MXFP4;
+    td.tier = SIOQ_TIER_MXFP4;
     td.scale_mode = SIOQ_SCALE_UE8M0_RAW;
     td.rows = N; td.cols = K; td.num_experts = 1u;
     if (sioq_writer_add_tensor(w, &td, h_mxfp4_c, fp4_code_bytes, h_mxfp4_s, mxfp4_sc_bytes, NULL, 0u) != SIOQ_OK) return 1;
 
     memset(&td, 0, sizeof(td));
     snprintf(td.name, sizeof(td.name), "test.nvfp4");
-    td.tier = SIOQ_TIER_NATIVE_NVFP4;
+    td.tier = SIOQ_TIER_NVFP4;
     td.scale_mode = SIOQ_SCALE_G16_E4M3_TENSOR;
     td.rows = N; td.cols = K; td.num_experts = 1u;
     if (sioq_writer_add_tensor(w, &td, h_nvfp4_c, fp4_code_bytes, h_nvfp4_s, nvfp4_sc_bytes, &nvfp4_tensor_scale, sizeof(float)) != SIOQ_OK) return 1;
 
     memset(&td, 0, sizeof(td));
     snprintf(td.name, sizeof(td.name), "test.e2m3");
-    td.tier = SIOQ_TIER_NATIVE_FP6_E2M3;
+    td.tier = SIOQ_TIER_FP6_E2M3;
     td.scale_mode = SIOQ_SCALE_UE8M0_RAW;
     td.rows = N; td.cols = K; td.num_experts = 1u;
     if (sioq_writer_add_tensor(w, &td, h_e2m3_c, e2m3_code_bytes, h_e2m3_s, mxfp4_sc_bytes, NULL, 0u) != SIOQ_OK) return 1;
-
-    memset(&td, 0, sizeof(td));
-    snprintf(td.name, sizeof(td.name), "test.syav_t3");
-    td.tier = SIOQ_TIER_TRELLIS_SYAV_INT8;
-    td.act_mode = SIOQ_ACT_INT8_ROT;
-    td.rotation = SIOQ_ROT_FWHT128_2D_SIGNS;
-    td.scale_mode = SIOQ_SCALE_ROW_FP16_UNIT;
-    td.codebook = SIOQ_CB_SYAV_U8;
-    td.rate_q4 = SIOQ_RATE_300;
-    td.state_bits = 32u;
-    td.rows = N; td.cols = K; td.num_experts = 1u;
-    sioq_desc_set_v63_meta(&td, 7u, 0u, SIOQ_U8_CODE_T3, syav_unit);
-    if (sioq_writer_add_tensor(w, &td, h_syav_w, syav_tile_words * sizeof(uint32_t), h_syav_s, N * sizeof(uint16_t), NULL, 0u) != SIOQ_OK) return 1;
 
     if (sioq_writer_finalize(w) != SIOQ_OK) return 1;
     sioq_writer_close(w);
@@ -334,12 +310,10 @@ static int run_parity_suite(void) {
     const void *d_mxfp4_c = NULL, *d_mxfp4_s = NULL;
     const void *d_nvfp4_c = NULL, *d_nvfp4_s = NULL, *d_nvfp4_aux = NULL;
     const void *d_e2m3_c  = NULL, *d_e2m3_s  = NULL;
-    const void *d_syav_w  = NULL, *d_syav_s  = NULL;
 
     sioq_sm12x_tensor_dev_views(zr, sioq_reader_find_tensor(core, "test.mxfp4"), &d_mxfp4_c, &d_mxfp4_s, NULL);
     sioq_sm12x_tensor_dev_views(zr, sioq_reader_find_tensor(core, "test.nvfp4"), &d_nvfp4_c, &d_nvfp4_s, &d_nvfp4_aux);
     sioq_sm12x_tensor_dev_views(zr, sioq_reader_find_tensor(core, "test.e2m3"),  &d_e2m3_c,  &d_e2m3_s,  NULL);
-    sioq_sm12x_tensor_dev_views(zr, sioq_reader_find_tensor(core, "test.syav_t3"), &d_syav_w, &d_syav_s, NULL);
 
     /* Test across decode M=1, M=8, M=16 AND prefill M=64 */
     const uint32_t test_Ms[4] = {1u, 8u, 16u, 64u};
@@ -434,27 +408,6 @@ static int run_parity_suite(void) {
                M, tol_bad, (size_t)M * N, bad, max_e, ok_e2m3 ? ((bad == 0u) ? "PASS (0-ULP)" : "PASS (exact FP32)") : "FAIL");
         if (!ok_e2m3) failures++;
 
-        /* 4. Direct-INT8 SyAv t3 vs sioq_u8_trellis_gemm_a8_ref */
-        if (sioq_u8_trellis_gemm_a8_ref(SIOQ_U8_CODE_T3, h_A_i8, h_asc, h_asum,
-                                        h_syav_w, h_syav_s, syav_unit, M, N, K, h_ref) != SIOQ_OK) {
-            fprintf(stderr, "FAIL: sioq_u8_trellis_gemm_a8_ref\n");
-            failures++;
-        }
-        CUDA_CHECK(sioq_sm12x_syav_int8(d_A_i8, d_asc, d_asum,
-                                        (const uint32_t *)d_syav_w, (const uint16_t *)d_syav_s,
-                                        syav_unit, d_Out, M, N, K, 0));
-        CUDA_CHECK(cudaDeviceSynchronize());
-        CUDA_CHECK(cudaMemcpy(h_gpu, d_Out, (size_t)M * N * sizeof(float), cudaMemcpyDeviceToHost));
-        bad = 0u; max_e = 0.0f;
-        for (size_t i = 0; i < (size_t)M * N; ++i) {
-            if (f32_bits(h_gpu[i]) != f32_bits(h_ref[i])) bad++;
-            float e = fabsf(h_gpu[i] - h_ref[i]);
-            if (e > max_e) max_e = e;
-        }
-        printf("  [M=%2u] syav_int8 (t3)     : bit_mismatches=%u/%zu max_abs_err=%.3e %s\n",
-               M, bad, (size_t)M * N, max_e, (bad == 0u) ? "PASS (0-ULP)" : "FAIL");
-        if (bad != 0u) failures++;
-
         CUDA_CHECK(cudaFree(d_A_i8));
         CUDA_CHECK(cudaFree(d_X_f32));
         CUDA_CHECK(cudaFree(d_asc));
@@ -523,7 +476,7 @@ static int run_parity_suite(void) {
     sioq_sm12x_reader_close(zr);
         if (system(rm_cmd) != 0) {}
     free(h_mxfp4_c); free(h_mxfp4_s); free(h_nvfp4_c); free(h_nvfp4_s);
-    free(h_e2m3_c); free(h_e2m3_s); free(h_syav_w); free(h_syav_s);
+    free(h_e2m3_c); free(h_e2m3_s);
 
     printf("Parity result: %d failure(s)\n\n", failures);
     return failures;
@@ -683,50 +636,6 @@ static void bench_shape(const char *label, uint32_t N, uint32_t K) {
                    "e2m3_decode", M, us, gbs, tops, banks);
         }
         CUDA_CHECK(cudaFree(d_c));
-        CUDA_CHECK(cudaFree(d_s));
-    }
-
-    /* 4. syav_int8 (t3, 3.0 bpw) */
-    {
-        size_t w_words = (size_t)(N / 16u) * (K / 16u) * 24u;
-        size_t c_sz = w_words * sizeof(uint32_t);
-        size_t s_sz = (size_t)N * sizeof(uint16_t);
-        size_t w_sz = c_sz + s_sz;
-        uint32_t banks = (uint32_t)((min_pool + w_sz - 1u) / w_sz);
-        if (banks < 2u) banks = 2u;
-        uint32_t *d_w = NULL;
-        uint16_t *d_s = NULL;
-        CUDA_CHECK(cudaMalloc(&d_w, (size_t)banks * c_sz));
-        CUDA_CHECK(cudaMalloc(&d_s, (size_t)banks * s_sz));
-        CUDA_CHECK(cudaMemset(d_w, 0x55, (size_t)banks * c_sz));
-        CUDA_CHECK(cudaMemset(d_s, 0x3C, (size_t)banks * s_sz));
-        const float unit = sioq_u8_trellis_spec(SIOQ_U8_CODE_T3)->default_unit;
-
-        for (int mi = 0; mi < 5; ++mi) {
-            uint32_t M = Ms[mi];
-            int iters = (M <= 16u) ? 40 : ((N > 100000u) ? 6 : 16);
-            for (int w = 0; w < 3; ++w) {
-                uint32_t b = (uint32_t)(w % banks);
-                CUDA_CHECK(sioq_sm12x_syav_int8(d_A_i8, d_asc, d_asum, d_w + b * w_words, d_s + b * N, unit, d_Out, M, N, K, 0));
-            }
-            CUDA_CHECK(cudaDeviceSynchronize());
-            CUDA_CHECK(cudaEventRecord(ev0));
-            for (int it = 0; it < iters; ++it) {
-                uint32_t b = (uint32_t)(it % banks);
-                CUDA_CHECK(sioq_sm12x_syav_int8(d_A_i8, d_asc, d_asum, d_w + b * w_words, d_s + b * N, unit, d_Out, M, N, K, 0));
-            }
-            CUDA_CHECK(cudaEventRecord(ev1));
-            CUDA_CHECK(cudaEventSynchronize(ev1));
-            float ms = 0.0f;
-            CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
-            double us = ((double)ms * 1000.0) / iters;
-            double total_bytes = (double)w_sz + (double)M * K + (double)M * N * 4.0;
-            double gbs = total_bytes / (us * 1e3);
-            double tops = (2.0 * (double)M * (double)N * (double)K) / (us * 1e6);
-            printf("%-22s | %5u | %9.1f | %9.1f | %8.2f | %5u\n",
-                   "syav_int8_t3", M, us, gbs, tops, banks);
-        }
-        CUDA_CHECK(cudaFree(d_w));
         CUDA_CHECK(cudaFree(d_s));
     }
 

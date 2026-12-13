@@ -17,25 +17,19 @@ using SioqDE2 = dextents<int32_t, 2>;
 constant uint SIOQ_INT8_K_MAX_CONST       = 131008u; // Exact int32 overflow safety guard
 constant uint SIOQ_FLAG_OPEN_CHAIN        = (1u << 0u);
 constant uint SIOQ_FLAG_RAW_UE8M0         = (1u << 1u);
-constant uint SIOQ_FLAG_CB_EXLR8_E4M3     = (1u << 2u);
 constant uint SIOQ_FLAG_STREAM_BENCH      = (1u << 3u);
 constant uint SIOQ_FLAG_STATE12           = (1u << 4u);
 constant uint SIOQ_FLAG_DIRECT_ROWS       = (1u << 5u);
 constant uint SIOQ_FLAG_ROW_MAJOR_FP4     = (1u << 6u); // Row-major MXFP4 expert layout
-constant uint SIOQ_FLAG_CB_TFQ5_WEYL16    = (1u << 7u); // Weyl Golden-Angle 16b codebook
-constant uint SIOQ_FLAG_SUBNORMAL_4096    = (1u << 8u); // Subnormal *4096.0f epilogue fold
 constant uint SIOQ_FLAG_PAIR_MAJOR        = (1u << 9u); // [OT/2][IT][2][n] pair-major tiles
 constant uint SIOQ_FLAG_PER_EXPERT_TIER   = (1u << 10u); // Heterogeneous mixed-tier MoE bank
 constant uint SIOQ_FLAG_FUSED_SV_FWHT     = (1u << 11u); // v6.1: fused sv * FWHT-128 epilogue
-constant uint SIOQ_FLAG_PER_ROWBLK_RATE   = (1u << 12u); // v6.1: per-128-row-block mixed rates
 constant uint SIOQ_FLAG_SWIGLU_CLAMP      = (1u << 13u); // v6.2: clamp SwiGLU gate/up to +/-params.global_scale
-constant uint SIOQ_FLAG_CB_POP7_I8        = (1u << 14u); // v0.8: Septenary POP7 popcount6 binomial codebook (-3..+3)
 constant uint SIOQ_FLAG_CB_POP25          = (1u << 15u); // v0.9: Universal 25-level POP25 popcount24 binomial codebook (-12..+12)
 
-// Matches include/sioq_format.h / sioq_format.zig: Tier enum values
-constant ushort SIOQ_TIER_NATIVE_MXFP4     = 4u;
-constant ushort SIOQ_TIER_TRELLIS_RING128  = 6u;
-constant ushort SIOQ_TIER_TRELLIS_OPEN_SEG = 7u;
+// Matches include/sioq_format.h / sioq_loader.zig: Tier enum values
+constant ushort SIOQ_TIER_MXFP4     = 4u;
+constant ushort SIOQ_TIER_TRELLIS_I8  = 6u;
 
 // Matches include/sioq_format.h: sioq_expert_tier_entry_t (32 bytes)
 struct SioqExpertTierEntry {
@@ -94,31 +88,8 @@ inline half2 sioq_hash16_to_half2(ushort s0, ushort s1) {
     return half2(sioq_hash16_to_half(s0), sioq_hash16_to_half(s1));
 }
 
-// SIOQ v6 Weyl Golden-Angle 16-bit Gaussian codebook (matches sioq_math.c:SIOQ_CB_TFQ5_WEYL16)
-inline half sioq_weyl16_to_half(ushort state16) {
-    uint x = (uint(state16 ^ 0x5A5Au) * 0x61C88647u) + 0x9E3779B9u;
-    x = (x & 0x8FFF8FFFu) ^ 0x3B603B60u;
-    const half2 h = as_type<half2>(x);
-    return h.x + h.y;
-}
-
-// SIOQ v0.8 Septenary POP7 popcount6 binomial codebook (matches sioq_math.h:sioq_pop7_eval_i8)
-// Decodes directly to signed int8 in {-3..+3} (0-ULP exact in half/fp32 and direct-INT8 NAX).
-inline char sioq_pop7_eval_i8(ushort state16) {
-    uint m = (uint(state16) * 0xCBAC1FEDu + 0x9E3779B9u) >> 26u;
-    return char(int(popcount(m)) - 3);
-}
-
-inline half sioq_pop7_to_half(ushort state16) {
-    return half(sioq_pop7_eval_i8(state16));
-}
-
-inline half2 sioq_pop7_to_half2(ushort s0, ushort s1) {
-    return half2(sioq_pop7_to_half(s0), sioq_pop7_to_half(s1));
-}
-
 // SIOQ v0.9 Universal 25-level POP25 popcount24 binomial codebook (matches sioq_math.h:sioq_pop25_eval_i8)
-// Decodes directly to signed int8 in {-12..+12} (RMS = sqrt(6), zero extra ops vs POP7).
+// Decodes directly to signed int8 in {-12..+12} (RMS = sqrt(6)).
 inline char sioq_pop25_eval_i8(ushort state16) {
     uint m = (uint(state16) * 0xCBAC1FEDu + 0x9E3779B9u) >> 8u;
     return char(int(popcount(m)) - 12);
@@ -133,16 +104,7 @@ inline half2 sioq_pop25_to_half2(ushort s0, ushort s1) {
 }
 
 // ============================================================================
-// 2. Verified 2-op SWAR Uniform 4-bit [0..15] -> Signed INT8 [-8..+7]
-//    Matches include/sioq_math.h:sioq_swar_u4_to_i8x4() bit-for-bit!
-// ============================================================================
-
-inline uint sioq_swar_u4_to_i8x4(uint nib) {
-    return (nib + 0x78787878u) ^ 0x80808080u;
-}
-
-// ============================================================================
-// 3. Pre-M5 Lane Remap Permutation S(l)
+// 2. Pre-M5 Lane Remap Permutation S(l)
 //    Matches include/sioq_math.h:sioq_lane_remap_m1_m4() bit-for-bit!
 // ============================================================================
 
@@ -401,26 +363,10 @@ inline half2 sioq_fp4_e2m1x2_to_half2(ushort2 nibs_u16) {
 }
 
 // ============================================================================
-// 9. SIOQ v6.2 STQ Subnormal-4096 Codebook & Branchless uint3 Funnel Readers
-//    (N4: mirrors ddalcu/mlx-serve#1369 / beamivalice/sushi PAIR1 + *4096 fold)
+// 9. Branchless uint3 Funnel Readers & Hybrid MoE Worklist Job
 // ============================================================================
 
-// Decodes a pair of 16-bit trellis states into subnormal half2 values scaled by 2^-12
-// (1/4096) WITHOUT per-pair `* half2(4096.0h)` inside the MMA inner loop; caller
-// multiplies the fp32 MMA accumulator ONCE by `4096.0f` in the epilogue (NAX only).
-// Matches src/core/sioq_math.c:sioq_codebook_eval(..., SIOQ_CB_STQ_SUBNORMAL4096) / 4096.0f
-// bit-for-bit (0-ULP).
-// NOTE: Requires MTLMathModeSafe (no FP16 subnormal FTZ) when compiling pipelines.
-inline half2 sioq_stq_subnormal4096_to_half2(ushort s0, ushort s1) {
-    const uint x0 = (uint(s0) * 0xCBAC1FEDu) & 0x83FF83FFu; // subnormal mantissa/sign (2^-24..2^-14)
-    const uint x1 = (uint(s1) * 0xCBAC1FEDu) & 0x83FF83FFu;
-    const half2 h0 = as_type<half2>(x0);
-    const half2 h1 = as_type<half2>(x1);
-    return half2(h0.x + h0.y, h1.x + h1.y);
-}
-
-// Branchless 16-bit window read across a 96-bit uint3 register lane (supports all
-// PAIR1 rates n=24..64 and K2/K4/K5/K6/K8 funnels with zero divergent branches).
+// Branchless 16-bit window read across a 96-bit uint3 register lane.
 // bit_off must be in [0, 80]; avoids shift-by-32 UB when bi == 0 via (hi << 1) << (31 - bi).
 inline ushort sioq_funnel_read_u16_u3(uint3 w, uint bit_off) {
     const uint wi = bit_off >> 5u;
@@ -431,100 +377,12 @@ inline ushort sioq_funnel_read_u16_u3(uint3 w, uint bit_off) {
     return ushort(sh & 0xFFFFu);
 }
 
-// Unified single-launch hybrid decode MoE worklist job (N3 / R71: cold <=16 & hot >16)
+// Unified single-launch hybrid decode MoE worklist job (cold <=16 & hot >16)
 struct SioqMoeHybridJob {
     uint expert_id;
     uint token_offset;
     uint token_count;
     uint tile_idx;      // 0..ceil(token_count/16)-1 for hot NAX tiles; 0xFFFFFFFF for cold vec16
 };
-
-// ============================================================================
-// 10. SIOQ v6.3 Direct-INT8 Trellis Helpers (SyAv t2..t3 & Split Q2/Q3 t3p5..t6)
-//     - 4 packed uint8 weights per step in pure 32-bit integer arithmetic
-//     - XOR 0x80808080u converts uint8 [0..255] -> signed int8 [-128..+127] for
-//       native M5 Metal 4.1 int8_t x int8_t -> int32_t NAX matmul2d (217 TOPS)
-//     - Exact integer epilogue: acc_u - (c256/256)*sum_a == acc_s + ((32768-c256)/256)*sum_a
-// ============================================================================
-
-constant uint SIOQ_SYAV_K[4]  = {0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu};
-constant uint SIOQ_FITQ_K0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
-constant uint SIOQ_FITQ_K1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
-
-inline uint sioq_syav_word_u8(uint x, uint phase) {
-    const uint p  = phase & 3u;
-    const uint k  = (p == 0u) ? 0x229C08B7u :
-                    (p == 1u) ? 0x1721C301u :
-                    (p == 2u) ? 0x1CBE79B1u : 0xEF93FDEDu;
-    const uint r1 = x * k;
-    const uint m  = r1 & 0x87878787u;
-    return (m + (m << 4u)) + r1; // exact == m * 0x11u + r1, eliminates 2nd 32-bit imul!
-}
-
-inline uint sioq_split_q2_coarse_u8(uint x, uint phase) {
-    const uint p  = phase & 3u;
-    const uint k0 = (p == 0u) ? 0xA4B0A0D3u :
-                    (p == 1u) ? 0x56A38BFBu :
-                    (p == 2u) ? 0x67BC822Du : 0xED744423u;
-    const uint A = x * k0;
-    return (A & 0x0F0F0F0Fu) + ((A >> 4u) & 0x0F0F0F0Fu);
-}
-
-inline uint sioq_split_q3_coarse_u8(uint x, uint phase) {
-    const uint p  = phase & 3u;
-    const uint k0 = (p == 0u) ? 0xA4B0A0D3u :
-                    (p == 1u) ? 0x56A38BFBu :
-                    (p == 2u) ? 0x67BC822Du : 0xED744423u;
-    const uint k1 = (p == 0u) ? 0xCA260199u :
-                    (p == 1u) ? 0xE0A3BAE7u :
-                    (p == 2u) ? 0x30541CA5u : 0x6764AA37u;
-    const uint A = x * k0;
-    const uint B = x * k1;
-    return (A & 0x0F0F0F0Fu) + ((A >> 4u) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
-}
-
-// Fast MSB-first circular L-bit window read from a ring of WC uint32 words (B_C = 32 * WC)
-template <uint WC, uint KS, uint L>
-inline uint sioq_u8_ring_window_dev(device const uint* w, uint step) {
-    constexpr uint B_C = WC * 32u;
-    int s0 = int((step + 1u) * KS) - int(L);
-    if (s0 < 0) s0 += int(B_C);
-    const uint j   = uint(s0) >> 5u;
-    const uint off = uint(s0) & 31u;
-    const uint w0  = w[j];
-    const uint w1  = w[(j + 1u == WC) ? 0u : (j + 1u)];
-    const ulong comb = (ulong(w0) << 32ul) | ulong(w1);
-    const uint sh = 64u - off - L;
-    if constexpr (L == 32u) {
-        return uint(comb >> sh);
-    } else {
-        return uint((comb >> sh) & ((1ul << L) - 1ul));
-    }
-}
-
-template <uint F_BITS>
-inline uint sioq_u8_fine_word_dev(device const uint* wf, uint t) {
-    if constexpr (F_BITS == 2u) {
-        return (wf[t >> 2u] >> (2u * (t & 3u))) & 0x03030303u;
-    } else if constexpr (F_BITS == 3u) {
-        const uint g = t >> 3u;
-        const uint s = t & 7u;
-        const uint u0 = wf[3u * g + 0u];
-        const uint u1 = wf[3u * g + 1u];
-        const uint u2 = wf[3u * g + 2u];
-        if (s == 0u) return u0 & 0x07070707u;
-        if (s == 1u) return (u0 >> 3u) & 0x07070707u;
-        if (s == 2u) return u1 & 0x07070707u;
-        if (s == 3u) return (u1 >> 3u) & 0x07070707u;
-        if (s == 4u) return u2 & 0x07070707u;
-        if (s == 5u) return (u2 >> 3u) & 0x07070707u;
-        if (s == 6u) return ((u0 >> 6u) & 0x03030303u) | ((u1 >> 4u) & 0x04040404u);
-        return ((u1 >> 7u) & 0x01010101u) | ((u2 >> 5u) & 0x06060606u);
-    } else if constexpr (F_BITS == 4u) {
-        const uint u = wf[t >> 1u];
-        return ((t & 1u) != 0u) ? ((u >> 4u) & 0x0F0F0F0Fu) : (u & 0x0F0F0F0Fu);
-    }
-    return 0u;
-}
 
 #endif // SIOQ_METAL_COMMON_H

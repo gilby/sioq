@@ -23,14 +23,8 @@
 //     wrap (zero serial dependency across all 64 weights!).
 //   - For open_seg (OPEN_CHAIN): sequential shift register seeded from open_seeds[].
 inline half2 sioq_codebook_decode_half2(ushort st0, ushort st1, uint cb_mode) {
-    if (cb_mode == 3u) {
-        return sioq_pop7_to_half2(st0, st1);
-    }
-    if (cb_mode == 2u) {
-        return sioq_stq_subnormal4096_to_half2(st0, st1);
-    }
     if (cb_mode == 1u) {
-        return half2(sioq_weyl16_to_half(st0), sioq_weyl16_to_half(st1));
+        return sioq_pop25_to_half2(st0, st1);
     }
     return sioq_hash16_to_half2(st0, st1);
 }
@@ -147,9 +141,8 @@ kernel void sioq_lane_gemm_tmpl(
         ? (ulong(tgid.x * 4u + sgi) * ulong(params.slice_bytes >> 2u))
         : (ulong(n_tile) * ulong(total_g128) * ulong(GROUP_WORDS));
     const bool state12 = (params.flags & SIOQ_FLAG_STATE12) != 0u;
-    const uint cb_mode = ((params.flags & SIOQ_FLAG_SUBNORMAL_4096) != 0u) ? 2u
-                       : (((params.flags & SIOQ_FLAG_CB_TFQ5_WEYL16) != 0u) ? 1u : 0u);
-    const float sub_scale = (cb_mode == 2u) ? 4096.0f : 1.0f;
+    const uint cb_mode = ((params.flags & SIOQ_FLAG_CB_POP25) != 0u) ? 1u : 0u;
+    const float sub_scale = 1.0f;
 
     if (g_start < g_end) {
         // Software-pipelined prefetch of initial super-group (pipelined across both g and iters)
@@ -354,9 +347,8 @@ inline void sioq_lane_paired_gate_up_impl(
         ? (ulong(tgid.x * 4u + sgi) * ulong(params.slice_bytes >> 2u))
         : (ulong(n_tile) * ulong(total_g128) * ulong(GROUP_WORDS));
     const bool state12 = (params.flags & SIOQ_FLAG_STATE12) != 0u;
-    const uint cb_mode = ((params.flags & SIOQ_FLAG_SUBNORMAL_4096) != 0u) ? 2u
-                       : (((params.flags & SIOQ_FLAG_CB_TFQ5_WEYL16) != 0u) ? 1u : 0u);
-    const float sub_scale = (cb_mode == 2u) ? 4096.0f : 1.0f;
+    const uint cb_mode = ((params.flags & SIOQ_FLAG_CB_POP25) != 0u) ? 1u : 0u;
+    const float sub_scale = 1.0f;
 
     for (uint it = 0u; it < iters; ++it) {
         for (uint g = g_start; g < g_end; ++g) {
@@ -563,9 +555,8 @@ inline void sioq_lane_moe_m16_indirect_impl(
     const ulong expert_word_base = ulong(job.expert_id) * ulong(params.stride_expert >> 2u);
     const ulong tile_word_base   = expert_word_base + ulong(n_tile) * ulong(total_g128) * ulong(GROUP_WORDS);
     const ulong expert_scale_base = ulong(job.expert_id) * ulong(max(1u, (params.N + 127u) >> 7u)) * ulong(total_g128);
-    const uint cb_mode = ((params.flags & SIOQ_FLAG_SUBNORMAL_4096) != 0u) ? 2u
-                       : (((params.flags & SIOQ_FLAG_CB_TFQ5_WEYL16) != 0u) ? 1u : 0u);
-    const float sub_scale = (cb_mode == 2u) ? 4096.0f : 1.0f;
+    const uint cb_mode = ((params.flags & SIOQ_FLAG_CB_POP25) != 0u) ? 1u : 0u;
+    const float sub_scale = 1.0f;
 
     for (uint mt = 0u; mt < job.m_tiles; ++mt) {
         const uint tok_base = mt << 4u;
@@ -715,7 +706,7 @@ kernel void sioq_probe_cb_layout(
 }
 
 // ============================================================================
-// 5. SIOQ v6.1 Fused sv * FWHT-128 Epilogue Lane Kernel (TFQ5-style)
+// 5. SIOQ Fused sv * FWHT-128 Epilogue Lane Kernel
 //    - Grid: (N / 128, ceil(R / R_tile), 1), Threads/TG: (128, 1, 1)
 //    - 4 simdgroups each own 32 consecutive output cols of one 128-col block
 //      and run the full K-loop 100% in register-operand `cb` (0 TG barriers!).
@@ -771,9 +762,8 @@ kernel void sioq_lane_gemm_sv_tmpl(
     constexpr uint GROUP_WORDS = 32u * RATE_Q4;
     const bool state12    = (params.flags & SIOQ_FLAG_STATE12) != 0u;
     const bool apply_sv   = (params.flags & SIOQ_FLAG_FUSED_SV_FWHT) != 0u;
-    const uint cb_mode    = ((params.flags & SIOQ_FLAG_SUBNORMAL_4096) != 0u) ? 2u
-                          : (((params.flags & SIOQ_FLAG_CB_TFQ5_WEYL16) != 0u) ? 1u : 0u);
-    const float sub_scale = (cb_mode == 2u) ? 4096.0f : 1.0f;
+    const uint cb_mode    = ((params.flags & SIOQ_FLAG_CB_POP25) != 0u) ? 1u : 0u;
+    const float sub_scale = 1.0f;
 
     tensor<device half, SioqDE2, tensor_inline> a_ten(
         (metal::__tensor_detail::__tensor_data_handle_t<device half>)A,
@@ -890,147 +880,3 @@ SIOQ_INSTANTIATE_LANE_SV(ring128_400, 16u, false)
 SIOQ_INSTANTIATE_LANE_SV(open_250,    10u, true)
 SIOQ_INSTANTIATE_LANE_SV(open_300,    12u, true)
 SIOQ_INSTANTIATE_LANE_SV(open_400,    16u, true)
-
-// ============================================================================
-// 5. SIOQ v6.2 STQ PAIR1 NAX GEMM with Post-MMA * 4096.0f Epilogue Fold &
-//    Branchless uint3 Funnel Readers (N4 / ddalcu/mlx-serve#1369)
-//    Supports all 21 PAIR1 rates (RATE_N in 24..64 bits per 16-weight pair block,
-//    i.e. 1.50..4.00 bpw) with zero per-pair * half2(4096.0h) in the MMA loop.
-// ============================================================================
-template <uint RATE_N>
-kernel void sioq_lane_stq_pair1_gemm_tmpl(
-    device const half*       A          [[buffer(0)]],
-    device const uint*       W_pair1    [[buffer(1)]],
-    device const half*       tile_scale [[buffer(2)]],
-    device float*            C_out      [[buffer(3)]],
-    constant SioqGemmParams& params     [[buffer(4)]],
-    uint3                    tgid       [[threadgroup_position_in_grid]],
-    uint                     sgi        [[simdgroup_index_in_threadgroup]],
-    uint                     lane       [[thread_index_in_simdgroup]])
-{
-    threadgroup float tg_partials[4][16 * 32];
-
-    constexpr auto shape = matmul2d_descriptor(
-        16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply);
-    matmul2d<shape, execution_simdgroup> op;
-
-    const uint n_tile     = tgid.x;
-    const uint n_base     = n_tile << 5u;
-    const uint r_tile     = SIOQ_TM << 4u;
-    const uint row_base   = params.row_offset + tgid.y * r_tile;
-    const uint total_g128 = params.K >> 7u;
-    const uint g_start    = (total_g128 * sgi) >> 2u;
-    const uint g_end      = (total_g128 * (sgi + 1u)) >> 2u;
-
-    tensor<device half, SioqDE2, tensor_inline> a_ten(
-        (metal::__tensor_detail::__tensor_data_handle_t<device half>)A,
-        SioqDE2(int32_t(params.K), int32_t(params.M)));
-    auto a0 = a_ten.slice(0, 0);
-
-    auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
-    auto P  = op.template get_destination_cooperative_tensor<
-                  metal::remove_addrspace_t<decltype(a0)>,
-                  metal::remove_addrspace_t<decltype(cb)>,
-                  float>();
-    const uint pc = P.get_capacity();
-    thread half2* b2 = (thread half2*)&cb[0];
-
-    float C[4][16];
-    #pragma unroll
-    for (uint m = 0u; m < 4u; ++m) {
-        #pragma unroll
-        for (uint j = 0u; j < 16u; ++j) C[m][j] = 0.0f;
-    }
-
-    // Each 32-lane x 128-col super-group stores 8 blocks of RATE_N bits per lane in
-    // coalesced 32-lane stripes (RATE_Q4 = RATE_N / 4 words per lane = 2 * words_per_half).
-    // For each 16-weight block, RATE_N <= 64 bits + 16-bit state window <= 80 bits fits
-    // cleanly inside a 96-bit uint3 register funnel with zero wraparound.
-    // NOTE: Requires MTLMathModeSafe (no FP16 subnormal FTZ) when compiling pipelines.
-    constexpr uint RATE_Q4        = RATE_N >> 2u;
-    constexpr uint words_per_half = (4u * RATE_N + 31u) >> 5u;
-    static_assert(words_per_half * 2u == RATE_Q4, "PAIR1 RATE_N must be a multiple of 8");
-    constexpr uint GROUP_WORDS    = 32u * RATE_Q4;
-    constexpr uint TOTAL_BITS     = 32u * RATE_Q4;
-    const ulong w_tile_word_base  = ulong(n_tile) * ulong(total_g128) * ulong(GROUP_WORDS);
-
-    for (uint g = g_start; g < g_end; ++g) {
-        uint wd[RATE_Q4 + 2u];
-        sioq_load_stripe_32x128<RATE_Q4>(
-            W_pair1 + w_tile_word_base + ulong(g) * ulong(GROUP_WORDS), lane, wd);
-        wd[RATE_Q4]      = wd[0]; // Closed circular ring seam wrap
-        wd[RATE_Q4 + 1u] = wd[1];
-
-        const float sc = float(tile_scale[(n_base >> 7u) * total_g128 + g]) * 4096.0f;
-        #pragma unroll
-        for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
-            #pragma unroll
-            for (uint blk = 0u; blk < 4u; ++blk) {
-                const uint blk16   = (half_idx << 2u) + blk;
-                const uint rev_lo  = TOTAL_BITS - (blk16 + 1u) * RATE_N;
-                const uint base_wi = rev_lo >> 5u;
-                const uint base_bi = base_wi << 5u;
-                const uint3 w3 = uint3(wd[base_wi], wd[base_wi + 1u], wd[base_wi + 2u]);
-                #pragma unroll
-                for (uint p = 0u; p < 8u; ++p) {
-                    const uint step0 = (blk16 << 4u) + (p << 1u);
-                    const uint bo0   = sioq_rate_rev_bit_offset<RATE_Q4>(step0) - base_bi;
-                    const uint bo1   = sioq_rate_rev_bit_offset<RATE_Q4>(step0 + 1u) - base_bi;
-                    const ushort s0  = sioq_funnel_read_u16_u3(w3, bo0);
-                    const ushort s1  = sioq_funnel_read_u16_u3(w3, bo1);
-                    b2[(blk << 3u) + p] = sioq_stq_subnormal4096_to_half2(s0, s1);
-                }
-            }
-            const int k_col = int((g << 7u) + (half_idx << 6u));
-            #pragma unroll
-            for (uint m = 0u; m < 4u; ++m) {
-                if (m < SIOQ_TM) {
-                    auto x = a_ten.slice(k_col, int(row_base + (m << 4u)));
-                    op.run(x, cb, P);
-                    #pragma unroll
-                    for (uint j = 0u; j < pc; ++j) {
-                        C[m][j] = fma(sc, P[j], C[m][j]);
-                    }
-                }
-            }
-        }
-    }
-
-    #pragma unroll
-    for (uint m = 0u; m < 4u; ++m) {
-        if (m >= SIOQ_TM) break;
-        #pragma unroll
-        for (uint j = 0u; j < pc; ++j) {
-            const auto idx = P.get_multidimensional_index(j);
-            tg_partials[sgi][uint(idx[1]) * 32u + uint(idx[0])] = C[m][j];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sgi == 0u) {
-            #pragma unroll
-            for (uint r = 0u; r < 16u; ++r) {
-                const uint gr = row_base + (m << 4u) + r;
-                const uint gc = n_base + lane;
-                if (gr < params.M && gc < params.N) {
-                    const uint o = r * 32u + lane;
-                    const float sum = ((tg_partials[0][o] + tg_partials[1][o])
-                                     + tg_partials[2][o]) + tg_partials[3][o];
-                    C_out[ulong(gr) * ulong(params.N) + ulong(gc)] = sum;
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-}
-
-#define SIOQ_INSTANTIATE_STQ_PAIR1(NAME, RN)                                    \
-    template [[host_name("sioq_lane_stq_pair1_" #NAME)]]                        \
-    kernel void sioq_lane_stq_pair1_gemm_tmpl<RN>(                              \
-        device const half*, device const uint*, device const half*,             \
-        device float*, constant SioqGemmParams&, uint3, uint, uint);
-
-SIOQ_INSTANTIATE_STQ_PAIR1(n24, 24u)
-SIOQ_INSTANTIATE_STQ_PAIR1(n32, 32u)
-SIOQ_INSTANTIATE_STQ_PAIR1(n40, 40u)
-SIOQ_INSTANTIATE_STQ_PAIR1(n48, 48u)
-SIOQ_INSTANTIATE_STQ_PAIR1(n56, 56u)
-SIOQ_INSTANTIATE_STQ_PAIR1(n64, 64u)

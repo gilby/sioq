@@ -15,7 +15,6 @@
 _Static_assert(sizeof(sioq_file_header_t) == 256u, "sioq_file_header_t must be 256 bytes");
 _Static_assert(sizeof(sioq_tensor_desc_t) == 256u, "sioq_tensor_desc_t must be 256 bytes");
 _Static_assert(sizeof(sioq_expert_tier_entry_t) == 32u, "sioq_expert_tier_entry_t must be 32 bytes");
-_Static_assert(sizeof(sioq_rowblk_rate_entry_t) == 16u, "sioq_rowblk_rate_entry_t must be 16 bytes");
 _Static_assert(sizeof(sioq_kv_profile_t) == 16u, "sioq_kv_profile_t must be 16 bytes");
 _Static_assert(sizeof(sioq_ple_table_header_t) == 64u, "sioq_ple_table_header_t must be 64 bytes");
 _Static_assert(sizeof(sioq_scale_overlay_header_t) == 128u, "sioq_scale_overlay_header_t must be 128 bytes");
@@ -237,7 +236,7 @@ size_t sioq_ring128_group_bytes(sioq_rate_q4_t rate_q4) {
  * ========================================================================= */
 
 static bool is_valid_profile(uint32_t p) {
-    return p <= (uint32_t)SIOQ_PROFILE_C_MAX_TPS;
+    return p <= (uint32_t)SIOQ_PROFILE_P1_MIXED_V6;
 }
 
 static bool is_valid_layout_abi(uint32_t abi) {
@@ -622,22 +621,17 @@ sioq_status_t sioq_writer_add_tensor(sioq_writer_t *w,
         return SIOQ_ERR_INVALID_ARG;
     }
 
-    /* Reject unknown/reserved tiers, codebooks, and deprecated v0.8 scale modes on v0.9 write */
-    if (desc_template->tier > SIOQ_TIER_MAX) {
+    /* Fail closed on unassigned/removed tiers, codebooks, and scale modes */
+    if (!sioq_tier_supported_by_version(desc_template->tier, w->version_major)) {
         return SIOQ_ERR_UNSUPPORTED;
     }
-    if (desc_template->codebook >= (uint32_t)SIOQ_CB_RESERVED_9) {
+    if (!sioq_codebook_is_valid(desc_template->codebook)) {
         return SIOQ_ERR_UNSUPPORTED;
     }
-    if (w->version_major >= SIOQ_VERSION_MAJOR_V9 &&
-        desc_template->scale_mode == (uint32_t)SIOQ_SCALE_G128_LOG4_SUB16) {
+    if (!sioq_scale_mode_is_valid(desc_template->scale_mode)) {
         return SIOQ_ERR_UNSUPPORTED;
     }
-    if (desc_template->scale_mode > SIOQ_SCALE_MAX) {
-        return SIOQ_ERR_UNSUPPORTED;
-    }
-    if ((desc_template->tier == (uint32_t)SIOQ_TIER_UNIFORM4_INT8_P3 ||
-         desc_template->tier == (uint32_t)SIOQ_TIER_HI8 ||
+    if ((desc_template->tier == (uint32_t)SIOQ_TIER_HI8 ||
          desc_template->tier == (uint32_t)SIOQ_TIER_HI6 ||
          desc_template->tier == (uint32_t)SIOQ_TIER_HI4) &&
         desc_template->cols > SIOQ_INT8_K_MAX) {
@@ -1092,7 +1086,7 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
             sioq_reader_close(r);
             return SIOQ_ERR_UNSUPPORTED;
         }
-        if (d.codebook >= (uint32_t)SIOQ_CB_RESERVED_9) {
+        if (!sioq_codebook_is_valid(d.codebook) || !sioq_scale_mode_is_valid(d.scale_mode)) {
             sioq_reader_close(r);
             return SIOQ_ERR_UNSUPPORTED;
         }
@@ -1105,10 +1099,6 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
         if (d.shard_index >= r->shard_count) {
             sioq_reader_close(r);
             return SIOQ_ERR_INVALID_ARG;
-        }
-        if (d.tier == (uint32_t)SIOQ_TIER_UNIFORM4_INT8_P3 && d.cols > SIOQ_INT8_K_MAX) {
-            sioq_reader_close(r);
-            return SIOQ_ERR_OVERFLOW;
         }
         /* SIOQ v6.2: validate zero-copy FP4Head (E2M1 + f16-g32 + optional err_l2) */
         if (d.tier == (uint32_t)SIOQ_TIER_FP4_HEAD) {
@@ -1124,20 +1114,10 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
                 return SIOQ_ERR_INVALID_ARG;
             }
         }
-        /* SIOQ v6.2: validate zero-copy A8 prefill companion (W_i8 + scales) */
-        if (d.tier == (uint32_t)SIOQ_TIER_A8_PREFILL) {
+        /* SIOQ v6.2 / v0.9.0: validate zero-copy HI8 / A8 prefill (W_i8 + scales) */
+        if (d.tier == (uint32_t)SIOQ_TIER_HI8) {
             if (d.rows == 0u || d.cols == 0u || (d.cols & 31u) != 0u ||
                 d.data_bytes < (uint64_t)d.rows * (uint64_t)d.cols || d.scale_bytes == 0ULL) {
-                sioq_reader_close(r);
-                return SIOQ_ERR_INVALID_ARG;
-            }
-        }
-        /* SIOQ v6.3: validate direct-INT8 trellis matrix (16x16 tiles, t2..t6) */
-        if (d.tier == (uint32_t)SIOQ_TIER_TRELLIS_SYAV_INT8) {
-            static const uint32_t tile_w[8] = {0u, 16u, 20u, 24u, 28u, 32u, 40u, 48u};
-            const uint8_t cid = d.reserved[3];
-            if (d.rows == 0u || d.cols == 0u || (d.rows & 15u) != 0u || (d.cols & 15u) != 0u ||
-                cid == 0u || cid > 7u || d.reserved[1] > 12u || d.reserved[2] > 7u) {
                 sioq_reader_close(r);
                 return SIOQ_ERR_INVALID_ARG;
             }
@@ -1145,42 +1125,9 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
                 sioq_reader_close(r);
                 return SIOQ_ERR_OVERFLOW;
             }
-            const uint32_t rot_in = 1u << d.reserved[1];
-            const uint32_t rot_out = 1u << d.reserved[2];
-            if ((d.cols % rot_in) != 0u || (d.rows % rot_out) != 0u) {
-                sioq_reader_close(r);
-                return SIOQ_ERR_INVALID_ARG;
-            }
-            const uint64_t need_bytes = (uint64_t)(d.rows >> 4u) * (uint64_t)(d.cols >> 4u) *
-                                        (uint64_t)tile_w[cid] * 4ULL;
-            const uint64_t need_scales = (uint64_t)d.rows * 2ULL;
-            if (d.data_bytes < need_bytes || d.scale_bytes < need_scales) {
-                sioq_reader_close(r);
-                return SIOQ_ERR_INVALID_ARG;
-            }
-        }
-        /* SIOQ v6.3: validate row-wise trellis lookup table (packedrow, d % 32 == 0) */
-        if (d.tier == (uint32_t)SIOQ_TIER_TRELLIS_ROW_TABLE) {
-            static const uint32_t tile_w[8] = {0u, 16u, 20u, 24u, 28u, 32u, 40u, 48u};
-            static const uint32_t ks_tbl[8] = {0u, 8u, 10u, 12u, 14u, 16u, 20u, 24u};
-            const uint8_t cid = d.reserved[3];
-            if (d.rows == 0u || d.cols == 0u || (d.cols & 31u) != 0u || cid == 0u || cid > 7u) {
-                sioq_reader_close(r);
-                return SIOQ_ERR_INVALID_ARG;
-            }
-            const uint32_t nfull = d.cols / 256u;
-            const uint32_t rem = d.cols % 256u;
-            const uint32_t tail_w = rem ? (((rem / 4u) * ks_tbl[cid] + 31u) / 32u) : 0u;
-            const uint64_t row_words = (uint64_t)nfull * (uint64_t)tile_w[cid] + (uint64_t)tail_w;
-            const uint64_t need_bytes = (uint64_t)d.rows * row_words * 4ULL;
-            const uint64_t need_scales = (uint64_t)d.rows * 2ULL;
-            if (d.data_bytes < need_bytes || d.scale_bytes < need_scales) {
-                sioq_reader_close(r);
-                return SIOQ_ERR_INVALID_ARG;
-            }
         }
         /* SIOQ v0.7.0: validate OCP 6-bit FP6 E2M3 + per-32 UE8M0 scales (6.25 bpw) */
-        if (d.tier == (uint32_t)SIOQ_TIER_NATIVE_FP6_E2M3) {
+        if (d.tier == (uint32_t)SIOQ_TIER_FP6_E2M3) {
             if (d.rows == 0u || d.cols == 0u || (d.cols & 31u) != 0u) {
                 sioq_reader_close(r);
                 return SIOQ_ERR_INVALID_ARG;
@@ -1223,9 +1170,9 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
             }
         }
         /* SIOQ v0.8.0: validate HINT6_G128 (4+2 split-plane u6 -> signed int8, fixed ACT_INT8_ROT) */
-        if (d.tier == (uint32_t)SIOQ_TIER_HINT6_G128) {
+        if (d.tier == (uint32_t)SIOQ_TIER_HI6) {
             if (d.rows == 0u || d.cols == 0u || (d.cols & 127u) != 0u ||
-                d.act_mode != (uint32_t)SIOQ_ACT_INT8_ROT) {
+                d.act_mode != (uint32_t)SIOQ_ACT_I8_ROT) {
                 sioq_reader_close(r);
                 return SIOQ_ERR_INVALID_ARG;
             }
@@ -1235,9 +1182,9 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
             }
             const uint64_t need_codes = (uint64_t)d.rows * (uint64_t)(d.cols >> 2u) * 3ULL;
             uint64_t need_scales = 0ULL;
-            if (d.scale_mode == (uint32_t)SIOQ_SCALE_ROW_FP16_HINT) {
+            if (d.scale_mode == (uint32_t)SIOQ_SCALE_HI_ROW_F16) {
                 need_scales = (uint64_t)d.rows * 2ULL;
-            } else if (d.scale_mode == (uint32_t)SIOQ_SCALE_G128_FP16_HINT) {
+            } else if (d.scale_mode == (uint32_t)SIOQ_SCALE_HI_G128_F16) {
                 need_scales = (uint64_t)d.rows * (uint64_t)(d.cols >> 7u) * 2ULL;
             } else {
                 sioq_reader_close(r);
@@ -1262,7 +1209,6 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
             }
             if (d.scale_mode != (uint32_t)SIOQ_SCALE_HI4_G128_U4 &&
                 d.scale_mode != (uint32_t)SIOQ_SCALE_HI4_ROW_U4 &&
-                d.scale_mode != (uint32_t)SIOQ_SCALE_G128_LOG4_SUB16 &&
                 d.scale_mode != (uint32_t)SIOQ_SCALE_HI_ROW_F16) {
                 sioq_reader_close(r);
                 return SIOQ_ERR_INVALID_ARG;
@@ -1339,7 +1285,8 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
                 sioq_expert_tier_entry_t ent;
                 memcpy(&ent, &entries[e], sizeof(ent));
                 if (!sioq_tier_supported_by_version((uint32_t)ent.sub_tier, eff_max_major) ||
-                    (hdr0.version_major <= SIOQ_VERSION_MAJOR_V7 && (uint32_t)ent.sub_tier > SIOQ_TIER_MAX_V7)) {
+                    (hdr0.version_major <= SIOQ_VERSION_MAJOR_V7 && (uint32_t)ent.sub_tier > SIOQ_TIER_MAX_V7) ||
+                    !sioq_codebook_is_valid((uint32_t)ent.codebook)) {
                     sioq_reader_close(r);
                     return SIOQ_ERR_UNSUPPORTED;
                 }
@@ -1352,41 +1299,6 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
                     sioq_reader_close(r);
                     return SIOQ_ERR_INVALID_ARG;
                 }
-            }
-        }
-        /* SIOQ v6.1: validate per-128-row-block mixed rate table in aux (TFQ5-style) */
-        if (d.tier == (uint32_t)SIOQ_TIER_MIXED_ROWBLK_BANK) {
-            if (d.rows == 0u || (d.rows & 127u) != 0u ||
-                d.cols == 0u || (d.cols & 127u) != 0u) {
-                sioq_reader_close(r);
-                return SIOQ_ERR_INVALID_ARG;
-            }
-            const uint32_t n_rowblks = d.rows >> 7u;
-            const uint32_t g128 = d.cols >> 7u;
-            const uint64_t need_aux = (uint64_t)n_rowblks * (uint64_t)sizeof(sioq_rowblk_rate_entry_t);
-            if (d.aux_bytes < need_aux) {
-                sioq_reader_close(r);
-                return SIOQ_ERR_INVALID_ARG;
-            }
-            const sioq_rowblk_rate_entry_t *rb_entries =
-                (const sioq_rowblk_rate_entry_t *)((const uint8_t *)r->shards[d.shard_index].base + d.aux_offset);
-            uint64_t prev_end = 0ULL;
-            for (uint32_t b = 0u; b < n_rowblks; b++) {
-                sioq_rowblk_rate_entry_t ent;
-                memcpy(&ent, &rb_entries[b], sizeof(ent));
-                const size_t grp_b = sioq_ring128_group_bytes((sioq_rate_q4_t)ent.rate_q4);
-                /* 128 rows = 4 x 32-row tiles */
-                const uint64_t blk_bytes = 4ULL * (uint64_t)g128 * (uint64_t)grp_b;
-                if (ent.rowblk_id != b ||
-                    grp_b == 0u ||
-                    (ent.data_rel_off & (SIOQ_STRIPE_ALIGN - 1ULL)) != 0ULL ||
-                    ent.data_rel_off < prev_end ||
-                    ent.data_rel_off > d.data_bytes ||
-                    blk_bytes > d.data_bytes - ent.data_rel_off) {
-                    sioq_reader_close(r);
-                    return SIOQ_ERR_INVALID_ARG;
-                }
-                prev_end = ent.data_rel_off + blk_bytes;
             }
         }
     }
@@ -1647,16 +1559,6 @@ static sioq_status_t fp8_rescale_buffer(uint32_t scale_mode, const uint8_t *src,
         return SIOQ_OK;
     }
     const float factor = mul_by_two ? 2.0f : 0.5f;
-    if (scale_mode == (uint32_t)SIOQ_SCALE_ROW_FP32) {
-        if ((len & 3u) != 0u) return SIOQ_ERR_INVALID_ARG;
-        for (size_t i = 0u; i < len; i += 4u) {
-            float v;
-            memcpy(&v, src + i, 4u);
-            v *= factor;
-            memcpy(dst + i, &v, 4u);
-        }
-        return SIOQ_OK;
-    }
     /* Default FP16 scale arrays (TILE128_FP16, G32_FP16_*, HI_*_F16, etc.) */
     if ((len & 1u) != 0u) return SIOQ_ERR_INVALID_ARG;
     for (size_t i = 0u; i < len; i += 2u) {

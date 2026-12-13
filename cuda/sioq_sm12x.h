@@ -78,22 +78,7 @@ cudaError_t sioq_sm12x_e2m3_decode(
     uint32_t       K,
     cudaStream_t   stream);
 
-/* 4. Direct-INT8 SyAv t3 (3.0 bpw, 16x16 tiles, 24 u32/tile) using __dp4a / mma.sync
- *    0-ULP exact vs sioq_u8_trellis_gemm_a8_ref(SIOQ_U8_CODE_T3, ...). */
-cudaError_t sioq_sm12x_syav_int8(
-    const int8_t   *A_i8,
-    const float    *act_row_scales,
-    const int32_t  *act_row_sums,
-    const uint32_t *W_tiles,
-    const uint16_t *w_row_scales_f16,
-    float           unit,
-    float          *Out,
-    uint32_t        M,
-    uint32_t        N,
-    uint32_t        K,
-    cudaStream_t    stream);
-
-/* 5. Fused GPU FWHT-128 + per-row INT8 quantization (for SyAv rotated activations)
+/* 4. Fused GPU FWHT-128 + per-row INT8 quantization (for rotated INT8 activations)
  *    X_in: [M, K] float (K % 128 == 0), signs_in: [K] float (+1/-1)
  *    Out: A_i8 [M, K], act_row_scales [M], act_row_sums [M]. */
 cudaError_t sioq_sm12x_fwht128_quant_i8(

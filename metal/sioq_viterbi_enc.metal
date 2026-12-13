@@ -20,38 +20,14 @@
 #include "sioq_common.h"
 
 // ============================================================================
-// Procedural Codebook Helper (EXL3_HASH16 & EXLR8_E4M3_HASH16)
+// Procedural Codebook Helper (POP25 & EXL3_HASH16)
 // ============================================================================
-
-inline half sioq_round_to_e4m3_half(half h) {
-    float v = float(h);
-    float av = fabs(v);
-    if (av == 0.0f) return half(0.0h);
-    if (av > 448.0f) return half(copysign(448.0f, v));
-    int exp_v = 0;
-    float mant = frexp(av, exp_v);
-    int e = exp_v - 1;
-    if (e < -6) {
-        float q = round(av * 512.0f) * (1.0f / 512.0f);
-        return half(copysign(q, v));
-    }
-    float m = mant * 2.0f;
-    float mq = round((m - 1.0f) * 8.0f) * 0.125f + 1.0f;
-    return half(copysign(ldexp(mq, e), v));
-}
 
 inline half sioq_eval_codebook_12b(uint s12, uint codebook) {
     if (codebook == 8u) {
         return sioq_pop25_to_half(ushort(s12 << 4u));
     }
-    if (codebook == 7u) {
-        return sioq_pop7_to_half(ushort(s12 << 4u));
-    }
-    half h = sioq_hash16_to_half(ushort(s12 << 4u));
-    if (codebook == 1u) {
-        h = sioq_round_to_e4m3_half(h);
-    }
-    return h;
+    return sioq_hash16_to_half(ushort(s12 << 4u));
 }
 
 // ============================================================================
@@ -194,7 +170,7 @@ struct SioqViterbiEncParams {
     uint num_vecs;      // Number of 128-weight vectors to encode
     uint rate_q4;       // Quarter-step rate in {8,9,10,11,12,13,14,16}
     uint open_chain;    // 0 = 2-pass exact closed ring128; 1 = 1-pass open_seg
-    uint codebook;      // 0 = SIOQ_CB_EXL3_HASH16; 1 = SIOQ_CB_EXLR8_E4M3_HASH16
+    uint codebook;      // 0 = SIOQ_CB_EXL3_HASH16; 8 = SIOQ_CB_POP25
 };
 
 inline void sioq_viterbi_rate_pat(uint rate_q4, thread uint pat[4]) {

@@ -18,11 +18,10 @@ extern "C" {
  *   2.00 {2,2,2,2}  2.25 {2,2,2,3}  2.50 {2,3,2,3}  2.75 {2,3,3,3}
  *   3.00 {3,3,3,3}  3.25 {3,3,3,4}  3.50 {3,4,3,4}  4.00 {4,4,4,4}
  *
- * Two encoding topologies:
- *   1. Closed 128-weight circular rings (ring128): 0-byte seed overhead,
- *      tail-biting Viterbi (1 rotated open pass + pinned closure passes).
- *   2. 1-pass per-split-K-segment unterminated open chains (open_seg):
- *      +2-byte seed per (N, K/TF_SK) segment, 4x faster encoding, full open SNR.
+ * Wire format uses closed 128-weight circular rings (SIOQ_TIER_TRELLIS_I8):
+ *   0-byte seed overhead via tail-biting Viterbi (1 rotated open pass + pinned
+ *   closure passes). `open_chain = true` is retained strictly for internal
+ *   scale-search probing and diagnostic encoder benchmarks (not a wire tier).
  *
  * Both 12-bit (fast, 4096 states) and 16-bit (full SNR, 65536 states) supported.
  * ========================================================================= */
@@ -30,7 +29,7 @@ extern "C" {
 typedef struct {
     sioq_rate_q4_t  rate_q4;       /* SIOQ_RATE_200 .. SIOQ_RATE_400 */
     uint16_t        state_bits;    /* 12 or 16 */
-    sioq_codebook_t codebook;      /* SIOQ_CB_EXL3_HASH16 or EXLR8 */
+    sioq_codebook_t codebook;      /* SIOQ_CB_EXL3_HASH16 or SIOQ_CB_POP25 */
     bool            open_chain;    /* false = closed ring128; true = 1-pass open chain */
     uint32_t        max_closures;  /* max pinned closure iterations for ring128 (default 3) */
     float           scale_override;/* 0.0f = auto-tune optimal scale via RMS/grid search */

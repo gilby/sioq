@@ -6,6 +6,7 @@ import argparse
 import ipaddress
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 SKIP_DIRS = {".git", "build", "__pycache__", ".zig-cache", "zig-out"}
@@ -69,20 +70,46 @@ def scan_file(root: Path, path: Path) -> list[tuple[str, str]]:
     return findings
 
 
+def load_git_ignored(root: Path, rel_paths: list[str]) -> set[str]:
+    """Return paths ignored by git (excluding tracked files)."""
+    if not (root / ".git").exists() or not rel_paths:
+        return set()
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "check-ignore", "--stdin", "-z"],
+            input=("\0".join(rel_paths) + "\0").encode("utf-8"),
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        return set()
+    if proc.returncode not in (0, 1):
+        return set()
+    return {p for p in proc.stdout.decode("utf-8", errors="replace").split("\0") if p}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=str(Path(__file__).resolve().parents[1]), help="Repository root")
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
 
-    findings: list[tuple[str, str]] = []
-    scanned = 0
+    candidates: list[Path] = []
     for path in sorted(root.rglob("*")):
         if any(part in SKIP_DIRS for part in path.relative_to(root).parts):
             continue
         if path.is_symlink() or not path.is_file():
             continue
         if path.resolve() == Path(__file__).resolve():
+            continue
+        candidates.append(path)
+
+    ignored = load_git_ignored(root, [p.relative_to(root).as_posix() for p in candidates])
+
+    findings: list[tuple[str, str]] = []
+    scanned = 0
+    for path in candidates:
+        if path.relative_to(root).as_posix() in ignored:
             continue
         scanned += 1
         findings.extend(scan_file(root, path))

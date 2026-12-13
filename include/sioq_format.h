@@ -22,7 +22,7 @@ extern "C" {
  *                               MSE-clipped HI4_G128_U4 & zero-drain HI4_ROW_U4)
  *                               + Native OCP microscaling (MXFP4, NVFP4, FP6_E2M3, FP8_E4M3)
  *     Family T (0.75-3.00 bpw): Direct-INT8 closed ring128 trellis (POP25 universal,
- *                               POP7 compat) for capacity/fit tiers
+ *                               EXL3_HASH16 compat) for capacity/fit tiers
  * - Strict Two-Layer Separation: canonical unswizzled distribution (SIOQ_ABI_CANONICAL=16)
  *   + single-pass lossless tile repack (sioq_repack_abi) preserving library-computed
  *   logical identity (sioq_compute_weights_sha256).
@@ -53,40 +53,37 @@ extern "C" {
 #define SIOQ_INT8_K_MAX         131008u               /* Exact int32 overflow safety guard */
 #define SIOQ_DEFAULT_SHARD_CAP  (16ULL << 30)         /* 16 GiB per shard buffer */
 
-/* Container header flags (sioq_file_header_t.flags) — NORMATIVE bit assignments */
+/* Container header flags (sioq_file_header_t.flags) — NORMATIVE bit assignments
+ * Unassigned bits (4, 10, 17, 18) are freed for future reuse. */
 #define SIOQ_HDR_FLAG_ZERO_ULP            (1u << 0)   /* 0-ULP contract enforced */
 #define SIOQ_HDR_FLAG_K64_ASC             (1u << 1)   /* K=64 ascending-K fp32 joins */
 #define SIOQ_HDR_FLAG_PER_EXPERT_TIER     (1u << 2)   /* Histogram-guided per-expert mixed banks */
 #define SIOQ_HDR_FLAG_PAIR_MAJOR          (1u << 3)   /* [OT/2][IT][2][n] pair-major tile layout */
-#define SIOQ_HDR_FLAG_SUBNORMAL_4096_FOLD (1u << 4)   /* Subnormal MMA * 4096.0f epilogue fold */
+/* bit 4: unassigned (available for future reuse) */
 #define SIOQ_HDR_FLAG_I8_HEAD             (1u << 5)   /* Symmetric INT8 certified LM head (SIOQ_TIER_I8_HEAD) */
 #define SIOQ_HDR_FLAG_DRAFT_FP4           (1u << 6)   /* Class-A target-exact MXFP4 speculative drafter weights */
 #define SIOQ_HDR_FLAG_WOA_MXFP8_EXACT     (1u << 7)   /* Exact round-trip FP8 projection weights */
 #define SIOQ_HDR_FLAG_EP_IN_TP            (1u << 8)   /* 128-aligned Col/Row/EP-in-TP sharding */
 #define SIOQ_HDR_FLAG_LAYER_MAJOR_HESSIAN (1u << 9)   /* Calibrated via layer-major Hessian/imatrix capture */
-#define SIOQ_HDR_FLAG_PER_ROWBLK_RATE     (1u << 10)  /* v0.6.1: per-128-row-block mixed rates */
+/* bit 10: unassigned (available for future reuse) */
 #define SIOQ_HDR_FLAG_FUSED_SV_FWHT       (1u << 11)  /* v0.6.1: fused sv * FWHT-128 prefill/decode epilogue */
 #define SIOQ_HDR_FLAG_HOT_COLD_SPLIT      (1u << 12)  /* v0.6.1: contiguous hot fast-tier experts before cold experts */
 #define SIOQ_HDR_FLAG_FP4_HEAD            (1u << 13)  /* v0.6.2: zero-copy E2M1 + f16-g32 + err_l2 LM head (SIOQ_TIER_FP4_HEAD) */
 #define SIOQ_HDR_FLAG_A8_PREFILL          (1u << 14)  /* v0.6.2: optional zero-copy W_i8 dense prefill companion */
 #define SIOQ_HDR_FLAG_INLINE_NON_EXPERT   (1u << 15)  /* v0.6.2: static non-expert weights stored page-aligned in .sioq */
 #define SIOQ_HDR_FLAG_L0_HOT_CLUSTERED    (1u << 16)  /* v0.6.2: lossless L0 fast-tier experts clustered hot-first (0-ULP) */
-#define SIOQ_HDR_FLAG_SYAV_INT8           (1u << 17)  /* v0.6.3: direct-INT8 SyAv / split-trellis Q2/Q3 (4x u8/step) */
-#define SIOQ_HDR_FLAG_PACKED_ROW_TABLE    (1u << 18)  /* v0.6.3: row-wise trellis lookup tables (SIOQ_TIER_TRELLIS_ROW_TABLE) */
-#define SIOQ_HDR_FLAG_WIDE_FWHT           (1u << 19)  /* v0.6.3: wide 2-sided Sylvester FWHT (rot_in<=4096, rot_out<=128) */
+/* bits 17..18: unassigned (available for future reuse) */
+#define SIOQ_HDR_FLAG_WIDE_FWHT           (1u << 19)  /* Wide 2-sided Sylvester FWHT (rot_in<=4096, rot_out<=128) */
 #define SIOQ_HDR_FLAG_WEIGHTS_SHA256      (1u << 20)  /* v0.6.3: provenance-independent weights_sha256 & drafter pairing */
 #define SIOQ_HDR_FLAG_HAS_KV_PROFILE      (1u << 21)  /* v0.8.0: header embeds 16-byte sioq_kv_profile_t at reserved[0..15] */
 #define SIOQ_HDR_FLAG_HAS_AUX_REQUIRED    (1u << 22)  /* v0.8.0: container carries >=1 required AUX_BLOB (reserved[10] bit0=1) */
 #define SIOQ_HDR_FLAG_HAS_AUX_OPTIONAL    (1u << 23)  /* v0.8.0: container carries >=1 optional AUX_BLOB (reserved[10] bit0=0) */
 #define SIOQ_HDR_FLAG_CANONICAL           (1u << 24)  /* v0.9.0: portable unswizzled canonical distribution container */
-/* Legacy v0.9-draft alias (does not allocate a new bit) */
-#define SIOQ_HDR_FLAG_PORTABLE_CANONICAL  SIOQ_HDR_FLAG_CANONICAL
 
 /* Per-tensor descriptor flags (sioq_tensor_desc_t.reserved[0]) */
 #define SIOQ_TFLAG_CLASS_B_A16_DECODE     (1u << 0)   /* v0.9.0: opt-in Class-B W4A16 decode / W4A8 prefill switching */
 #define SIOQ_TFLAG_MSE_CLIPPED            (1u << 1)   /* v0.9.0: super-scale chosen via MSE clipping */
 #define SIOQ_TFLAG_SHARED_MOE_SEED        (1u << 2)   /* v0.9.0: MoE experts share per-layer FWHT sign seed */
-#define SIOQ_TFLAG_ALLOW_A16_DECODE       SIOQ_TFLAG_CLASS_B_A16_DECODE
 
 /* Silicon-ABI header flags (sioq_file_header_t.abi_flags) */
 #define SIOQ_ABI_FLAG_CDNA3_FNUZ          (1u << 0)   /* v0.9.0: FP8 E4M3FN scrubbed (0x80->0x00) & re-biased for gfx942 E4M3FNUZ */
@@ -96,11 +93,12 @@ typedef enum {
     SIOQ_PROFILE_L0_LOSSLESS    = 0,
     SIOQ_PROFILE_P1_TRELLIS     = 1,
     SIOQ_PROFILE_P2_FAST_PROMPT = 2,
-    SIOQ_PROFILE_P3_INT8_EXACT  = 3,
-    SIOQ_PROFILE_P1_MIXED_V6    = 4,   /* Histogram-guided 3/4-tier mixed 256 GiB profile */
-    SIOQ_PROFILE_C_MAX_TPS      = 5    /* Opt-in Class-C STQ-4b/DEC_FP4 trunk + MOE_PRUNE */
+    SIOQ_PROFILE_P3_INT8_EXACT  = 3,   /* Family H direct-INT8 (HI8/HI6/HI4) */
+    SIOQ_PROFILE_P1_MIXED_V6    = 4    /* Histogram-guided mixed-tier MoE profile */
 } sioq_profile_t;
 
+/* Active tensor tiers (numeric wire IDs kept stable; unassigned slots
+ * 7, 8, 10, 11, 15, 18, 19 are rejected fail-closed and available for future reuse). */
 typedef enum {
     SIOQ_TIER_NATIVE_BF16       = 0,
     SIOQ_TIER_NATIVE_FP16       = 1,
@@ -108,37 +106,24 @@ typedef enum {
     SIOQ_TIER_FP8_E4M3          = 3,   /* Native OCP FP8 E4M3 (8.25 bpw) */
     SIOQ_TIER_MXFP4             = 4,   /* Native OCP MXFP4 K=32 E2M1 + UE8M0 (4.25 bpw) */
     SIOQ_TIER_NVFP4             = 5,   /* Native NVFP4 K=16 E2M1 + E4M3 + FP32 global scale (4.50 bpw) */
-    SIOQ_TIER_TRELLIS_I8        = 6,   /* 32x128 closed circular ring trellis (0.75..5.00 bpw, POP25/POP7/EXL3) */
-    SIOQ_TIER_TRELLIS_OPEN_SEG  = 7,   /* 1-pass per-split-K-segment open chain (+2B seed) */
-    SIOQ_TIER_UNIFORM4_INT8_P3  = 8,   /* Uniform 4-bit 2-op SWAR INT8 (portable 0-ULP) */
+    SIOQ_TIER_TRELLIS_I8        = 6,   /* 32x128 closed circular ring trellis (0.75..5.00 bpw, POP25 / EXL3 compat) */
+    /* 7, 8: unassigned (available for future reuse) */
     SIOQ_TIER_ENGRAM_TANS_FP8   = 9,   /* 256B row-framed tANS FP8 + packed E8M0 scales */
-    SIOQ_TIER_TRELLIS_TFQ5_WEYL = 10,  /* TFQ5 Weyl Golden-Angle 16-bit trellis (1.5..5.0 bpw) */
-    SIOQ_TIER_TRELLIS_STQ_PAIR  = 11,  /* STQ pair_major [OT/2][IT][2][n] + *4096 fold */
+    /* 10, 11: unassigned (available for future reuse) */
     SIOQ_TIER_I8_HEAD           = 12,  /* Symmetric per-32 INT8 + f16 scale CERT_HEAD */
     SIOQ_TIER_DRAFT_MXFP4       = 13,  /* Class-A target-exact MXFP4 drafter weights */
     SIOQ_TIER_MIXED_EXPERT_BANK = 14,  /* Heterogeneous per-expert bank (aux = expert_tier_entry_t[]) */
-    SIOQ_TIER_MIXED_ROWBLK_BANK = 15,  /* v0.6.1: per-128-row-block mixed rate matrix (aux = rowblk_rate_entry_t[]) */
+    /* 15: unassigned (available for future reuse) */
     SIOQ_TIER_FP4_HEAD          = 16,  /* v0.6.2: zero-copy E2M1 + f16-g32 + err_l2 draft/cert head (lm_head.fp4h) */
     SIOQ_TIER_HI8               = 17,  /* v0.9.0 (wire 17): Hadamard direct-INT8 8-bit (8.0-8.125 bpw) */
-    SIOQ_TIER_TRELLIS_SYAV_INT8 = 18,  /* v0.6.3: direct-INT8 16x16 trellis matrix (SyAv t2..t3, split Q2/Q3 t3p5..t6) */
-    SIOQ_TIER_TRELLIS_ROW_TABLE = 19,  /* v0.6.3: row-wise trellis lookup table (d % 32 == 0, fp16 row scale) */
+    /* 18, 19: unassigned (available for future reuse) */
     SIOQ_TIER_FP6_E2M3          = 20,  /* v0.7.0: Native OCP 6-bit FP6 E2M3 + per-32 UE8M0 scales (6.25 bpw) */
     SIOQ_TIER_AFFINE_Q4_G64     = 21,  /* v0.7.0: 4-bit affine g64 s*q+b (4.50 bpw) */
     SIOQ_TIER_AFFINE_Q6_G64     = 22,  /* v0.7.0: 6-bit affine g64 s*q+b (6.50 bpw) */
     SIOQ_TIER_HI6               = 23,  /* v0.9.0 (wire 23): Hadamard direct-INT8 6-bit 4+2 split-plane (6.0-6.125 bpw) */
     SIOQ_TIER_HI4               = 24,  /* v0.9.0 (wire 24): Hadamard direct-INT8 4-bit + per-16 U4 sub-scale (4.25-4.375 bpw) */
-    SIOQ_TIER_AUX_BLOB          = 25   /* v0.8.0: non-weight aligned auxiliary payload (reserved[8..10] metadata) */
+    SIOQ_TIER_AUX_BLOB          = 25   /* v0.8.0: non-weight aligned auxiliary payload (reserved[8..11] metadata) */
 } sioq_tier_t;
-
-/* Legacy v0.5..v0.8 tier aliases (zero wire change; preserved for source compatibility) */
-#define SIOQ_TIER_NATIVE_FP8_E4M3   SIOQ_TIER_FP8_E4M3
-#define SIOQ_TIER_NATIVE_MXFP4      SIOQ_TIER_MXFP4
-#define SIOQ_TIER_NATIVE_NVFP4      SIOQ_TIER_NVFP4
-#define SIOQ_TIER_TRELLIS_RING128   SIOQ_TIER_TRELLIS_I8
-#define SIOQ_TIER_A8_PREFILL        SIOQ_TIER_HI8
-#define SIOQ_TIER_NATIVE_FP6_E2M3   SIOQ_TIER_FP6_E2M3
-#define SIOQ_TIER_HINT6_G128        SIOQ_TIER_HI6
-#define SIOQ_TIER_HINT4_G16         SIOQ_TIER_HI4
 
 #define SIOQ_TIER_MAX_V7        ((uint32_t)SIOQ_TIER_AFFINE_Q6_G64)
 #define SIOQ_TIER_MAX           ((uint32_t)SIOQ_TIER_AUX_BLOB)
@@ -268,82 +253,49 @@ typedef enum {
     SIOQ_ACT_I8_ROT             = 2    /* Static Hadamard-rotated symmetric INT8 activations */
 } sioq_act_mode_t;
 
-/* Legacy v0.5..v0.8 activation mode aliases */
-#define SIOQ_ACT_HALF           SIOQ_ACT_FP16
-#define SIOQ_ACT_INT8_ROT       SIOQ_ACT_I8_ROT
-
 typedef enum {
     SIOQ_ROT_NONE               = 0,
     SIOQ_ROT_H128               = 1,   /* Block-128 Hadamard rotation: H_128 * D_L * W * D_R * H_128 */
     SIOQ_ROT_HWIDE              = 2    /* Wide Hadamard rotation: H_{rot_out} * D_L * W * D_R * H_{rot_in} (rot_in<=4096) */
 } sioq_rotation_t;
 
-/* Legacy v0.5..v0.8 rotation mode aliases */
-#define SIOQ_ROT_FWHT128_2D_SIGNS SIOQ_ROT_H128
-#define SIOQ_ROT_FWHT_2D_WIDE     SIOQ_ROT_HWIDE
-
+/* Active scale modes (numeric wire IDs kept stable; unassigned slots
+ * 4, 8, 14 are rejected fail-closed and available for future reuse). */
 typedef enum {
     SIOQ_SCALE_NONE             = 0,
     SIOQ_SCALE_TILE128_FP16     = 1,   /* 1 fp16 scale per 128x128 tile (0.001 bpw) */
     SIOQ_SCALE_UE8M0_RAW        = 2,   /* 1 byte per 32 weights */
     SIOQ_SCALE_UE8M0_TOP3_PACK  = 3,   /* Global or per-tensor Top-3 + 0b11 escape + popcount */
-    SIOQ_SCALE_ROW_FP32         = 4,   /* Per-row fp32 scale for P3 uniform-4b INT8 */
+    /* 4: unassigned (available for future reuse) */
     SIOQ_SCALE_G32_FP16_I8HEAD  = 5,   /* Per-32 f16 scale + Cauchy-Schwarz err_l2 (I8Head) */
     SIOQ_SCALE_G32_FP16_FP4HEAD = 6,   /* v0.6.2: Per-32 f16 scale + Cauchy-Schwarz err_l2 (FP4Head) */
     SIOQ_SCALE_G32_FP16_A8      = 7,   /* v0.6.2: Per-32 f16 / per-row f32 scale for HI8/A8 prefill weights */
-    SIOQ_SCALE_ROW_FP16_UNIT    = 8,   /* v0.6.3: Per-row fp16 scale + per-tensor fp32 unit (direct-INT8 trellis) */
+    /* 8: unassigned (available for future reuse) */
     SIOQ_SCALE_G16_E4M3_TENSOR  = 9,   /* v0.7.0: Per-16 FP8 E4M3FN scale + global fp32 tensor scale (NVFP4) */
     SIOQ_SCALE_G64_AFFINE_SB16  = 10,  /* v0.7.0: Per-64 affine (fp16/bf16 scale, fp16/bf16 bias) pairs (Q4/Q6 g64) */
     SIOQ_SCALE_HI_ROW_F16       = 11,  /* v0.9.0 (wire 11): Per-row fp16 scale for uninterrupted one-GEMM HI8/HI6 */
     SIOQ_SCALE_HI_G128_F16      = 12,  /* v0.9.0 (wire 12): Per-128-element fp16 block scale for HI8/HI6 */
     SIOQ_SCALE_HI4_G128_U4      = 13,  /* v0.9.0 (wire 13): Per-128 fp16 super + per-16 linear U4 sub-scale (m in 1..16, MSE-clipped HI4) */
-    SIOQ_SCALE_G128_LOG4_SUB16  = 14,  /* v0.8.0 read-only compat: Per-16 4-bit log2/E2M1 sub-scale + fp16 super-scale */
+    /* 14: unassigned (available for future reuse) */
     SIOQ_SCALE_HI4_ROW_U4       = 15   /* v0.9.0: Per-row fp16 super + per-16 linear U4 sub-scale (zero-drain MSE-clipped HI4) */
 } sioq_scale_mode_t;
 
-/* Legacy v0.8 scale mode aliases */
-#define SIOQ_SCALE_ROW_FP16_HINT      SIOQ_SCALE_HI_ROW_F16
-#define SIOQ_SCALE_G128_FP16_HINT     SIOQ_SCALE_HI_G128_F16
-#define SIOQ_SCALE_G128_U4_SUB16      SIOQ_SCALE_HI4_G128_U4
-#define SIOQ_SCALE_ROW_FP16_U4_SUB16  SIOQ_SCALE_HI4_ROW_U4
-
-#define SIOQ_SCALE_MAX_V8       ((uint32_t)SIOQ_SCALE_G128_LOG4_SUB16)
+#define SIOQ_SCALE_MAX_V8       ((uint32_t)SIOQ_SCALE_HI4_G128_U4)
 #define SIOQ_SCALE_MAX          ((uint32_t)SIOQ_SCALE_HI4_ROW_U4)
 
+/* Active trellis codebooks (numeric wire IDs kept stable; unassigned slots
+ * 1..7 and >=9 are rejected fail-closed and available for future reuse). */
 typedef enum {
-    SIOQ_CB_EXL3_HASH16         = 0,   /* Procedural 16-bit hash -> fp16 */
-    SIOQ_CB_EXLR8_E4M3_HASH16   = 1,   /* Procedural 16-bit hash rounded to E4M3 -> fp16 */
-    SIOQ_CB_TFQ5_WEYL16         = 2,   /* Weyl Golden-Angle (0x61C88647, seed 0x5A5A) -> fp16 */
-    SIOQ_CB_STQ_SUBNORMAL4096   = 3,   /* Subnormal 1/4096 scaled fp16 codebook (* 4096.0f epilogue) */
-    SIOQ_CB_SYAV_U8             = 4,   /* v0.6.3: 3-op V=4 SyAv direct-u8 (t2, t2p5, t3; c256=32347) */
-    SIOQ_CB_SPLIT_Q2_U8         = 5,   /* v0.6.3: V=4 split-trellis Q2 coarse + planar fine (t3p5; c256=5376) */
-    SIOQ_CB_SPLIT_Q3_U8         = 6,   /* v0.6.3: V=4 split-trellis Q3 coarse + planar fine (t4, t5, t6) */
-    SIOQ_CB_POP7                = 7,   /* v0.8.0: Septenary popcount(mix16(s) >> 26) - 3 in {-3..+3} (0.75-2.00 bpw compat) */
-    SIOQ_CB_POP25               = 8,   /* v0.9.0: Universal 25-level popcount(mix16(s) >> 8) - 12 in {-12..+12} (0.75-3.00 bpw) */
-    SIOQ_CB_RESERVED_9          = 9    /* Reserved by name only; rejected by v0.9 writers/readers */
+    SIOQ_CB_EXL3_HASH16         = 0,   /* Procedural 16-bit hash -> fp16 (published pack compat) */
+    /* 1..7: unassigned (available for future reuse) */
+    SIOQ_CB_POP25               = 8    /* v0.9.0: Universal 25-level popcount(mix16(s) >> 8) - 12 in {-12..+12} (0.75-3.00 bpw) */
 } sioq_codebook_t;
-
-/* Legacy v0.8 codebook aliases */
-#define SIOQ_CB_POP7_I8         SIOQ_CB_POP7
-#define SIOQ_CB_POP25_I8        SIOQ_CB_POP25
-
-/* v0.6.3 direct-INT8 trellis code IDs (stored in sioq_tensor_desc_t.reserved[3]) */
-typedef enum {
-    SIOQ_U8_CODE_NONE = 0,
-    SIOQ_U8_CODE_T2   = 1,  /* 2.0 bpw SyAv monolithic (L=32, kS=8,  W=16, c256=32347) */
-    SIOQ_U8_CODE_T2P5 = 2,  /* 2.5 bpw SyAv monolithic (L=32, kS=10, W=20, c256=32347) */
-    SIOQ_U8_CODE_T3   = 3,  /* 3.0 bpw SyAv monolithic (L=32, kS=12, W=24, c256=32347) */
-    SIOQ_U8_CODE_T3P5 = 4,  /* 3.5 bpw Split Q2+f2     (L=24, kS=6+8, W=12+16, c256=5376) */
-    SIOQ_U8_CODE_T4   = 5,  /* 4.0 bpw Split Q3+f2     (L=32, kS=8+8, W=16+16, c256=7296) */
-    SIOQ_U8_CODE_T5   = 6,  /* 5.0 bpw Split Q3+f3     (L=32, kS=8+12, W=16+24, c256=29312) */
-    SIOQ_U8_CODE_T6   = 7   /* 6.0 bpw Split Q3+f4     (L=32, kS=8+16, W=16+32, c256=28800) */
-} sioq_u8_code_id_t;
 
 /* Quarter-step trellis rates (bpw * 4) */
 typedef enum {
-    SIOQ_RATE_075 = 3,   /* 0.75 bpw {0,1,1,1} ->   384 B/group (3  x 128B) (sub-1-bit POP7) */
-    SIOQ_RATE_100 = 4,   /* 1.00 bpw {1,1,1,1} ->   512 B/group (4  x 128B) (1-bit POP7) */
-    SIOQ_RATE_125 = 5,   /* 1.25 bpw {1,1,1,2} ->   640 B/group (5  x 128B) (1.25-bit POP7) */
+    SIOQ_RATE_075 = 3,   /* 0.75 bpw {0,1,1,1} ->   384 B/group (3  x 128B) (sub-1-bit POP25) */
+    SIOQ_RATE_100 = 4,   /* 1.00 bpw {1,1,1,1} ->   512 B/group (4  x 128B) (1-bit POP25) */
+    SIOQ_RATE_125 = 5,   /* 1.25 bpw {1,1,1,2} ->   640 B/group (5  x 128B) (1.25-bit POP25) */
     SIOQ_RATE_150 = 6,   /* 1.50 bpw {1,2,1,2} ->   768 B/group (6  x 128B) */
     SIOQ_RATE_175 = 7,   /* 1.75 bpw {1,2,2,2} ->   896 B/group (7  x 128B) */
     SIOQ_RATE_200 = 8,   /* 2.00 bpw {2,2,2,2} -> 1,024 B/group (8  x 128B) */
@@ -354,42 +306,27 @@ typedef enum {
     SIOQ_RATE_325 = 13,  /* 3.25 bpw {3,3,3,4} -> 1,664 B/group (13 x 128B) */
     SIOQ_RATE_350 = 14,  /* 3.50 bpw {3,4,3,4} -> 1,792 B/group (14 x 128B) */
     SIOQ_RATE_400 = 16,  /* 4.00 bpw {4,4,4,4} -> 2,048 B/group (16 x 128B) */
-    SIOQ_RATE_500 = 20,  /* 5.00 bpw {5,5,5,5} -> 2,560 B/group (20 x 128B) */
-    SIOQ_RATE_600 = 24   /* 6.00 bpw (v0.6.3 split-trellis t6 drafters & sensitive layers) */
+    SIOQ_RATE_500 = 20   /* 5.00 bpw {5,5,5,5} -> 2,560 B/group (20 x 128B) */
 } sioq_rate_q4_t;
 
 /* Per-expert heterogeneous tier entry flags (sioq_expert_tier_entry_t.flags) */
 #define SIOQ_EXPERT_FLAG_PAIR_MAJOR          (1u << 0)
-#define SIOQ_EXPERT_FLAG_SUBNORMAL_4096_FOLD (1u << 1)
+/* bit 1: unassigned (available for future reuse) */
 #define SIOQ_EXPERT_FLAG_DIRICHLET_FLOORED   (1u << 2)
-#define SIOQ_EXPERT_FLAG_HOT_CONTIG          (1u << 3) /* Contiguous hot MXFP4 prefix (hot-only fast path) */
+#define SIOQ_EXPERT_FLAG_HOT_CONTIG          (1u << 3) /* Contiguous hot fast-tier prefix */
 
 /* Fixed-size 32-byte per-expert descriptor stored in `aux` for SIOQ_TIER_MIXED_EXPERT_BANK */
 typedef struct __attribute__((packed)) {
     uint32_t expert_id;            /* 0 .. num_experts - 1 */
-    uint16_t sub_tier;             /* SIOQ_TIER_NATIVE_MXFP4, RING128, OPEN_SEG, TFQ5_WEYL, STQ_PAIR */
-    uint16_t rate_q4;              /* 0 for native MXFP4; 6..20 for trellis tiers */
-    uint16_t codebook;             /* sioq_codebook_t */
+    uint16_t sub_tier;             /* SIOQ_TIER_MXFP4, NVFP4, AFFINE_Q4_G64, HI4, TRELLIS_I8 */
+    uint16_t rate_q4;              /* 0 for native/Family H; 3..20 for trellis tiers */
+    uint16_t codebook;             /* sioq_codebook_t (EXL3_HASH16 or POP25) */
     uint16_t flags;                /* SIOQ_EXPERT_FLAG_* */
     uint32_t data_bytes;           /* byte size of this expert's code slice */
     uint64_t data_rel_off;         /* 128B-aligned byte offset relative to tensor data_offset */
     uint32_t scale_rel_off;        /* byte offset relative to tensor scale_offset */
     uint32_t scale_bytes;          /* byte size of this expert's scale slice */
 } sioq_expert_tier_entry_t;
-
-/* SIOQ v0.6.1 per-128-row-block flags (sioq_rowblk_rate_entry_t.flags) */
-#define SIOQ_ROWBLK_FLAG_OPEN_SEG            (1u << 0)
-#define SIOQ_ROWBLK_FLAG_STATE16             (1u << 1)
-#define SIOQ_ROWBLK_FLAG_PAIR_MAJOR          (1u << 2)
-#define SIOQ_ROWBLK_FLAG_SUBNORMAL_4096_FOLD (1u << 3)
-
-/* Fixed-size 16-byte per-128-row-block descriptor stored in `aux` for SIOQ_TIER_MIXED_ROWBLK_BANK */
-typedef struct __attribute__((packed)) {
-    uint32_t rowblk_id;            /* 0 .. (rows / 128) - 1 */
-    uint16_t rate_q4;              /* quarter-step rate in SIOQ_RATE_200..500 */
-    uint16_t flags;                /* SIOQ_ROWBLK_FLAG_* */
-    uint64_t data_rel_off;         /* 128B-aligned byte offset relative to tensor data_offset */
-} sioq_rowblk_rate_entry_t;
 
 /* Silicon-generation tile layout ABI (sioq_file_header_t.layout_abi) */
 typedef enum {
@@ -408,9 +345,6 @@ typedef enum {
     SIOQ_ABI_INTEL_XE2   = 12, /* v0.9.0: Intel Arc Battlemage / Workstation Xe2 DPAS (4 KiB align, 64 MiB staging on discrete) */
     SIOQ_ABI_CANONICAL   = 16  /* v0.9.0: Portable unswizzled canonical row-major distribution ABI (4 KiB align) */
 } sioq_layout_abi_t;
-
-/* Legacy v0.9-draft ABI alias */
-#define SIOQ_ABI_PORTABLE_CANONICAL SIOQ_ABI_CANONICAL
 
 /* Default page alignment (bytes) for each silicon layout ABI */
 static inline uint32_t sioq_abi_default_align(sioq_layout_abi_t abi) {
@@ -519,10 +453,11 @@ typedef struct __attribute__((packed)) {
     uint64_t rot_seed_left;        /* deterministic PRNG seed for D_L signs */
     uint64_t rot_seed_right;       /* deterministic PRNG seed for D_R signs */
     uint32_t payload_crc32;        /* CRC32C of data + scale + aux */
-    /* reserved[0]=tensor_flags; v0.6.3: [1]=rot_in_log2 (0..12), [2]=rot_out_log2 (0..7),
-     * [3]=sioq_u8_code_id_t (0..7), [4..7]=fp32 unit LE;
-     * v0.8.0 (only when tier == SIOQ_TIER_AUX_BLOB; NEVER overwrite [0..7]):
-     * [8]=aux_subtype (sioq_aux_subtype_t), [9]=aux_version, [10]=aux_flags (bit0=required), [11..15]=0 */
+    /* reserved[0]=tensor_flags; [1]=rot_in_log2 (0..12), [2]=rot_out_log2 (0..7),
+     * [3..7]=reserved (0);
+     * v0.8.0+ (only when tier == SIOQ_TIER_AUX_BLOB; NEVER overwrite [0..7]):
+     * [8]=aux_subtype (sioq_aux_subtype_t), [9]=aux_version, [10]=aux_flags (bit0=required),
+     * [11]=ple_encoding (sioq_ple_enc_t for PLE_TABLE), [12..15]=0 */
     uint8_t  reserved[16];         /* Pads descriptor to exact 256 bytes */
 } sioq_tensor_desc_t;
 
@@ -562,12 +497,60 @@ static inline bool sioq_tier_is_hot_fast(uint16_t sub_tier) {
            sub_tier == (uint16_t)SIOQ_TIER_HI4;
 }
 
-/* Utility: returns true if a tier enum ID is defined for containers up to max_version_major. */
+/* Utility: returns true if a tier enum ID is active (rejects unassigned/freed slots fail-closed). */
 static inline bool sioq_tier_supported_by_version(uint32_t tier, uint16_t max_version_major) {
-    if (max_version_major <= SIOQ_VERSION_MAJOR_V7) {
-        return tier <= SIOQ_TIER_MAX_V7;
+    switch (tier) {
+        case SIOQ_TIER_NATIVE_BF16:
+        case SIOQ_TIER_NATIVE_FP16:
+        case SIOQ_TIER_NATIVE_FP32:
+        case SIOQ_TIER_FP8_E4M3:
+        case SIOQ_TIER_MXFP4:
+        case SIOQ_TIER_NVFP4:
+        case SIOQ_TIER_TRELLIS_I8:
+        case SIOQ_TIER_ENGRAM_TANS_FP8:
+        case SIOQ_TIER_I8_HEAD:
+        case SIOQ_TIER_DRAFT_MXFP4:
+        case SIOQ_TIER_MIXED_EXPERT_BANK:
+        case SIOQ_TIER_FP4_HEAD:
+        case SIOQ_TIER_HI8:
+        case SIOQ_TIER_FP6_E2M3:
+        case SIOQ_TIER_AFFINE_Q4_G64:
+        case SIOQ_TIER_AFFINE_Q6_G64:
+            return true;
+        case SIOQ_TIER_HI6:
+        case SIOQ_TIER_HI4:
+        case SIOQ_TIER_AUX_BLOB:
+            return max_version_major > SIOQ_VERSION_MAJOR_V7;
+        default:
+            return false;
     }
-    return tier <= SIOQ_TIER_MAX;
+}
+
+/* Utility: returns true if a codebook ID is active (EXL3_HASH16 or POP25; rejects unassigned slots). */
+static inline bool sioq_codebook_is_valid(uint32_t cb) {
+    return cb == (uint32_t)SIOQ_CB_EXL3_HASH16 || cb == (uint32_t)SIOQ_CB_POP25;
+}
+
+/* Utility: returns true if a scale mode ID is active (rejects unassigned slots 4, 8, 14, >15). */
+static inline bool sioq_scale_mode_is_valid(uint32_t sm) {
+    switch (sm) {
+        case SIOQ_SCALE_NONE:
+        case SIOQ_SCALE_TILE128_FP16:
+        case SIOQ_SCALE_UE8M0_RAW:
+        case SIOQ_SCALE_UE8M0_TOP3_PACK:
+        case SIOQ_SCALE_G32_FP16_I8HEAD:
+        case SIOQ_SCALE_G32_FP16_FP4HEAD:
+        case SIOQ_SCALE_G32_FP16_A8:
+        case SIOQ_SCALE_G16_E4M3_TENSOR:
+        case SIOQ_SCALE_G64_AFFINE_SB16:
+        case SIOQ_SCALE_HI_ROW_F16:
+        case SIOQ_SCALE_HI_G128_F16:
+        case SIOQ_SCALE_HI4_G128_U4:
+        case SIOQ_SCALE_HI4_ROW_U4:
+            return true;
+        default:
+            return false;
+    }
 }
 
 /* Utility: compute CRC32C over the 12 payload bytes of sioq_kv_profile_t. */
@@ -777,22 +760,13 @@ static inline sioq_ple_enc_t sioq_desc_ple_enc(const sioq_tensor_desc_t *d) {
     return d ? (sioq_ple_enc_t)d->reserved[11] : SIOQ_PLE_ENC_BF16;
 }
 
-/* v0.6.3 descriptor metadata helpers (stored in reserved[1..7] without moving any v5/v6 fields) */
-static inline void sioq_desc_set_v63_meta(sioq_tensor_desc_t *d,
-                                          uint8_t rot_in_log2,
-                                          uint8_t rot_out_log2,
-                                          sioq_u8_code_id_t code_id,
-                                          float cb_unit) {
+/* Wide-FWHT rotation block metadata helpers (stored in reserved[1..2]) */
+static inline void sioq_desc_set_rot_blocks(sioq_tensor_desc_t *d,
+                                            uint8_t rot_in_log2,
+                                            uint8_t rot_out_log2) {
     if (!d) return;
     d->reserved[1] = rot_in_log2;
     d->reserved[2] = rot_out_log2;
-    d->reserved[3] = (uint8_t)code_id;
-    union { float f; uint32_t u; } cvt;
-    cvt.f = cb_unit;
-    d->reserved[4] = (uint8_t)(cvt.u & 0xFFu);
-    d->reserved[5] = (uint8_t)((cvt.u >> 8u) & 0xFFu);
-    d->reserved[6] = (uint8_t)((cvt.u >> 16u) & 0xFFu);
-    d->reserved[7] = (uint8_t)((cvt.u >> 24u) & 0xFFu);
 }
 
 static inline uint32_t sioq_desc_rot_in_block(const sioq_tensor_desc_t *d) {
@@ -803,20 +777,6 @@ static inline uint32_t sioq_desc_rot_in_block(const sioq_tensor_desc_t *d) {
 static inline uint32_t sioq_desc_rot_out_block(const sioq_tensor_desc_t *d) {
     if (!d || d->reserved[2] > 7u) return 1u;
     return 1u << d->reserved[2];
-}
-
-static inline sioq_u8_code_id_t sioq_desc_u8_code_id(const sioq_tensor_desc_t *d) {
-    return d ? (sioq_u8_code_id_t)d->reserved[3] : SIOQ_U8_CODE_NONE;
-}
-
-static inline float sioq_desc_cb_unit(const sioq_tensor_desc_t *d) {
-    if (!d) return 0.0f;
-    union { float f; uint32_t u; } cvt;
-    cvt.u = (uint32_t)d->reserved[4] |
-            ((uint32_t)d->reserved[5] << 8u) |
-            ((uint32_t)d->reserved[6] << 16u) |
-            ((uint32_t)d->reserved[7] << 24u);
-    return cvt.f;
 }
 
 /* Optionally write legacy v0.5 ("SIOQ0000"), v0.6, or v0.7 ("SIOQ0001") header instead of default v0.8. */

@@ -2,8 +2,8 @@
  * R38 Tier-3 (2x 256 GiB TB5 RDMA TP=2) 0-ULP Parity & Memory Budget Verification
  * -------------------------------------------------------------------------------
  * Exercises SIOQ v0.6.1 `sioq_tp.{h,c}` across all three DSV4.1-Flash TP=2 planes:
- *   1. Col-TP (`wq_b`: 64->32 heads, 128-aligned) on BOTH uniform ring128 AND
- *      heterogeneous `SIOQ_TIER_MIXED_ROWBLK_BANK` -> exact 0-ULP concat parity.
+ *   1. Col-TP (`wq_b`: 64->32 heads, 128-aligned) on uniform `SIOQ_TIER_TRELLIS_I8`
+ *      -> exact 0-ULP concat parity.
  *   2. Row-TP (`wo_a/wo_b`: 8->4 groups, 128-aligned) -> 10 KB AllSum parity vs TP=1.
  *   3. EP-in-TP (`384->192` experts/node, including `SIOQ_TIER_MIXED_EXPERT_BANK`
  *      with `SIOQ_HDR_FLAG_HOT_COLD_SPLIT`) -> 10 KB AllSum exact parity vs TP=1.
@@ -64,34 +64,16 @@ static void test_col_tp2_exact(void) {
     const uint64_t seed_l = 0x1111222233334444ULL;
     const uint64_t seed_r = 0x5555666677778888ULL;
 
-    /* Mixed row-block rate table: 4 row-blocks (3.00b, 2.50b, 3.00b, 2.00b) */
-    sioq_rowblk_rate_entry_t rb[4];
-    const sioq_rate_q4_t rates[4] = {
-        SIOQ_RATE_300, SIOQ_RATE_250, SIOQ_RATE_300, SIOQ_RATE_200
-    };
-    uint64_t byte_off = 0;
-    for (uint32_t i = 0; i < 4; ++i) {
-        rb[i].rowblk_id = i;
-        rb[i].rate_q4 = (uint16_t)rates[i];
-        rb[i].flags = SIOQ_ROWBLK_FLAG_OPEN_SEG | SIOQ_ROWBLK_FLAG_STATE16;
-        rb[i].data_rel_off = byte_off;
-        /* 4 tiles of 32 rows * (K/128) groups per 128-row block */
-        byte_off += (uint64_t)sioq_ring128_group_bytes(rates[i]) * (uint64_t)(K / 128u) * 4ULL;
-    }
+    /* Uniform ring128 rate: 4 row-blocks at 3.00b */
+    const uint64_t byte_off = 4ULL * (uint64_t)sioq_ring128_group_bytes(SIOQ_RATE_300) * (uint64_t)(K / 128u) * 4ULL;
 
     sioq_tp_slice_t s0, s1;
-    assert(sioq_tp_plan_col(N, K, SIOQ_RATE_300, rb, 0, 2, &s0) == SIOQ_OK);
-    assert(sioq_tp_plan_col(N, K, SIOQ_RATE_300, rb, 1, 2, &s1) == SIOQ_OK);
+    assert(sioq_tp_plan_col(N, K, SIOQ_RATE_300, 0, 2, &s0) == SIOQ_OK);
+    assert(sioq_tp_plan_col(N, K, SIOQ_RATE_300, 1, 2, &s1) == SIOQ_OK);
     assert(s0.row_start == 0 && s0.row_count == 256);
     assert(s1.row_start == 256 && s1.row_count == 256);
     assert(s0.data_byte_off == 0 && s1.data_byte_off == s0.data_byte_len);
     assert(s0.data_byte_len + s1.data_byte_len == byte_off);
-
-    sioq_rowblk_rate_entry_t rb0[2], rb1[2];
-    assert(sioq_tp_slice_rowblk_table(rb, 4, &s0, rb0) == SIOQ_OK);
-    assert(sioq_tp_slice_rowblk_table(rb, 4, &s1, rb1) == SIOQ_OK);
-    assert(rb0[0].data_rel_off == 0 && rb1[0].data_rel_off == 0);
-    assert(rb1[0].rate_q4 == SIOQ_RATE_300 && rb1[1].rate_q4 == SIOQ_RATE_200);
 
     float *W = (float *)malloc((size_t)N * K * sizeof(float));
     float *x = (float *)malloc((size_t)K * sizeof(float));
@@ -197,9 +179,9 @@ static void test_ep_in_tp2_mixed_hot_cold_allsum(void) {
     for (uint32_t e = 0; e < E; ++e) {
         uint8_t is_hot = (e < 58);
         entries[e].expert_id = e;
-        entries[e].sub_tier = is_hot ? (uint16_t)SIOQ_TIER_NATIVE_MXFP4 : (uint16_t)SIOQ_TIER_TRELLIS_OPEN_SEG;
+        entries[e].sub_tier = is_hot ? (uint16_t)SIOQ_TIER_MXFP4 : (uint16_t)SIOQ_TIER_TRELLIS_I8;
         entries[e].rate_q4 = is_hot ? 0u : (e < 154 ? (uint16_t)SIOQ_RATE_300 : (uint16_t)SIOQ_RATE_250);
-        entries[e].codebook = (uint16_t)SIOQ_CB_TFQ5_WEYL16;
+        entries[e].codebook = (uint16_t)SIOQ_CB_POP25;
         entries[e].flags = is_hot ? SIOQ_EXPERT_FLAG_HOT_CONTIG : 0u;
         uint32_t eb = is_hot ? (N * K / 2u) : (uint32_t)((size_t)(N / 32u) * (K / 128u) * sioq_ring128_group_bytes((sioq_rate_q4_t)entries[e].rate_q4));
         uint32_t sb = is_hot ? (N * (K / 32u)) : (N * (K / 128u) * 2u);
@@ -289,7 +271,7 @@ static void test_non_monotone_ep_and_validators(void) {
         uint32_t eid = phys[slot];
         bool is_hot = (slot < 2u);
         entries[eid].expert_id = eid;
-        entries[eid].sub_tier = is_hot ? (uint16_t)SIOQ_TIER_NATIVE_MXFP4 : (uint16_t)SIOQ_TIER_TRELLIS_RING128;
+        entries[eid].sub_tier = is_hot ? (uint16_t)SIOQ_TIER_MXFP4 : (uint16_t)SIOQ_TIER_TRELLIS_I8;
         entries[eid].rate_q4 = is_hot ? 16u : (uint16_t)SIOQ_RATE_250;
         entries[eid].codebook = is_hot ? 0u : (uint16_t)SIOQ_CB_EXL3_HASH16;
         entries[eid].flags = is_hot ? SIOQ_EXPERT_FLAG_HOT_CONTIG : 0u;
@@ -318,8 +300,8 @@ static void test_non_monotone_ep_and_validators(void) {
     /* 2. Non-divisible 128-block TP split (7 blocks of 128 = 896 across TP=2 -> 512 + 384) */
     {
         sioq_tp_slice_t c0, c1, r0, r1;
-        assert(sioq_tp_plan_col(896u, 256u, SIOQ_RATE_300, NULL, 0u, 2u, &c0) == SIOQ_OK);
-        assert(sioq_tp_plan_col(896u, 256u, SIOQ_RATE_300, NULL, 1u, 2u, &c1) == SIOQ_OK);
+        assert(sioq_tp_plan_col(896u, 256u, SIOQ_RATE_300, 0u, 2u, &c0) == SIOQ_OK);
+        assert(sioq_tp_plan_col(896u, 256u, SIOQ_RATE_300, 1u, 2u, &c1) == SIOQ_OK);
         assert(c0.row_start == 0u && c0.row_count == 512u);
         assert(c1.row_start == 512u && c1.row_count == 384u);
         assert(c1.data_byte_off == c0.data_byte_len);
@@ -330,21 +312,12 @@ static void test_non_monotone_ep_and_validators(void) {
         assert(r1.col_start == 512u && r1.col_count == 384u);
     }
 
-    /* 3. Non-contiguous rb_entries rejected */
-    {
-        sioq_rowblk_rate_entry_t bad_rb[2];
-        bad_rb[0] = (sioq_rowblk_rate_entry_t){ 0u, SIOQ_RATE_300, 0u, 0ULL };
-        bad_rb[1] = (sioq_rowblk_rate_entry_t){ 1u, SIOQ_RATE_300, 0u, 123ULL }; /* wrong offset */
-        sioq_tp_slice_t tmp;
-        assert(sioq_tp_plan_col(256u, 128u, SIOQ_RATE_300, bad_rb, 0u, 2u, &tmp) == SIOQ_ERR_INVALID_ARG);
-    }
-
-    /* 4. Negative hot-cluster & hot-cold-split validator checks */
+    /* 3. Negative hot-cluster & hot-cold-split validator checks */
     {
         sioq_expert_tier_entry_t bad[4];
         for (uint32_t i = 0; i < 4u; ++i) {
             bad[i] = (sioq_expert_tier_entry_t){
-                i, SIOQ_TIER_NATIVE_MXFP4, 16u, 0u,
+                i, SIOQ_TIER_MXFP4, 16u, 0u,
                 (i < 2u) ? SIOQ_EXPERT_FLAG_HOT_CONTIG : 0u,
                 256u, (uint64_t)i * 256u, i * 16u, 16u
             };
