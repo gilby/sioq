@@ -36,14 +36,14 @@ extern "C" {
 #define SIOQ_MAGIC_V8           SIOQ_MAGIC_V6
 #define SIOQ_MAGIC_V9           SIOQ_MAGIC_V6
 #define SIOQ_MAGIC              SIOQ_MAGIC_V9
-#define SIOQ_VERSION_STR        "0.9.1"               /* Pre-1.0 semantic version (wire header encodes 0.{major}.{minor}) */
+#define SIOQ_VERSION_STR        "0.9.2"               /* Pre-1.0 semantic version (wire header encodes 0.{major}.{minor}) */
 #define SIOQ_VERSION_MAJOR_V5   5u
 #define SIOQ_VERSION_MAJOR_V6   6u
 #define SIOQ_VERSION_MAJOR_V7   7u
 #define SIOQ_VERSION_MAJOR_V8   8u
 #define SIOQ_VERSION_MAJOR_V9   9u
 #define SIOQ_VERSION_MAJOR      SIOQ_VERSION_MAJOR_V9
-#define SIOQ_VERSION_MINOR      1u                    /* v0.9.1: nf4_row Host PLE + scale-only calibration sidecar (.sioq-scales) */
+#define SIOQ_VERSION_MINOR      2u                    /* v0.9.2: SiOQ-DynaMoE SIOQHI01 hot-expert companion + SIQSENS1 sensitivity aux */
 #define SIOQ_STATE_BITS_DEFAULT_V61 16u               /* Default 16-bit trellis state for Tier-2 v0.6.1 (+0.3-0.4 dB) */
 #define SIOQ_PAGE_ALIGN         16384ULL              /* 16 KiB Apple Silicon VM page */
 #define SIOQ_PAGE_ALIGN_4K      4096ULL               /* 4 KiB Linux/CUDA/ROCm VM page */
@@ -79,6 +79,7 @@ extern "C" {
 #define SIOQ_HDR_FLAG_HAS_AUX_REQUIRED    (1u << 22)  /* v0.8.0: container carries >=1 required AUX_BLOB (reserved[10] bit0=1) */
 #define SIOQ_HDR_FLAG_HAS_AUX_OPTIONAL    (1u << 23)  /* v0.8.0: container carries >=1 optional AUX_BLOB (reserved[10] bit0=0) */
 #define SIOQ_HDR_FLAG_CANONICAL           (1u << 24)  /* v0.9.0: portable unswizzled canonical distribution container */
+#define SIOQ_HDR_FLAG_HOT_COMPANION       (1u << 25)  /* v0.9.2: page-aligned hot-expert companion shard (SIOQHI01) */
 
 /* Per-tensor descriptor flags (sioq_tensor_desc_t.reserved[0]) */
 #define SIOQ_TFLAG_CLASS_B_A16_DECODE     (1u << 0)   /* v0.9.0: opt-in Class-B W4A16 decode / W4A8 prefill switching */
@@ -128,18 +129,22 @@ typedef enum {
 #define SIOQ_TIER_MAX_V7        ((uint32_t)SIOQ_TIER_AFFINE_Q6_G64)
 #define SIOQ_TIER_MAX           ((uint32_t)SIOQ_TIER_AUX_BLOB)
 
-/* v0.8.0 auxiliary blob subtypes (stored in sioq_tensor_desc_t.reserved[8] when tier == SIOQ_TIER_AUX_BLOB) */
+/* v0.8.0..v0.9.2 auxiliary blob subtypes (stored in sioq_tensor_desc_t.reserved[8] when tier == SIOQ_TIER_AUX_BLOB) */
 typedef enum {
-    SIOQ_AUX_SUBTYPE_NONE            = 0,
-    SIOQ_AUX_SUBTYPE_DRAFT_VOCAB_MAP = 1,  /* Frequency-ordered draft vocab -> target token_id map */
-    SIOQ_AUX_SUBTYPE_PLE_TABLE       = 2   /* 2-tier hot/cold PLE / Engram lookup table */
+    SIOQ_AUX_SUBTYPE_NONE               = 0,
+    SIOQ_AUX_SUBTYPE_DRAFT_VOCAB_MAP    = 1,  /* Frequency-ordered draft vocab -> target token_id map */
+    SIOQ_AUX_SUBTYPE_PLE_TABLE          = 2,  /* 2-tier hot/cold PLE / Engram lookup table */
+    SIOQ_AUX_SUBTYPE_EXPERT_SENSITIVITY = 3   /* v0.9.2: SIQSENS1 layer & per-expert conditional sensitivity table */
 } sioq_aux_subtype_t;
 
-#define SIOQ_AUX_SUBTYPE_MAX    ((uint8_t)SIOQ_AUX_SUBTYPE_PLE_TABLE)
-#define SIOQ_AUX_FLAG_REQUIRED  (1u << 0)  /* reserved[10] bit0: 1 = reader MUST understand subtype or fail closed */
-#define SIOQ_AUX_KNOWN_MASK_V8  ((1u << SIOQ_AUX_SUBTYPE_DRAFT_VOCAB_MAP) | \
-                                 (1u << SIOQ_AUX_SUBTYPE_PLE_TABLE))
-#define SIOQ_AUX_KNOWN_MASK_V9  SIOQ_AUX_KNOWN_MASK_V8
+#define SIOQ_AUX_EXPERT_SENSITIVITY ((uint8_t)SIOQ_AUX_SUBTYPE_EXPERT_SENSITIVITY)
+#define SIOQ_AUX_SUBTYPE_MAX        ((uint8_t)SIOQ_AUX_SUBTYPE_EXPERT_SENSITIVITY)
+#define SIOQ_AUX_FLAG_REQUIRED      (1u << 0)  /* reserved[10] bit0: 1 = reader MUST understand subtype or fail closed */
+#define SIOQ_AUX_KNOWN_MASK_V8      ((1u << SIOQ_AUX_SUBTYPE_DRAFT_VOCAB_MAP) | \
+                                     (1u << SIOQ_AUX_SUBTYPE_PLE_TABLE))
+#define SIOQ_AUX_KNOWN_MASK_V9      SIOQ_AUX_KNOWN_MASK_V8
+#define SIOQ_AUX_KNOWN_MASK_V092    (SIOQ_AUX_KNOWN_MASK_V9 | \
+                                     (1u << SIOQ_AUX_SUBTYPE_EXPERT_SENSITIVITY))
 
 /* v0.9.1 Host PLE table encodings (stored in sioq_tensor_desc_t.reserved[11] when
  * tier == SIOQ_TIER_AUX_BLOB && aux_subtype == SIOQ_AUX_SUBTYPE_PLE_TABLE, and in
@@ -907,6 +912,106 @@ sioq_status_t sioq_reader_tensor_views_healed(const sioq_reader_t *r,
                                               const void **out_aux);
 
 void          sioq_scale_overlay_close(sioq_scale_overlay_t *ov);
+
+/* =========================================================================
+ * SiOQ v0.9.2 Hot-Expert Companion ("SIOQHI01") & Sensitivity Aux ("SIQSENS1")
+ * -------------------------------------------------------------------------
+ * Canonical wire spec for SiOQ-DynaMoE adaptive runtime MoE precision.
+ * Universal 65,536-byte alignment satisfies 4 KiB (CUDA/HIP), 16 KiB (Apple
+ * Silicon), and 64 KiB (ARM64 large-page) VM boundaries simultaneously.
+ * ========================================================================= */
+#define SIOQ_HI_COMPANION_MAGIC           0x31304948514F4953ULL /* "SIOQHI01" LE */
+#define SIOQ_HI_HEADER_VERSION            1u
+#define SIOQ_HI_ALIGN_UNIVERSAL           65536u
+
+typedef enum {
+    SIOQ_HI_KIND_FULL_REPLACE     = 0, /* Full replacement expert weights (FP6_E2M3, HI8) */
+    SIOQ_HI_KIND_REFINEMENT_PLANE = 1, /* Additive nested bit-plane (E2M1+2b->E2M3, HI4+2b->HI6, HI4+4b->HI8) */
+    SIOQ_HI_KIND_NEURON_SUBSLAB   = 2  /* Sensitivity-permuted top sub_n_cols <= moe_inter_dim outlier slab */
+} sioq_hi_kind_t;
+
+#define SIOQ_HI_KIND_MAX                  ((uint16_t)SIOQ_HI_KIND_NEURON_SUBSLAB)
+
+#define SIOQ_HI_FLAG_SEALED               (1u << 0) /* Written LAST after fsync + atomic rename; REQUIRED */
+#define SIOQ_HI_FLAG_SCALE_SHARED         (1u << 1) /* Refinement plane reuses cold base block scales */
+#define SIOQ_HI_FLAG_DOWN_SPLIT_ALIGNED   (1u << 2) /* dn_bytes starts on page boundary inside expert_stride */
+#define SIOQ_HI_FLAG_HAS_LAYER_MAP        (1u << 3) /* int32_t[num_model_layers] -> moe_idx (-1=dense) */
+#define SIOQ_HI_FLAG_HAS_EXPERT_CRC32     (1u << 4) /* uint32_t crc32c[num_moe_layers * num_experts] table */
+
+/* Fixed-size 256-byte header at offset 0 of .sioq-hi companion file */
+typedef struct __attribute__((packed)) {
+    uint64_t magic;                     /* SIOQ_HI_COMPANION_MAGIC ("SIOQHI01") */
+    uint16_t version_major;             /* SIOQ_HI_HEADER_VERSION (1) */
+    uint16_t version_minor;             /* 0 */
+    uint32_t header_bytes;              /* 256 */
+    uint32_t layout_abi;                /* sioq_layout_abi_t (MUST match active silicon ABI) */
+    uint32_t payload_align_bytes;       /* >= 65536 (power of 2) */
+    uint32_t cold_tier;                 /* Expected cold sioq_tier_t (REQUIRED for REFINEMENT_PLANE) */
+    uint32_t hot_tier;                  /* Target hot sioq_tier_t */
+    uint16_t companion_kind;            /* sioq_hi_kind_t (0..2) */
+    uint16_t scale_mode;                /* sioq_scale_mode_t */
+    uint16_t rotation;                  /* sioq_rotation_t */
+    uint16_t group_size;                /* Quantization group size (16, 32, 64, 128) */
+    uint32_t flags;                     /* SIOQ_HI_FLAG_* (MUST include SIOQ_HI_FLAG_SEALED) */
+    uint32_t num_model_layers;          /* Total transformer layers L (incl. dense layers) */
+    uint32_t num_moe_layers;            /* Count of MoE layers in payload (<= L) */
+    uint32_t first_moe_layer;           /* Fast path when MoE layers are contiguous */
+    uint32_t num_experts;               /* Routed experts per MoE layer E (supports E > 256) */
+    uint32_t hidden_dim;                /* D */
+    uint32_t moe_inter_dim;             /* Full expert intermediate width W */
+    uint32_t sub_n_cols;                /* Promoted neuron cols (== W for full; < W for NEURON_SUBSLAB) */
+    uint32_t rot_seed_crc32;            /* CRC32C over base [num_moe_layers] (rot_up_seed, rot_dn_seed) */
+    uint32_t _pad0;                     /* Zero-filled -> aligns subsequent uint64_t fields to 8 B */
+    uint64_t file_bytes;                /* Exact expected total file size (truncation guard) */
+    uint64_t payload_offset;            /* Multiple of payload_align_bytes */
+    uint64_t up_bytes;                  /* Packed gate+up bytes per expert record */
+    uint64_t dn_bytes;                  /* Packed down bytes per expert record */
+    uint64_t expert_stride;             /* Multiple of payload_align_bytes (>= up_bytes + dn_bytes) */
+    uint64_t layer_map_offset;          /* Optional int32_t[L] offset (0 if contiguous) */
+    uint64_t expert_crc_offset;         /* Optional uint32_t[num_moe_layers * E] CRC32C table offset */
+    uint8_t  target_weights_sha256[32]; /* REQUIRED non-zero logical pin to base weights_sha256 */
+    uint32_t header_crc32;              /* REQUIRED CRC32C over 256 B with this field zeroed */
+    uint8_t  reserved[84];              /* Zero-filled -> exact 256 bytes */
+} sioq_hi_companion_header_t;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(sioq_hi_companion_header_t) == 256u, "sioq_hi_companion_header_t must be 256 bytes");
+#endif
+
+/* Optional AUX_BLOB subtype 3 ("SIQSENS1", 64-byte header + [L] FP32 layer_psi + [L][E] FP32 sens) */
+#define SIOQ_SENS_MAGIC                   0x31534E4553514953ULL /* "SIQSENS1" LE */
+#define SIOQ_SENS_HEADER_VERSION          1u
+#define SIOQ_SENS_METRIC_EB_HESSIAN       1u /* Empirical-Bayes conditional Hessian * layer_psi */
+#define SIOQ_SENS_METRIC_LAYER_ONLY       2u /* Layer-only propagation gain lambda_l */
+
+typedef struct __attribute__((packed)) {
+    uint64_t magic;                     /* SIOQ_SENS_MAGIC ("SIQSENS1") */
+    uint32_t version;                   /* SIOQ_SENS_HEADER_VERSION (1) */
+    uint32_t metric_id;                 /* SIOQ_SENS_METRIC_* */
+    uint32_t num_model_layers;          /* L */
+    uint32_t num_experts;               /* E */
+    uint32_t cold_tier;                 /* sioq_tier_t */
+    uint32_t hot_tier;                  /* sioq_tier_t */
+    float    shrinkage_kappa;           /* Empirical-Bayes kappa (finite >= 0) */
+    uint32_t flags;                     /* reserved (0) */
+    uint64_t data_offset;               /* >= 64, 64B-aligned */
+    uint32_t header_crc32;              /* CRC32C over 64 B with this field zeroed */
+    uint8_t  reserved[12];              /* Zero-filled -> exact 64 bytes */
+} sioq_expert_sens_header_t;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(sioq_expert_sens_header_t) == 64u, "sioq_expert_sens_header_t must be 64 bytes");
+#endif
+
+/* Fail-closed validators for SIOQHI01 companion headers and SIQSENS1 aux blobs */
+sioq_status_t sioq_hi_companion_validate(const void *buf,
+                                         size_t file_size,
+                                         const uint8_t *expected_base_weights_sha256,
+                                         sioq_hi_companion_header_t *out_hdr);
+
+bool          sioq_expert_sens_validate(const void *blob,
+                                        size_t blob_bytes,
+                                        sioq_expert_sens_header_t *out_hdr);
 
 #ifdef __cplusplus
 }

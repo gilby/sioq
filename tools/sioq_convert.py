@@ -73,6 +73,7 @@ SIOQ_HDR_FLAG_HAS_KV_PROFILE = 1 << 21
 SIOQ_HDR_FLAG_HAS_AUX_REQUIRED = 1 << 22
 SIOQ_HDR_FLAG_HAS_AUX_OPTIONAL = 1 << 23
 SIOQ_HDR_FLAG_CANONICAL = 1 << 24
+SIOQ_HDR_FLAG_HOT_COMPANION = 1 << 25
 SIOQ_STATE_BITS_DEFAULT_V61 = 16
 
 SIOQ_TFLAG_CLASS_B_A16_DECODE = 1 << 0
@@ -319,7 +320,8 @@ def default_dylib_path() -> Path:
 
 def default_gpu_dylib_path() -> Path:
     repo_root = Path(__file__).resolve().parent.parent
-    return repo_root / "build" / "libsioq_gpu.dylib"
+    ext = "dylib" if platform.system() == "Darwin" else "so"
+    return repo_root / "build" / f"libsioq_gpu.{ext}"
 
 
 def default_metal_dir() -> Path:
@@ -680,6 +682,57 @@ def load_libsioq_gpu(gpu_lib_path: Optional[Union[str, Path]] = None) -> Optiona
         ctypes.POINTER(ctypes.c_float),
     ]
     lib.sioq_gpu_encode_experts_p1.restype = ctypes.c_int
+
+    if hasattr(lib, "sioq_gpu_encode_matrix_p1_ex"):
+        lib.sioq_gpu_encode_matrix_p1_ex.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint16,
+            ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint32,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_uint16),
+            ctypes.POINTER(ctypes.c_uint16),
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        lib.sioq_gpu_encode_matrix_p1_ex.restype = ctypes.c_int
+
+    if hasattr(lib, "sioq_gpu_encode_matrix_p1_hessian_slice"):
+        lib.sioq_gpu_encode_matrix_p1_hessian_slice.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint16,
+            ctypes.c_int,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_uint16),
+            ctypes.POINTER(ctypes.c_uint16),
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        lib.sioq_gpu_encode_matrix_p1_hessian_slice.restype = ctypes.c_int
     return lib
 
 
@@ -782,6 +835,105 @@ class SioqGpuEncoder:
             raise RuntimeError(f"sioq_gpu_encode_matrix_p1_slice failed with status {rc}")
         return float(sig_c.value), float(err_c.value)
 
+    def encode_matrix_p1_ex(
+        self,
+        w_ptr: Any,
+        rows: int,
+        cols: int,
+        rate_q4: int,
+        state_bits: int,
+        open_chain: bool,
+        ls_refit: bool,
+        codebook: int,
+        seed_left: int,
+        seed_right: int,
+        out_striped_ptr: Any,
+        out_scales_ptr: Any,
+        out_seeds_ptr: Any = None,
+        compute_snr: bool = True,
+    ) -> float:
+        assert self.lib is not None and self.ctx is not None
+        if not hasattr(self.lib, "sioq_gpu_encode_matrix_p1_ex"):
+            if state_bits != 12:
+                raise RuntimeError("GPU library does not support state_bits=16 (rebuild libsioq_gpu)")
+            return self.encode_matrix_p1(
+                w_ptr, rows, cols, rate_q4, open_chain, codebook, seed_left, seed_right,
+                out_striped_ptr, out_scales_ptr, out_seeds_ptr, compute_snr=compute_snr,
+            )
+        snr_c = ctypes.c_float(0.0)
+        rc = self.lib.sioq_gpu_encode_matrix_p1_ex(
+            ctypes.c_void_p(self.ctx),
+            w_ptr,
+            ctypes.c_uint32(rows),
+            ctypes.c_uint32(cols),
+            ctypes.c_uint32(rows),
+            ctypes.c_uint32(0),
+            ctypes.c_uint16(rate_q4),
+            ctypes.c_uint32(state_bits),
+            ctypes.c_int(1 if open_chain else 0),
+            ctypes.c_int(1 if ls_refit else 0),
+            ctypes.c_uint32(codebook),
+            ctypes.c_uint64(seed_left),
+            ctypes.c_uint64(seed_right),
+            out_striped_ptr,
+            out_scales_ptr,
+            out_seeds_ptr,
+            None,
+            None,
+            ctypes.byref(snr_c) if compute_snr else None,
+        )
+        if rc != SIOQ_OK:
+            raise RuntimeError(f"sioq_gpu_encode_matrix_p1_ex failed with status {rc}")
+        return float(snr_c.value)
+
+    def encode_matrix_p1_hessian(
+        self,
+        w_ptr: Any,
+        h_diag_ptr: Any,
+        expert_out_dim: int,
+        rows: int,
+        cols: int,
+        rate_q4: int,
+        open_chain: bool,
+        codebook: int,
+        prox_iters: int,
+        seed_left: int,
+        seed_right: int,
+        out_striped_ptr: Any,
+        out_scales_ptr: Any,
+        out_seeds_ptr: Any = None,
+        compute_snr: bool = True,
+    ) -> float:
+        assert self.lib is not None and self.ctx is not None
+        snr_c = ctypes.c_float(0.0)
+        rc = self.lib.sioq_gpu_encode_matrix_p1_hessian_slice(
+            ctypes.c_void_p(self.ctx),
+            w_ptr,
+            h_diag_ptr,
+            ctypes.c_uint32(expert_out_dim),
+            ctypes.c_uint32(rows),
+            ctypes.c_uint32(cols),
+            ctypes.c_uint32(rows),
+            ctypes.c_uint32(0),
+            ctypes.c_uint16(rate_q4),
+            ctypes.c_int(1 if open_chain else 0),
+            ctypes.c_uint32(codebook),
+            ctypes.c_uint32(prox_iters),
+            ctypes.c_uint64(seed_left),
+            ctypes.c_uint64(seed_right),
+            out_striped_ptr,
+            out_scales_ptr,
+            out_seeds_ptr,
+            None,
+            None,
+            None,
+            None,
+            ctypes.byref(snr_c) if compute_snr else None,
+        )
+        if rc != SIOQ_OK:
+            raise RuntimeError(f"sioq_gpu_encode_matrix_p1_hessian_slice failed with status {rc}")
+        return float(snr_c.value)
+
     def close(self) -> None:
         if self.lib is not None and self.ctx is not None:
             self.lib.sioq_gpu_enc_destroy(ctypes.c_void_p(self.ctx))
@@ -799,11 +951,8 @@ def should_use_gpu(use_gpu: Optional[bool], gpu_lib_path: Optional[Union[str, Pa
         return False
     if use_gpu is True:
         return True
-    # Auto-enable on Apple Silicon macOS when libsioq_gpu.dylib exists
-    if platform.system() == "Darwin" and platform.machine() in ("arm64", "aarch64"):
-        p = Path(gpu_lib_path) if gpu_lib_path else default_gpu_dylib_path()
-        return p.exists()
-    return False
+    p = Path(gpu_lib_path) if gpu_lib_path else default_gpu_dylib_path()
+    return p.exists()
 
 
 # =============================================================================

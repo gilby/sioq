@@ -976,7 +976,7 @@ static sioq_status_t validate_range(uint64_t offset, uint64_t bytes, uint64_t sh
 }
 
 sioq_status_t sioq_reader_open(const char *dir_path, sioq_reader_t **out_reader) {
-    return sioq_reader_open_ex(dir_path, SIOQ_VERSION_MAJOR, SIOQ_AUX_KNOWN_MASK_V8, out_reader);
+    return sioq_reader_open_ex(dir_path, SIOQ_VERSION_MAJOR_V9, SIOQ_AUX_KNOWN_MASK_V092, out_reader);
 }
 
 sioq_status_t sioq_reader_open_ex(const char *dir_path,
@@ -1278,6 +1278,21 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
                 if (d.reserved[11] != 0u && ple_hdr.encoding != (uint32_t)d.reserved[11]) {
                     sioq_reader_close(r);
                     return SIOQ_ERR_INVALID_ARG;
+                }
+            }
+        }
+        /* v0.9.2: if an EXPERT_SENSITIVITY AUX_BLOB carries a "SIQSENS1" header, validate it */
+        if (d.tier == (uint32_t)SIOQ_TIER_AUX_BLOB &&
+            d.reserved[8] == (uint8_t)SIOQ_AUX_SUBTYPE_EXPERT_SENSITIVITY &&
+            d.data_bytes >= (uint64_t)sizeof(sioq_expert_sens_header_t)) {
+            const uint8_t *sens_ptr = (const uint8_t *)r->shards[d.shard_index].base + d.data_offset;
+            uint64_t sens_magic = 0ULL;
+            memcpy(&sens_magic, sens_ptr, sizeof(sens_magic));
+            if (sens_magic == SIOQ_SENS_MAGIC) {
+                sioq_expert_sens_header_t sens_hdr;
+                if (!sioq_expert_sens_validate(sens_ptr, (size_t)d.data_bytes, &sens_hdr)) {
+                    sioq_reader_close(r);
+                    return SIOQ_ERR_BAD_CRC;
                 }
             }
         }
@@ -2284,4 +2299,127 @@ void sioq_scale_overlay_close(sioq_scale_overlay_t *ov) {
         munmap(ov->base, ov->size);
     }
     free(ov);
+}
+
+sioq_status_t sioq_hi_companion_validate(const void *buf,
+                                         size_t file_size,
+                                         const uint8_t *expected_base_weights_sha256,
+                                         sioq_hi_companion_header_t *out_hdr) {
+    if (!buf || file_size < sizeof(sioq_hi_companion_header_t)) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    sioq_hi_companion_header_t hdr;
+    memcpy(&hdr, buf, sizeof(hdr));
+
+    if (hdr.magic != SIOQ_HI_COMPANION_MAGIC) return SIOQ_ERR_BAD_MAGIC;
+    if (hdr.version_major != SIOQ_HI_HEADER_VERSION || hdr.header_bytes != (uint32_t)sizeof(hdr)) {
+        return SIOQ_ERR_UNSUPPORTED;
+    }
+    if ((hdr.flags & SIOQ_HI_FLAG_SEALED) == 0u) return SIOQ_ERR_INVALID_ARG;
+
+    const uint32_t stored_crc = hdr.header_crc32;
+    hdr.header_crc32 = 0u;
+    if (sioq_crc32c(&hdr, sizeof(hdr), 0u) != stored_crc) {
+        return SIOQ_ERR_BAD_CRC;
+    }
+    hdr.header_crc32 = stored_crc;
+
+    if (hdr.file_bytes != (uint64_t)file_size) return SIOQ_ERR_INVALID_ARG;
+    if (hdr.payload_align_bytes < SIOQ_HI_ALIGN_UNIVERSAL ||
+        (hdr.payload_align_bytes & (hdr.payload_align_bytes - 1u)) != 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (hdr.companion_kind > SIOQ_HI_KIND_MAX) return SIOQ_ERR_UNSUPPORTED;
+    if (!sioq_tier_supported_by_version(hdr.hot_tier, SIOQ_VERSION_MAJOR_V9) ||
+        !sioq_tier_supported_by_version(hdr.cold_tier, SIOQ_VERSION_MAJOR_V9)) {
+        return SIOQ_ERR_UNSUPPORTED;
+    }
+    if (hdr.num_model_layers == 0u || hdr.num_moe_layers == 0u ||
+        hdr.num_moe_layers > hdr.num_model_layers || hdr.num_experts == 0u ||
+        hdr.hidden_dim == 0u || hdr.moe_inter_dim == 0u ||
+        hdr.sub_n_cols == 0u || hdr.sub_n_cols > hdr.moe_inter_dim) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if ((hdr.flags & SIOQ_HI_FLAG_HAS_LAYER_MAP) == 0u &&
+        (uint64_t)hdr.first_moe_layer + (uint64_t)hdr.num_moe_layers > (uint64_t)hdr.num_model_layers) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (!sha256_is_nonzero(hdr.target_weights_sha256)) return SIOQ_ERR_INVALID_ARG;
+    if (expected_base_weights_sha256 &&
+        memcmp(hdr.target_weights_sha256, expected_base_weights_sha256, 32u) != 0) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (hdr.expert_stride == 0ULL || (hdr.expert_stride & ((uint64_t)hdr.payload_align_bytes - 1ULL)) != 0ULL) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (hdr.up_bytes > hdr.expert_stride || hdr.dn_bytes > hdr.expert_stride - hdr.up_bytes) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (hdr.payload_offset < sizeof(hdr) ||
+        (hdr.payload_offset & ((uint64_t)hdr.payload_align_bytes - 1ULL)) != 0ULL ||
+        hdr.payload_offset > hdr.file_bytes) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    const uint64_t total_records = (uint64_t)hdr.num_moe_layers * (uint64_t)hdr.num_experts;
+    if (total_records == 0ULL || total_records > (hdr.file_bytes - hdr.payload_offset) / hdr.expert_stride) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if ((hdr.flags & SIOQ_HI_FLAG_HAS_LAYER_MAP) != 0u) {
+        const uint64_t lm_bytes = (uint64_t)hdr.num_model_layers * 4ULL;
+        if (hdr.layer_map_offset < sizeof(hdr) || (hdr.layer_map_offset & 63ULL) != 0ULL ||
+            hdr.layer_map_offset > hdr.file_bytes || lm_bytes > hdr.file_bytes - hdr.layer_map_offset) {
+            return SIOQ_ERR_INVALID_ARG;
+        }
+    }
+    if ((hdr.flags & SIOQ_HI_FLAG_HAS_EXPERT_CRC32) != 0u) {
+        const uint64_t crc_bytes = total_records * 4ULL;
+        if (hdr.expert_crc_offset < sizeof(hdr) || (hdr.expert_crc_offset & 63ULL) != 0ULL ||
+            hdr.expert_crc_offset > hdr.file_bytes || crc_bytes > hdr.file_bytes - hdr.expert_crc_offset) {
+            return SIOQ_ERR_INVALID_ARG;
+        }
+    }
+    if (out_hdr) *out_hdr = hdr;
+    return SIOQ_OK;
+}
+
+static bool fp32_is_finite_nonneg(float v) {
+    uint32_t u = 0u;
+    memcpy(&u, &v, 4u);
+    if ((u & 0x7F800000u) == 0x7F800000u) return false; /* NaN or Inf */
+    return v >= 0.0f;
+}
+
+bool sioq_expert_sens_validate(const void *blob,
+                               size_t blob_bytes,
+                               sioq_expert_sens_header_t *out_hdr) {
+    if (!blob || blob_bytes < sizeof(sioq_expert_sens_header_t)) return false;
+    sioq_expert_sens_header_t hdr;
+    memcpy(&hdr, blob, sizeof(hdr));
+    if (hdr.magic != SIOQ_SENS_MAGIC || hdr.version != SIOQ_SENS_HEADER_VERSION) return false;
+    if (hdr.metric_id != SIOQ_SENS_METRIC_EB_HESSIAN && hdr.metric_id != SIOQ_SENS_METRIC_LAYER_ONLY) return false;
+    if (hdr.num_model_layers == 0u || hdr.num_experts == 0u) return false;
+    if (!fp32_is_finite_nonneg(hdr.shrinkage_kappa)) return false;
+
+    const uint32_t stored = hdr.header_crc32;
+    hdr.header_crc32 = 0u;
+    if (sioq_crc32c(&hdr, sizeof(hdr), 0u) != stored) return false;
+    hdr.header_crc32 = stored;
+
+    if (hdr.data_offset < sizeof(hdr) || (hdr.data_offset & 63ULL) != 0ULL ||
+        hdr.data_offset > (uint64_t)blob_bytes) {
+        return false;
+    }
+    const uint64_t n_floats = (uint64_t)hdr.num_model_layers +
+                              (uint64_t)hdr.num_model_layers * (uint64_t)hdr.num_experts;
+    const uint64_t need_bytes = n_floats * 4ULL;
+    if (need_bytes > (uint64_t)blob_bytes - hdr.data_offset) return false;
+
+    const uint8_t *p = (const uint8_t *)blob + hdr.data_offset;
+    for (uint64_t i = 0ULL; i < n_floats; ++i) {
+        float v = 0.0f;
+        memcpy(&v, p + i * 4ULL, 4u);
+        if (!fp32_is_finite_nonneg(v)) return false;
+    }
+    if (out_hdr) *out_hdr = hdr;
+    return true;
 }

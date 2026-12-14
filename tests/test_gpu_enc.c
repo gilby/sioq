@@ -56,7 +56,7 @@ static double compute_snr(const float *ref, const float *est, size_t n) {
 /* Verify every 32x128 super-group via manual sioq_stripe_unpack_32x128 +
  * sioq_trellis_decode_128 + sioq_fwht128_2d_inverse, checking 100% ring closure
  * (garbage-seed bit-exactness) when open_chain == 0! */
-static double verify_full_decode_and_closure(
+static double verify_full_decode_and_closure_ex(
     const float *W_ref,
     const uint8_t *striped,
     const uint16_t *tile_scales_f16,
@@ -64,6 +64,7 @@ static double verify_full_decode_and_closure(
     uint32_t rows,
     uint32_t cols,
     uint16_t rate_q4,
+    uint32_t state_bits,
     int open_chain,
     uint32_t codebook,
     uint64_t seed_l,
@@ -71,8 +72,15 @@ static double verify_full_decode_and_closure(
     uint32_t *out_closed_ok,
     uint32_t *out_total_rings)
 {
-    float lut[4096];
-    sioq_codebook_fill_lut12((sioq_codebook_t)codebook, lut);
+    const uint32_t n_states = 1u << state_bits;
+    const uint32_t s_mask   = n_states - 1u;
+    float *lut = (float *)malloc((size_t)n_states * sizeof(float));
+    CHECK(lut != NULL, "OOM");
+    if (state_bits == 16u) {
+        sioq_codebook_fill_lut16((sioq_codebook_t)codebook, lut);
+    } else {
+        sioq_codebook_fill_lut12((sioq_codebook_t)codebook, lut);
+    }
 
     float *sgn_l = (float *)malloc((size_t)rows * sizeof(float));
     float *sgn_r = (float *)malloc((size_t)cols * sizeof(float));
@@ -84,7 +92,7 @@ static double verify_full_decode_and_closure(
 
     sioq_trellis_cfg_t cfg = {
         .rate_q4        = (sioq_rate_q4_t)rate_q4,
-        .state_bits     = 12u,
+        .state_bits     = (uint16_t)state_bits,
         .codebook       = (sioq_codebook_t)codebook,
         .open_chain     = (open_chain != 0),
         .max_closures   = 3u,
@@ -128,18 +136,15 @@ static double verify_full_decode_and_closure(
                           "decode_128 failed");
 
                     if (!open_chain) {
-                        /* Verify 0-byte seed independence & exact circular ring wrap */
                         CHECK(sioq_trellis_decode_128(wptr, 0xBEEFu, &cfg, lut, sc, dec_alt) == SIOQ_OK,
                               "decode_128 garbage seed failed");
                         CHECK(memcmp(dst, dec_alt, sizeof(dec_alt)) == 0,
                               "closed ring128 depended on init_state");
 
-                        /* Also verify shift-register forward transitions match stateless ring windows */
                         uint8_t pat[4];
                         sioq_rate_pattern((sioq_rate_q4_t)rate_q4, pat);
                         const uint32_t total_bits = nw * 32u;
-                        /* State at t=127 is rev_pos=0 (bits 0..11) */
-                        uint32_t s_prev = wptr[0] & 0x0FFFu;
+                        uint32_t s_prev = wptr[0] & s_mask;
                         uint32_t s_start = s_prev;
                         uint32_t end_bit = 0u;
                         bool ring_valid = true;
@@ -150,13 +155,13 @@ static double verify_full_decode_and_closure(
                             uint32_t wi = rev_pos >> 5u;
                             uint32_t bo = rev_pos & 31u;
                             uint32_t win = wptr[wi] >> bo;
-                            if (bo + 12u > 32u) {
+                            if (bo + state_bits > 32u) {
                                 uint32_t w1 = wptr[(wi + 1u < nw) ? (wi + 1u) : 0u];
                                 win |= w1 << (32u - bo);
                             }
-                            win &= 0x0FFFu;
+                            win &= s_mask;
                             uint32_t sym = win & ((1u << k) - 1u);
-                            uint32_t s_step = ((s_prev << k) | sym) & 0x0FFFu;
+                            uint32_t s_step = ((s_prev << k) | sym) & s_mask;
                             if (s_step != win) {
                                 ring_valid = false;
                                 break;
@@ -182,7 +187,6 @@ static double verify_full_decode_and_closure(
         }
     }
 
-    /* Cross-check against sioq_trellis_decode_matrix() as well */
     float *W_dec2 = (float *)malloc((size_t)rows * cols * sizeof(float));
     CHECK(W_dec2 != NULL, "OOM");
     CHECK(sioq_trellis_decode_matrix(striped, tile_scales_f16, open_seeds,
@@ -199,7 +203,29 @@ static double verify_full_decode_and_closure(
     free(W_dec);
     free(sgn_l);
     free(sgn_r);
+    free(lut);
     return snr;
+}
+
+static double verify_full_decode_and_closure(
+    const float *W_ref,
+    const uint8_t *striped,
+    const uint16_t *tile_scales_f16,
+    const uint16_t *open_seeds,
+    uint32_t rows,
+    uint32_t cols,
+    uint16_t rate_q4,
+    int open_chain,
+    uint32_t codebook,
+    uint64_t seed_l,
+    uint64_t seed_r,
+    uint32_t *out_closed_ok,
+    uint32_t *out_total_rings)
+{
+    return verify_full_decode_and_closure_ex(
+        W_ref, striped, tile_scales_f16, open_seeds,
+        rows, cols, rate_q4, 12u, open_chain, codebook,
+        seed_l, seed_r, out_closed_ok, out_total_rings);
 }
 
 int main(int argc, char **argv) {
@@ -457,7 +483,89 @@ int main(int argc, char **argv) {
         free(W);
     }
 
-    printf("\n[5/5] Destroying GPU encoder context...\n");
+    // ------------------------------------------------------------------------
+    // 5. v0.9.2 LS Scale Refit & 16-Bit (65,536-State) GPU Viterbi Gate
+    // ------------------------------------------------------------------------
+    printf("\n[5/6] v0.9.2 LS Scale Refit + 16-Bit GPU POP25 Viterbi Parity & Gain (256 x 512)...\n");
+    {
+        const uint32_t R = 256u, K = 512u;
+        float *W = (float *)malloc((size_t)R * K * sizeof(float));
+        CHECK(W != NULL, "OOM");
+        for (size_t i = 0; i < (size_t)R * K; ++i) {
+            W[i] = rng_normal(&rng) * 0.04f;
+        }
+        const uint32_t n_tiles = (R / 128u) * (K / 128u);
+        uint16_t *scales = (uint16_t *)malloc(n_tiles * sizeof(uint16_t));
+        uint16_t *seeds  = (uint16_t *)malloc((size_t)R * (K / 128u) * sizeof(uint16_t));
+        CHECK(scales && seeds, "OOM");
+
+        const uint16_t rates[] = { 8u, 10u, 12u, 16u };
+        for (size_t ri = 0; ri < sizeof(rates) / sizeof(rates[0]); ++ri) {
+            const uint16_t rq = rates[ri];
+            const size_t sb = (size_t)(R / 32u) * (K / 128u) * sioq_ring128_group_bytes((sioq_rate_q4_t)rq);
+            uint8_t *striped = (uint8_t *)malloc(sb);
+            CHECK(striped != NULL, "OOM");
+
+            float snr12_nols = 0.0f, snr12_ls = 0.0f, snr16_ls = 0.0f;
+            CHECK(sioq_gpu_encode_matrix_p1_ex(
+                      ctx, W, R, K, R, 0u, rq, 12u, 0, 0, (uint32_t)SIOQ_CB_POP25,
+                      0x5102ULL, 0x9922ULL, striped, scales, NULL, NULL, NULL, &snr12_nols) == SIOQ_OK,
+                  "12b no-LS failed");
+            CHECK(sioq_gpu_encode_matrix_p1_ex(
+                      ctx, W, R, K, R, 0u, rq, 12u, 0, 1, (uint32_t)SIOQ_CB_POP25,
+                      0x5102ULL, 0x9922ULL, striped, scales, NULL, NULL, NULL, &snr12_ls) == SIOQ_OK,
+                  "12b LS failed");
+            CHECK(snr12_ls >= snr12_nols - 0.01f,
+                  "LS refit regressed rate_q4=%u: %.3f < %.3f", rq, snr12_ls, snr12_nols);
+
+            double t0 = wall_sec();
+            CHECK(sioq_gpu_encode_matrix_p1_ex(
+                      ctx, W, R, K, R, 0u, rq, 16u, 0, 1, (uint32_t)SIOQ_CB_POP25,
+                      0x5102ULL, 0x9922ULL, striped, scales, NULL, NULL, NULL, &snr16_ls) == SIOQ_OK,
+                  "16b LS failed");
+            double dt_ms = (wall_sec() - t0) * 1e3;
+
+            uint32_t cl16 = 0u, tot16 = 0u;
+            double cpu16 = verify_full_decode_and_closure_ex(
+                W, striped, scales, NULL, R, K, rq, 16u, 0, (uint32_t)SIOQ_CB_POP25,
+                0x5102ULL, 0x9922ULL, &cl16, &tot16);
+
+            printf("  %4.2fb ring128 | 12b=%6.2f -> +LS=%6.2f (%+.2f) | 16b+LS=%6.2f (cpu=%6.2f, gain=%+.2f dB, closed=%u/%u, %.1f ms) -> PASS\n",
+                   (double)rq * 0.25, snr12_nols, snr12_ls, snr12_ls - snr12_nols,
+                   snr16_ls, cpu16, cpu16 - snr12_ls, cl16, tot16, dt_ms);
+
+            CHECK(cl16 == tot16, "16b ring128 closure failed: %u/%u", cl16, tot16);
+            CHECK(fabs((double)snr16_ls - cpu16) < 0.05,
+                  "16b GPU SNR %.3f != CPU decode SNR %.3f", snr16_ls, cpu16);
+            CHECK(cpu16 > (double)snr12_ls + 0.30,
+                  "16b gain too small at rate_q4=%u: %.2f vs %.2f", rq, cpu16, snr12_ls);
+            free(striped);
+        }
+
+        /* Also verify 16-bit open_seg @ 3.00b */
+        {
+            const size_t sb = (size_t)(R / 32u) * (K / 128u) * sioq_ring128_group_bytes(SIOQ_RATE_300);
+            uint8_t *striped = (uint8_t *)malloc(sb);
+            float snr16_open = 0.0f;
+            CHECK(sioq_gpu_encode_matrix_p1_ex(
+                      ctx, W, R, K, R, 0u, 12u, 16u, 1, 1, (uint32_t)SIOQ_CB_POP25,
+                      0x5102ULL, 0x9922ULL, striped, scales, seeds, NULL, NULL, &snr16_open) == SIOQ_OK,
+                  "16b open_seg failed");
+            uint32_t cl = 0u, tot = 0u;
+            double cpu16 = verify_full_decode_and_closure_ex(
+                W, striped, scales, seeds, R, K, 12u, 16u, 1, (uint32_t)SIOQ_CB_POP25,
+                0x5102ULL, 0x9922ULL, &cl, &tot);
+            printf("  3.00b open_seg| 16b+LS=%6.2f (cpu=%6.2f) -> PASS\n", snr16_open, cpu16);
+            CHECK(fabs((double)snr16_open - cpu16) < 0.05, "16b open_seg GPU/CPU mismatch");
+            free(striped);
+        }
+
+        free(seeds);
+        free(scales);
+        free(W);
+    }
+
+    printf("\n[6/6] Destroying GPU encoder context...\n");
     sioq_gpu_enc_destroy(ctx);
     printf("=== ALL GPU ENCODER TESTS PASSED ===\n");
     return 0;

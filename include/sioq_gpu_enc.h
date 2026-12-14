@@ -52,6 +52,30 @@ int sioq_gpu_encode_matrix_p1(
     uint16_t *out_open_seeds,
     float *out_snr_db);
 
+/* Extended encoder supporting state_bits in {12, 16} and optional closed-form
+ * per-128x128-tile least-squares scale refit (ls_refit != 0).
+ * Default sioq_gpu_encode_matrix_p1_slice uses state_bits=12, ls_refit=1. */
+int sioq_gpu_encode_matrix_p1_ex(
+    void *ctx,
+    const float *W_rowmajor,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t global_rows,
+    uint32_t row_offset,
+    uint16_t rate_q4,
+    uint32_t state_bits,
+    int open_chain,
+    int ls_refit,
+    uint32_t codebook,
+    uint64_t seed_left,
+    uint64_t seed_right,
+    uint8_t *out_packed_stripes,
+    uint16_t *out_tile_scales_fp16,
+    uint16_t *out_open_seeds,
+    double *out_sig_sum,
+    double *out_err_sum,
+    float *out_snr_db);
+
 /* Encode a row-slice [row_offset .. row_offset + rows) of a larger matrix of
  * total height global_rows (all multiples of 128), matching signs_left[row_offset..]
  * bit-for-bit with encoding the full [global_rows x cols] matrix in one call.

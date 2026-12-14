@@ -1,19 +1,25 @@
-# SiOQ — Silicon-Optimized Quantization (`v0.9.1-beta`)
+# SiOQ — Silicon-Optimized Quantization (`v0.9.2-beta`)
 
 > [!NOTE]
-> **Beta (Pre-1.0):** SiOQ `v0.9.1-beta` (wire container ABI `0.9.1`, magic `"SIOQ0001"`, backward-compatible reader for `v0.5..v0.9.0`) is currently in beta. The binary container specification, header fields, tier definitions, and reference tooling are subject to change prior to `1.0`.
+> **Beta (Pre-1.0):** SiOQ `v0.9.2-beta` (wire container ABI `0.9.2`, magic `"SIOQ0001"`, backward-compatible reader for `v0.5..v0.9.1`) is currently in beta. The binary container specification, header fields, tier definitions, and reference tooling are subject to change prior to `1.0`.
 
 **SiOQ** *(pronounced "sigh-ock" — **Si**licon-**O**ptimized **Q**uantization)* is **a zero-copy mmap weight format and mixed-precision packaging/kernel** specification designed to stay hardware- and model-agnostic at the container layer while cleanly separating canonical quantization math (`Family H` & `Family T`) from silicon ISA tile ABIs (`layout_abi`) and offline static-graph export targets (`sioq_export.py`).
 
 One shared 256-byte container format produces lean, page-aligned weight packs for **each silicon generation**—hardware-verified across **Apple M5 Pro / Max / Ultra Metal 4.1 NAX (`nax`)**, **Apple M1–M4 Metal 3.2 SIMD (`msimd`)**, **NVIDIA Blackwell Workstation/Edge (`sm12x`: DGX Spark GB10 `sm_121a`, RTX Pro 6000, RTX 5090)**, **NVIDIA Volta (`sm70`)**, and **AMD RDNA 3.5 (`gfx115x`: Strix Halo `gfx1151`, ROCm/HIP & Vulkan 1.3)**, with portable canonical distribution (`SIOQ_ABI_CANONICAL = 16`), single-pass lossless ABI repacking (`sioq_repack.py`), reserved tile ABIs for **NVIDIA Ampere/Ada (`sm8x`)**, **Hopper (`sm90`)**, **Datacenter Blackwell (`sm100`)**, **AMD CDNA 3 (`cdna3` with lossless `E4M3FN → E4M3FNUZ` NaN scrub)**, **AMD CDNA 4 (`cdna4`)**, **AMD RDNA 4 (`rdna4`)**, and **Intel Arc Battlemage (`xe2`, Vulkan `VK_KHR_cooperative_matrix` + 64 MiB discrete staging)**, plus offline static-graph exporters (`sioq_export.py`) for NPUs and Cloud Systolic ASICs.
 
-- **Full Wire Format & Arithmetic Specification:** [SPEC.md](SPEC.md) *(v0.9.1, wire magic `"SIOQ0001"`, normative header [`include/sioq_format.h`](include/sioq_format.h))*
+- **Full Wire Format & Arithmetic Specification:** [SPEC.md](SPEC.md) *(v0.9.2, wire magic `"SIOQ0001"`, normative header [`include/sioq_format.h`](include/sioq_format.h))*
 - **Cross-Silicon Hardware & Live Serving Receipts:** [BENCHMARKS.md](BENCHMARKS.md)
 - **Shared Reference Zig Runtime Modules:** [`zig/sioq_loader.zig`](zig/sioq_loader.zig), [`zig/siokv_cache.zig`](zig/siokv_cache.zig), [`zig/sam_lookup.zig`](zig/sam_lookup.zig)
 - **Serving Engine ([`gilby/TensorFold` fork](https://github.com/gilby/TensorFold/tree/sioq), `sioq` branch):** forked from `ashhart/TensorFold` with native SiOQ support
 - **Pre-Converted Pure-SiOQ Models on Hugging Face (`<Model>-SiOQ-<L0 | X.Ybpw>-<ISA>`):** See the full cross-silicon table in [Pre-Converted Models & Serving Quick Start](#pre-converted-models--serving-quick-start) below (covering Apple Silicon `nax`, NVIDIA Blackwell `sm12x`, and AMD RDNA 3.5 `gfx115x`).
 
 ---
+
+## What's New in SiOQ v0.9.2
+
+- **SiOQ-DynaMoE Hot-Expert Companion (`"SIOQHI01"`, `.sioq-hi`) & Sensitivity Aux (`"SIQSENS1"`, `SIOQ_AUX_SUBTYPE_EXPERT_SENSITIVITY = 3`):** Universal `65,536 B`-aligned (`4 KiB`/`16 KiB`/`64 KiB` VM compatible) `256 B`-header companion shard (`SIOQ_HDR_FLAG_HOT_COMPANION = 1u << 25`) supporting full-replace, additive `+2b` nested refinement planes (`E2M1+2b->E2M3`, `HI4+2b->HI6`), and neuron subslabs, with fail-closed C/Zig validators (`sioq_hi_companion_validate`, `sioq_expert_sens_validate`, `validateHiCompanion`) and unified CLI [`tools/sioq_pack_companion.py`](tools/sioq_pack_companion.py).
+- **16-Bit GPU `POP25` Viterbi + Exact Closed-Form LS Scale Refit (`metal/sioq_viterbi_enc.metal`, `cuda/sioq_gpu_enc.cu`):** Adds procedural 65,536-state (`state_bits=16`) GPU Viterbi (`+0.35` to `+1.34 dB` free SNR with `0` extra bits and `100%` ring closure) plus closed-form per-`128×128`-tile least-squares scale refit (`sioq_tile_ls_refit_gpu`) on both Apple Silicon Metal and a new model-agnostic NVIDIA CUDA encoder (`cuda/sioq_gpu_enc.cu` -> `build/libsioq_gpu.so`) sharing the exact `include/sioq_gpu_enc.h` C ABI.
+- **Unified Packer Calibration Wiring (`tools/sioq_pack_model.py`, `tools/sioq_pack_dist.py`):** Exposes `--gpu --state-bits 12|16`, `--hessian-diag` (diagonal-Hessian proximal GPU Viterbi + `SIOQ_HDR_FLAG_LAYER_MAJOR_HESSIAN`), and post-pack `--heal-scales` (`.sioq-scales` `SIOQSC01` calibration sidecar) in both single-node and distributed packers.
 
 ## What's New in SiOQ v0.9.1
 

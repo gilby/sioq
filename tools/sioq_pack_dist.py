@@ -97,6 +97,8 @@ def pack_distributed_local(
     expert_tier: Optional[str] = None,
     state_bits: int = 12,
     use_gpu: bool = False,
+    hessian_diag_path: Optional[Union[str, Path]] = None,
+    heal_scales_out: Optional[Union[str, Path]] = None,
     shard_gib: float = 16.0,
     verify: bool = True,
     lib_path: Optional[Union[str, Path]] = None,
@@ -135,6 +137,8 @@ def pack_distributed_local(
             cmd += ["--expert-tier", expert_tier]
         if use_gpu:
             cmd += ["--gpu"]
+        if hessian_diag_path:
+            cmd += ["--hessian-diag", str(hessian_diag_path)]
         if lib_path:
             cmd += ["--lib", str(lib_path)]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -164,6 +168,8 @@ def pack_distributed_local(
         stage_only=False,
         state_bits=state_bits,
         use_gpu=use_gpu,
+        hessian_diag_path=hessian_diag_path,
+        heal_scales_out=heal_scales_out,
     )
     res["distributed_workers"] = n_w
     res["layer_buckets"] = buckets
@@ -181,6 +187,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--expert-tier", choices=list(pm.SUPPORTED_TIERS), default=None)
     ap.add_argument("--state-bits", type=int, choices=(12, 16), default=12)
     ap.add_argument("--gpu", action="store_true")
+    ap.add_argument("--hessian-diag", default=None, help="Optional JSON mapping tensor names to per-channel diagonal Hessian E[x_j^2]")
+    ap.add_argument("--heal-scales", default=None, help="Optional output path for post-pack .sioq-scales calibration overlay")
     ap.add_argument("--local-workers", type=int, default=2, help="Number of local worker processes")
     ap.add_argument("--workers", default=None, help="Comma-separated remote node:weight list (requires --lock-owner)")
     ap.add_argument("--lock-owner", default=None, help="Required lock owner string when --workers is set")
@@ -230,6 +238,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         expert_tier=args.expert_tier,
         state_bits=args.state_bits,
         use_gpu=args.gpu,
+        hessian_diag_path=args.hessian_diag,
+        heal_scales_out=args.heal_scales,
         shard_gib=args.shard_gib,
         verify=args.verify,
         lib_path=args.lib,

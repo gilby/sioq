@@ -112,11 +112,11 @@ class TestSpecSync(unittest.TestCase):
             self.spec_text, "### 1.2 Container Header Flags", "SIOQ_HDR_FLAG_"
         )
 
-        expected_flag_bits = set(range(25)) - {4, 10, 17, 18}
+        expected_flag_bits = set(range(26)) - {4, 10, 17, 18}
         self.assertEqual(
             set(hdr_flags.keys()),
             expected_flag_bits,
-            "Header flags must match active v0.9 bits (0..24 excluding unassigned 4, 10, 17, 18)",
+            "Header flags must match active v0.9 bits (0..25 excluding unassigned 4, 10, 17, 18)",
         )
         self.assertEqual(
             {b: v[0] for b, v in hdr_flags.items()},

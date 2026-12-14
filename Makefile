@@ -42,13 +42,16 @@ CORE_OBJ_ASAN := $(patsubst src/%.c,$(BUILD)/asan/%.o,$(CORE_SRC))
 LIBA          := $(BUILD)/libsioq.a
 LIBA_ASAN     := $(BUILD)/asan/libsioq_asan.a
 LIBDYLIB      := $(BUILD)/libsioq.$(SHLIB_EXT)
-GPUDYLIB      := $(BUILD)/libsioq_gpu.dylib
+GPUDYLIB      := $(BUILD)/libsioq_gpu.$(SHLIB_EXT)
 TESTGPU       := $(BUILD)/test_gpu_enc
+NVCC          ?= nvcc
+CUDA_ARCH     ?= sm_121a
 
 TESTS    := $(BUILD)/test_format_and_math \
             $(BUILD)/test_kv_cache \
             $(BUILD)/test_v08_and_kv \
             $(BUILD)/test_v09_unified \
+            $(BUILD)/test_v092_dynamoe \
             $(BUILD)/test_trellis_and_hessian \
             $(BUILD)/test_packers \
             $(BUILD)/test_scheduler \
@@ -106,6 +109,7 @@ $(GPUBENCH): metal/host/sioq_gpu_bench.m $(LIBA)
 
 gpu-enc: $(GPUDYLIB) $(TESTGPU)
 
+ifeq ($(UNAME_S),Darwin)
 $(GPUDYLIB): metal/host/sioq_gpu_enc.m include/sioq_gpu_enc.h $(LIBA)
 	@mkdir -p $(BUILD)
 	$(CC) $(OBJCFLAGS) -fPIC -shared -Wl,-install_name,@rpath/libsioq_gpu.dylib $< $(LIBA) -o $@ $(METAL_LD) $(LDFLAGS)
@@ -113,6 +117,15 @@ $(GPUDYLIB): metal/host/sioq_gpu_enc.m include/sioq_gpu_enc.h $(LIBA)
 $(TESTGPU): tests/test_gpu_enc.c include/sioq_gpu_enc.h $(GPUDYLIB) $(LIBA)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $< $(LIBA) $(GPUDYLIB) -Wl,-rpath,@executable_path -o $@ $(LDFLAGS)
+else
+$(GPUDYLIB): cuda/sioq_gpu_enc.cu include/sioq_gpu_enc.h $(LIBA)
+	@mkdir -p $(BUILD)
+	$(NVCC) -O3 -std=c++17 -arch=$(CUDA_ARCH) -Iinclude -Xcompiler -fPIC -shared $< $(LIBA) -o $@ -lm
+
+$(TESTGPU): tests/test_gpu_enc.c include/sioq_gpu_enc.h $(GPUDYLIB) $(LIBA)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $< $(LIBA) $(GPUDYLIB) -Wl,-rpath,'$$ORIGIN' -o $@ $(LDFLAGS)
+endif
 
 test: $(TESTS) $(LIBDYLIB)
 	@echo "=== Running SIOQ C Test Suite (ASan + UBSan) ==="
@@ -120,6 +133,7 @@ test: $(TESTS) $(LIBDYLIB)
 	$(BUILD)/test_kv_cache
 	$(BUILD)/test_v08_and_kv
 	$(BUILD)/test_v09_unified
+	$(BUILD)/test_v092_dynamoe
 	$(BUILD)/test_trellis_and_hessian
 	$(BUILD)/test_packers
 	$(BUILD)/test_scheduler

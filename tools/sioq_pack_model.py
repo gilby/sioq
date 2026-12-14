@@ -734,6 +734,8 @@ def _pack_pop25_via_c(
     seed_r: int,
     state_bits: int = 12,
     gpu_enc: Optional[Any] = None,
+    h_diag: Optional[Sequence[float]] = None,
+    prox_iters: int = 2,
 ) -> Tuple[bytes, bytes]:
     n_el = rows * cols
     f_arr = (ctypes.c_float * n_el)(*vals)
@@ -742,10 +744,17 @@ def _pack_pop25_via_c(
     n_tiles = (rows // 128) * (cols // 128)
     striped = (ctypes.c_uint8 * out_bytes)()
     scales = (ctypes.c_uint16 * n_tiles)()
-    if gpu_enc is not None and state_bits == 12 and rate_q4 in (8, 9, 10, 11, 12, 13, 14, 16):
-        gpu_enc.encode_matrix_p1(
-            f_arr, rows, cols, rate_q4, False, SIOQ_CB_POP25, seed_l, seed_r,
-            striped, scales, None, compute_snr=False,
+    if gpu_enc is not None and rate_q4 in (8, 9, 10, 11, 12, 13, 14, 16):
+        if h_diag is not None and len(h_diag) == cols and state_bits == 12 and hasattr(gpu_enc, "encode_matrix_p1_hessian"):
+            hd_arr = (ctypes.c_float * cols)(*[float(x) for x in h_diag])
+            gpu_enc.encode_matrix_p1_hessian(
+                f_arr, hd_arr, rows, rows, cols, rate_q4, False, SIOQ_CB_POP25,
+                prox_iters, seed_l, seed_r, striped, scales, None, compute_snr=False,
+            )
+            return ctypes.string_at(striped, out_bytes), ctypes.string_at(scales, n_tiles * 2)
+        gpu_enc.encode_matrix_p1_ex(
+            f_arr, rows, cols, rate_q4, state_bits, False, True, SIOQ_CB_POP25,
+            seed_l, seed_r, striped, scales, None, compute_snr=False,
         )
         return ctypes.string_at(striped, out_bytes), ctypes.string_at(scales, n_tiles * 2)
     cfg = conv_mod.SioqTrellisCfg(
@@ -994,12 +1003,15 @@ def pack_safetensors_model_to_sioq(
     only_layers: Optional[Set[int]] = None,
     state_bits: int = 12,
     use_gpu: bool = False,
+    hessian_diag_path: Optional[Union[str, Path]] = None,
+    heal_scales_out: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
-    """Stream one or more safetensors files into a page-aligned v0.9.1 .sioq container
+    """Stream one or more safetensors files into a page-aligned v0.9.2 .sioq container
     for target silicon ABI (`canonical`, `nax`, `sm12x`, `gfx115x`, ...) with
     library-computed `weights_sha256`, CRC32C verification, optional atomic per-tensor
-    resumable staging (`--work-dir`/`--resume`/`--stage-only`), and optional Metal GPU
-    12-bit Viterbi acceleration (`--gpu`)."""
+    resumable staging (`--work-dir`/`--resume`/`--stage-only`), optional GPU 12b/16b
+    Viterbi + LS scale refit (`--gpu`), optional diagonal-Hessian proximal calibration
+    (`--hessian-diag`), and optional `.sioq-scales` healing (`--heal-scales`)."""
     import sioq_convert as conv
 
     if abi not in ABI_NAME_TO_ENUM:
@@ -1021,9 +1033,14 @@ def pack_safetensors_model_to_sioq(
         if tname not in SUPPORTED_TIERS:
             raise ValueError(f"Unsupported tier '{tname}'. Choose from {SUPPORTED_TIERS}")
 
+    h_diag_map: Dict[str, Sequence[float]] = {}
+    if hessian_diag_path is not None:
+        h_diag_map = json.loads(Path(hessian_diag_path).read_text(encoding="utf-8"))
+    used_hessian = False
+
     lib = conv.load_libsioq(lib_path)
     gpu_enc = None
-    if use_gpu and state_bits == 12:
+    if use_gpu:
         try:
             probe = conv.SioqGpuEncoder()
             if probe.available:
@@ -1156,9 +1173,12 @@ def pack_safetensors_model_to_sioq(
                         elif tier_name.startswith("POP25_"):
                             rate_q4 = POP25_RATE_Q4[tier_name]
                             seed_l = (rot_seed ^ 0xA5A5A5A5A5A5A5A5) | 1
+                            h_diag = h_diag_map.get(name)
+                            if h_diag is not None:
+                                used_hessian = True
                             data_b, scale_b = _pack_pop25_via_c(
                                 lib, conv, vals, rows, cols, rate_q4, seed_l, rot_seed,
-                                state_bits=state_bits, gpu_enc=gpu_enc,
+                                state_bits=state_bits, gpu_enc=gpu_enc, h_diag=h_diag,
                             )
                             desc.tier = SIOQ_TIER_TRELLIS_I8
                             desc.act_mode = SIOQ_ACT_I8_ROT
@@ -1279,13 +1299,14 @@ def pack_safetensors_model_to_sioq(
     finally:
         lib.sioq_reader_close(reader)
 
-    # Stamp weights_sha256 + SIOQ_HDR_FLAG_WEIGHTS_SHA256 + recomputed header_crc32 into each 256B header
+    # Stamp weights_sha256 + SIOQ_HDR_FLAG_WEIGHTS_SHA256 (+ optional LAYER_MAJOR_HESSIAN) + recomputed header_crc32
+    extra_hdr_flags = SIOQ_HDR_FLAG_WEIGHTS_SHA256 | ((1 << 9) if used_hessian else 0)
     for s_idx in range(shard_count):
         sp = out_path / f"model-{s_idx:05d}.sioq"
         with open(sp, "r+b") as fh:
             hdr = bytearray(fh.read(256))
             old_flags = struct.unpack_from("<I", hdr, 64)[0]
-            struct.pack_into("<I", hdr, 64, old_flags | SIOQ_HDR_FLAG_WEIGHTS_SHA256)
+            struct.pack_into("<I", hdr, 64, old_flags | extra_hdr_flags)
             hdr[104:136] = wt_sha_bytes
             struct.pack_into("<I", hdr, 68, 0)
             crc = int(lib.sioq_crc32c(ctypes.c_char_p(bytes(hdr)), ctypes.c_size_t(256), ctypes.c_uint32(0)))
@@ -1341,6 +1362,18 @@ def pack_safetensors_model_to_sioq(
             f"dense={d_tier}, expert={e_tier}, weights_sha256={wt_sha_bytes.hex()[:16]}..., "
             f"verified={result['verified']})"
         )
+    if heal_scales_out is not None:
+        import sioq_heal_scales as hs
+        heal_res = hs.heal_sioq_scales(
+            base_dir=out_path,
+            ref_safetensors=input_path,
+            out_overlay_path=heal_scales_out,
+            h_diag_by_tensor=h_diag_map if h_diag_map else None,
+            lib_path=lib_path,
+            quiet=quiet,
+        )
+        result["scale_overlay"] = heal_res
+
     return result
 
 
@@ -1396,7 +1429,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--stage-only", action="store_true", help="Only stage .part files into --work-dir without assembling shards")
     parser.add_argument("--only-layers", default=None, help="Comma-separated layer IDs/ranges (e.g. '-1,0-7') for --stage-only workers")
     parser.add_argument("--state-bits", type=int, choices=(12, 16), default=12, help="POP25 trellis state bits (12 or 16)")
-    parser.add_argument("--gpu", action="store_true", help="Use Metal GPU 12-bit Viterbi encoder when available")
+    parser.add_argument("--gpu", action="store_true", help="Use Metal/CUDA GPU 12b/16b Viterbi + LS refit encoder when available")
+    parser.add_argument("--hessian-diag", default=None, help="Optional JSON mapping tensor names to per-input-channel diagonal Hessian E[x_j^2]")
+    parser.add_argument("--heal-scales", default=None, help="Optional output path for post-pack .sioq-scales (SIOQSC01) calibration overlay")
     parser.add_argument("--quiet", action="store_true", help="Suppress progress summary")
     args = parser.parse_args(argv)
 
@@ -1421,6 +1456,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         only_layers=parse_only_layers(args.only_layers),
         state_bits=args.state_bits,
         use_gpu=args.gpu,
+        hessian_diag_path=args.hessian_diag,
+        heal_scales_out=args.heal_scales,
     )
     return 0
 

@@ -28,6 +28,28 @@ inline half sioq_eval_codebook_12b(uint s12, uint codebook) {
     return sioq_pop25_to_half(ushort(s12 << 4u));
 }
 
+inline half sioq_eval_codebook_16b(uint s16, uint codebook) {
+    (void)codebook;
+    return sioq_pop25_to_half(ushort(s16));
+}
+
+inline float sioq_eval_codebook_f32(uint st, uint state_bits, uint codebook) {
+    (void)codebook;
+    const ushort s16 = (state_bits == 16u) ? ushort(st) : ushort(st << 4u);
+    return float(sioq_pop25_eval_i8(s16));
+}
+
+inline uint sioq_read_window_ring(const thread uint* wd, uint nw, uint bit_pos, uint state_bits) {
+    const uint widx = bit_pos >> 5u;
+    const uint boff = bit_pos & 31u;
+    uint val = wd[widx] >> boff;
+    if (boff + state_bits > 32u) {
+        const uint w1 = wd[(widx + 1u < nw) ? (widx + 1u) : 0u];
+        val |= w1 << (32u - boff);
+    }
+    return val & ((1u << state_bits) - 1u);
+}
+
 // ============================================================================
 // 1. Exact 2D FWHT-128 + Per-Tile RMS Scale Kernel (1 TG per 128x128 tile)
 //    Matches src/core/sioq_math.c:sioq_fwht128_2d_forward() bit-closely!
@@ -486,19 +508,12 @@ struct SioqPackStripesParams {
     uint open_chain;
     uint codebook;
     uint compute_snr;
-    uint pad0;
+    uint state_bits; // 12 or 16 (0 defaults to 12 for ABI compatibility)
     uint pad1;
 };
 
 inline uint sioq_read_window_ring12(const thread uint* wd, uint nw, uint bit_pos) {
-    const uint widx = bit_pos >> 5u;
-    const uint boff = bit_pos & 31u;
-    uint val = wd[widx] >> boff;
-    if (boff + 12u > 32u) {
-        const uint w1 = wd[(widx + 1u < nw) ? (widx + 1u) : 0u];
-        val |= w1 << (32u - boff);
-    }
-    return val & 0x0FFFu;
+    return sioq_read_window_ring(wd, nw, bit_pos, 12u);
 }
 
 kernel void sioq_pack_stripes_gpu(
@@ -564,6 +579,8 @@ kernel void sioq_pack_stripes_gpu(
 
     // Optional post-pack decode verification & exact SNR accumulation on GPU
     if (params.compute_snr != 0u) {
+        const uint s_bits = (params.state_bits == 16u) ? 16u : 12u;
+        const uint s_mask = (1u << s_bits) - 1u;
         uint pat[4];
         sioq_viterbi_rate_pat(nw, pat);
         const float sc = vec_scales_f32[vec_idx];
@@ -573,13 +590,13 @@ kernel void sioq_pack_stripes_gpu(
         float err = 0.0f;
 
         if (params.open_chain != 0u) {
-            uint st = uint(seed_v) & 0x0FFFu;
+            uint st = uint(seed_v) & s_mask;
             uint bp = 0u;
             for (uint t = 0u; t < 128u; ++t) {
                 const uint k = pat[t & 3u];
                 const uint u = sioq_read_nbits(wd, bp, k);
-                st = ((st << k) | u) & 0x0FFFu;
-                const float w_hat = float(sioq_eval_codebook_12b(st, params.codebook)) * sc;
+                st = ((st << k) | u) & s_mask;
+                const float w_hat = sioq_eval_codebook_f32(st, s_bits, params.codebook) * sc;
                 const float r_val = w_ref[t];
                 const float d = r_val - w_hat;
                 sig += r_val * r_val;
@@ -593,8 +610,8 @@ kernel void sioq_pack_stripes_gpu(
                 const uint k = pat[t & 3u];
                 end_bit += k;
                 const uint rev_pos = total_bits - end_bit;
-                const uint st = sioq_read_window_ring12(wd, nw, rev_pos);
-                const float w_hat = float(sioq_eval_codebook_12b(st, params.codebook)) * sc;
+                const uint st = sioq_read_window_ring(wd, nw, rev_pos, s_bits);
+                const float w_hat = sioq_eval_codebook_f32(st, s_bits, params.codebook) * sc;
                 const float r_val = w_ref[t];
                 const float d = r_val - w_hat;
                 sig += r_val * r_val;
@@ -760,4 +777,406 @@ kernel void sioq_hessian_prox_step_gpu(
     const float4 grad4 = sioq_simd_fwht128(h_step * r_unrot_use4, lane);
     const float4 z4    = w_hat_use4 - grad4;
     ((device float4*)(W_target_out + ulong(vec_idx) * 128ul))[lane] = z4;
+}
+
+// ============================================================================
+// 5. Exact Per-128x128-Tile Closed-Form Least-Squares Scale Refit Kernel
+//    Solves alpha* = argmin_alpha ||W_rot_tile - alpha * Q_tile||_F^2
+//                  = half( sum(w * q) / sum(q^2) )
+//    Strictly monotonic MSE reduction on every tile for both 12b and 16b!
+//    Grid: (tc_count, tr_count, 1), Threads/TG: (128, 1, 1)
+// ============================================================================
+
+struct SioqLsRefitParams {
+    uint tr_count;
+    uint tc_count;
+    uint rate_q4;
+    uint open_chain;
+    uint codebook;
+    uint state_bits; // 12 or 16
+    uint pad0;
+    uint pad1;
+};
+
+kernel void sioq_tile_ls_refit_gpu(
+    device const float*         W_rot_vecs      [[buffer(0)]], // [num_groups * 32, 128]
+    device const uint*          words_in        [[buffer(1)]], // [num_groups * 32, rate_q4]
+    device const ushort*        seeds_in        [[buffer(2)]], // [num_groups * 32]
+    device ushort*              tile_scales_f16 [[buffer(3)]], // [tr_count * tc_count] (in/out)
+    device float*               vec_scales_f32  [[buffer(4)]], // [num_groups * 32] (out)
+    constant SioqLsRefitParams& params          [[buffer(5)]],
+    uint2                       tgid            [[threadgroup_position_in_grid]],
+    uint                        tid             [[thread_index_in_threadgroup]],
+    uint                        sgi             [[simdgroup_index_in_threadgroup]],
+    uint                        lane            [[thread_index_in_simdgroup]])
+{
+    const uint tc = tgid.x;
+    const uint tr = tgid.y;
+    if (tc >= params.tc_count || tr >= params.tr_count) {
+        return;
+    }
+
+    const uint nw = params.rate_q4;
+    const uint s_bits = (params.state_bits == 16u) ? 16u : 12u;
+    const uint s_mask = (1u << s_bits) - 1u;
+
+    const uint sg_idx  = (tr * 4u + (tid >> 5u)) * params.tc_count + tc;
+    const uint vec_idx = sg_idx * 32u + (tid & 31u);
+
+    uint wd[16];
+    const device uint* wptr = words_in + ulong(vec_idx) * ulong(nw);
+    for (uint w = 0u; w < nw; ++w) {
+        wd[w] = wptr[w];
+    }
+
+    uint pat[4];
+    sioq_viterbi_rate_pat(nw, pat);
+
+    const device float* w_ref = W_rot_vecs + ulong(vec_idx) * 128ul;
+    float dot_wq = 0.0f;
+    float dot_qq = 0.0f;
+
+    if (params.open_chain != 0u) {
+        uint st = uint(seeds_in[vec_idx]) & s_mask;
+        uint bp = 0u;
+        for (uint t = 0u; t < 128u; ++t) {
+            const uint k = pat[t & 3u];
+            const uint u = sioq_read_nbits(wd, bp, k);
+            st = ((st << k) | u) & s_mask;
+            const float qv = sioq_eval_codebook_f32(st, s_bits, params.codebook);
+            const float wv = w_ref[t];
+            dot_wq = fma(wv, qv, dot_wq);
+            dot_qq = fma(qv, qv, dot_qq);
+            bp += k;
+        }
+    } else {
+        const uint total_bits = nw * 32u;
+        uint end_bit = 0u;
+        for (uint t = 0u; t < 128u; ++t) {
+            const uint k = pat[t & 3u];
+            end_bit += k;
+            const uint rev_pos = total_bits - end_bit;
+            const uint st = sioq_read_window_ring(wd, nw, rev_pos, s_bits);
+            const float qv = sioq_eval_codebook_f32(st, s_bits, params.codebook);
+            const float wv = w_ref[t];
+            dot_wq = fma(wv, qv, dot_wq);
+            dot_qq = fma(qv, qv, dot_qq);
+        }
+    }
+
+    threadgroup float tg_wq[4];
+    threadgroup float tg_qq[4];
+    const float sg_wq = simd_sum(dot_wq);
+    const float sg_qq = simd_sum(dot_qq);
+    if (lane == 0u) {
+        tg_wq[sgi] = sg_wq;
+        tg_qq[sgi] = sg_qq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float tot_wq = (tg_wq[0] + tg_wq[1]) + (tg_wq[2] + tg_wq[3]);
+    const float tot_qq = (tg_qq[0] + tg_qq[1]) + (tg_qq[2] + tg_qq[3]);
+
+    const uint tile_idx = tr * params.tc_count + tc;
+    half sc_h = as_type<half>(tile_scales_f16[tile_idx]);
+    if (tot_qq > 1e-12f && tot_wq > 0.0f) {
+        const float opt_sc = tot_wq / tot_qq;
+        if (isfinite(opt_sc) && opt_sc > 0.0f && opt_sc <= 65504.0f) {
+            sc_h = half(opt_sc);
+        }
+    }
+    const float sc_f = float(sc_h);
+    if (tid == 0u) {
+        tile_scales_f16[tile_idx] = as_type<ushort>(sc_h);
+    }
+    vec_scales_f32[vec_idx] = sc_f;
+}
+
+// ============================================================================
+// 6. Full 16-Bit (65,536-State) Procedural-POP25 GPU Viterbi Encoder
+//    - 256 threads/TG (8 simdgroups), 1 TG per 128-weight vector
+//    - Zero codebook LUT reads: POP25 evaluated inline in 2 integer ops!
+//    - Nibble-packed backpointers + per-step min-shift FP16 precision lock
+//    - Interior-seam 2-pass closed ring128 (100% closed rings, +0.5-0.8 dB over 12b!)
+// ============================================================================
+
+template <uint K_BITS>
+inline float sioq_viterbi_step_16b_unrolled(
+    const device half* cost_cur,
+    device half*       cost_nxt,
+    device uchar*      bp_row,
+    float              wn,
+    float              step_shift,
+    bool               write_bp,
+    uint               tid)
+{
+    constexpr uint K = 1u << K_BITS;
+    constexpr uint M = 65536u >> K_BITS;
+    constexpr uint M_HALF = M >> 1u;
+    constexpr uint PAIRS_PER_T = M_HALF >> 8u; // 32 (k=2), 16 (k=3), 8 (k=4)
+    constexpr uint VEC4_PER_BASE = K >> 2u;    // 1 (k=2), 2 (k=3), 4 (k=4)
+
+    const device half2* cur2 = (const device half2*)cost_cur;
+    device half4*       nxt4 = (device half4*)cost_nxt;
+
+    const float4 wn4 = float4(wn);
+    float my_min = 60000.0f;
+
+    for (uint p = 0u; p < PAIRS_PER_T; ++p) {
+        const uint byte_idx = p * 256u + tid;
+        const half2 c0 = cur2[byte_idx];
+        float b0 = float(c0.x);
+        float b1 = float(c0.y);
+        uint hi0 = 0u;
+        uint hi1 = 0u;
+
+        #pragma unroll
+        for (uint hi = 1u; hi < K; ++hi) {
+            const half2 vc = cur2[byte_idx + hi * M_HALF];
+            const float v0 = float(vc.x);
+            const float v1 = float(vc.y);
+            if (v0 < b0) { b0 = v0; hi0 = hi; }
+            if (v1 < b1) { b1 = v1; hi1 = hi; }
+        }
+
+        if (write_bp) {
+            bp_row[byte_idx] = uchar(hi0 | (hi1 << 4u));
+        }
+
+        const bool ok0 = (b0 < 50000.0f);
+        const bool ok1 = (b1 < 50000.0f);
+        const float bc0 = ok0 ? max(0.0f, b0 - step_shift) : 60000.0f;
+        const float bc1 = ok1 ? max(0.0f, b1 - step_shift) : 60000.0f;
+
+        const uint base0 = byte_idx << 1u;
+        const uint base1 = base0 + 1u;
+        const uint out4_base0 = base0 * VEC4_PER_BASE;
+        const uint out4_base1 = base1 * VEC4_PER_BASE;
+
+        if (ok0) {
+            const float4 vbc0 = float4(bc0);
+            const uint s_base0 = base0 << K_BITS;
+            #pragma unroll
+            for (uint q = 0u; q < VEC4_PER_BASE; ++q) {
+                const uint s0 = s_base0 + (q << 2u);
+                const float4 lut4 = float4(
+                    float(sioq_pop25_eval_i8(ushort(s0 + 0u))),
+                    float(sioq_pop25_eval_i8(ushort(s0 + 1u))),
+                    float(sioq_pop25_eval_i8(ushort(s0 + 2u))),
+                    float(sioq_pop25_eval_i8(ushort(s0 + 3u))));
+                const float4 d = wn4 - lut4;
+                const float4 c = min(float4(49000.0f), fma(d, d, vbc0));
+                nxt4[out4_base0 + q] = half4(c);
+                my_min = min(my_min, min(min(c.x, c.y), min(c.z, c.w)));
+            }
+        } else {
+            #pragma unroll
+            for (uint q = 0u; q < VEC4_PER_BASE; ++q) {
+                nxt4[out4_base0 + q] = half4(60000.0h);
+            }
+        }
+
+        if (ok1) {
+            const float4 vbc1 = float4(bc1);
+            const uint s_base1 = base1 << K_BITS;
+            #pragma unroll
+            for (uint q = 0u; q < VEC4_PER_BASE; ++q) {
+                const uint s1 = s_base1 + (q << 2u);
+                const float4 lut4 = float4(
+                    float(sioq_pop25_eval_i8(ushort(s1 + 0u))),
+                    float(sioq_pop25_eval_i8(ushort(s1 + 1u))),
+                    float(sioq_pop25_eval_i8(ushort(s1 + 2u))),
+                    float(sioq_pop25_eval_i8(ushort(s1 + 3u))));
+                const float4 d = wn4 - lut4;
+                const float4 c = min(float4(49000.0f), fma(d, d, vbc1));
+                nxt4[out4_base1 + q] = half4(c);
+                my_min = min(my_min, min(min(c.x, c.y), min(c.z, c.w)));
+            }
+        } else {
+            #pragma unroll
+            for (uint q = 0u; q < VEC4_PER_BASE; ++q) {
+                nxt4[out4_base1 + q] = half4(60000.0h);
+            }
+        }
+    }
+
+    return my_min;
+}
+
+kernel void sioq_viterbi_encode_16b(
+    device const float*            W_in         [[buffer(0)]], // [num_vecs, 128]
+    device const float*            scales       [[buffer(1)]], // [num_vecs]
+    device uint*                   words_out    [[buffer(2)]], // [num_vecs, rate_q4]
+    device ushort*                 seeds_out    [[buffer(3)]], // [num_vecs]
+    device uchar*                  bp_scratch   [[buffer(4)]], // [num_vecs, 128 * bp_stride_16b]
+    device half*                   cost_scratch [[buffer(5)]], // [num_vecs, 2, 65536]
+    constant SioqViterbiEncParams& params       [[buffer(6)]],
+    uint                           tgid         [[threadgroup_position_in_grid]],
+    uint                           tid          [[thread_index_in_threadgroup]],
+    uint                           sgi          [[simdgroup_index_in_threadgroup]],
+    uint                           lane         [[thread_index_in_simdgroup]])
+{
+    if (tgid >= params.num_vecs) {
+        return;
+    }
+
+    threadgroup float tg_w[128];
+    threadgroup float tg_min_val[256];
+    threadgroup uint  tg_min_idx[256];
+    threadgroup float tg_sg_min[2][8];
+    threadgroup uint  tg_pinned_state;
+
+    const float sc = scales[tgid];
+    const float inv_sc = (sc > 1e-30f) ? (1.0f / sc) : 0.0f;
+    if (tid < 128u) {
+        tg_w[tid] = W_in[ulong(tgid) * 128ul + ulong(tid)] * inv_sc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint pat[4];
+    sioq_viterbi_rate_pat(params.rate_q4, pat);
+    const uint nw = params.rate_q4;
+
+    const uint bp_stride = (nw == 16u) ? 2048u : ((nw >= 12u) ? 4096u : 8192u);
+    const ulong bp_vec_base = ulong(tgid) * (128ul * ulong(bp_stride));
+    device half* cost0 = cost_scratch + ulong(tgid) * 131072ul;
+    device half* cost1 = cost0 + 65536ul;
+
+    const uint num_passes = (params.open_chain != 0u) ? 1u : 2u;
+    uint pinned_state = 0u;
+
+    for (uint pass = 0u; pass < num_passes; ++pass) {
+        for (uint s = tid; s < 65536u; s += 256u) {
+            if (pass == 0u) {
+                cost0[s] = half(0.0h);
+            } else {
+                cost0[s] = (s == pinned_state) ? half(0.0h) : half(60000.0h);
+            }
+        }
+        if (tid < 8u) {
+            tg_sg_min[0][tid] = 0.0f;
+            tg_sg_min[1][tid] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+        uint cur = 0u;
+        const bool ring_p0 = (params.open_chain == 0u && pass == 0u);
+
+        for (uint step = 0u; step < 128u; ++step) {
+            const uint t_eff = ring_p0 ? ((step + 64u) & 127u) : step;
+            const uint k = pat[t_eff & 3u];
+            const float wn = tg_w[t_eff];
+            const uint nxt = 1u - cur;
+            const bool write_bp = (pass == num_passes - 1u) || (ring_p0 && step >= 64u);
+
+            const float m0 = min(min(tg_sg_min[cur][0], tg_sg_min[cur][1]),
+                                 min(tg_sg_min[cur][2], tg_sg_min[cur][3]));
+            const float m1 = min(min(tg_sg_min[cur][4], tg_sg_min[cur][5]),
+                                 min(tg_sg_min[cur][6], tg_sg_min[cur][7]));
+            const float step_shift = min(m0, m1);
+
+            const device half* c_in  = (cur == 0u) ? cost0 : cost1;
+            device half*       c_out = (nxt == 0u) ? cost0 : cost1;
+            device uchar*      bp_row = bp_scratch + bp_vec_base + ulong(t_eff) * ulong(bp_stride);
+
+            float my_min;
+            if (k == 3u) {
+                my_min = sioq_viterbi_step_16b_unrolled<3u>(c_in, c_out, bp_row, wn, step_shift, write_bp, tid);
+            } else if (k == 4u) {
+                my_min = sioq_viterbi_step_16b_unrolled<4u>(c_in, c_out, bp_row, wn, step_shift, write_bp, tid);
+            } else {
+                my_min = sioq_viterbi_step_16b_unrolled<2u>(c_in, c_out, bp_row, wn, step_shift, write_bp, tid);
+            }
+
+            const float sg_m = simd_min(my_min);
+            if (lane == 0u) {
+                tg_sg_min[nxt][sgi] = sg_m;
+            }
+            cur = nxt;
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        }
+
+        if (pass == 0u) {
+            const device half* c_final = (cur == 0u) ? cost0 : cost1;
+            float lmin = 1e30f;
+            uint  lidx = 0u;
+            for (uint s = tid; s < 65536u; s += 256u) {
+                const float v = float(c_final[s]);
+                if (v < lmin) {
+                    lmin = v;
+                    lidx = s;
+                }
+            }
+            tg_min_val[tid] = lmin;
+            tg_min_idx[tid] = lidx;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+                if (tid < stride) {
+                    if (tg_min_val[tid + stride] < tg_min_val[tid]) {
+                        tg_min_val[tid] = tg_min_val[tid + stride];
+                        tg_min_idx[tid] = tg_min_idx[tid + stride];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (ring_p0) {
+                if (tid == 0u) {
+                    uint s = tg_min_idx[0];
+                    for (int t = 63; t >= 0; --t) {
+                        const uint k = pat[uint(t) & 3u];
+                        const uint base = s >> k;
+                        const uchar bpb = bp_scratch[bp_vec_base + ulong(t) * ulong(bp_stride) + ulong(base >> 1u)];
+                        const uint hi = ((base & 1u) != 0u) ? uint(bpb >> 4u) : uint(bpb & 0x0Fu);
+                        s = base | (hi << (16u - k));
+                    }
+                    tg_pinned_state = s & 0xFFFFu;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                pinned_state = tg_pinned_state;
+            } else {
+                pinned_state = tg_min_idx[0];
+            }
+        }
+    }
+
+    if (tid == 0u) {
+        uchar sym[128];
+        uint s = pinned_state;
+        for (int t = 127; t >= 0; --t) {
+            const uint k = pat[uint(t) & 3u];
+            const uint mask = (1u << k) - 1u;
+            sym[t] = uchar(s & mask);
+            const uint base = s >> k;
+            const uchar bpb = bp_scratch[bp_vec_base + ulong(t) * ulong(bp_stride) + ulong(base >> 1u)];
+            const uint hi = ((base & 1u) != 0u) ? uint(bpb >> 4u) : uint(bpb & 0x0Fu);
+            s = base | (hi << (16u - k));
+        }
+        seeds_out[tgid] = ushort(s & 0xFFFFu);
+
+        uint out_w[16];
+        #pragma unroll
+        for (uint w = 0u; w < 16u; ++w) out_w[w] = 0u;
+
+        const bool rev_win = (params.open_chain == 0u);
+        const uint total_bits = nw * 32u;
+        uint end_bit = 0u;
+        for (uint t = 0u; t < 128u; ++t) {
+            const uint k = pat[t & 3u];
+            const uint u = uint(sym[t]) & ((1u << k) - 1u);
+            const uint bit_pos = rev_win ? (total_bits - (end_bit + k)) : end_bit;
+            const uint widx = bit_pos >> 5u;
+            const uint boff = bit_pos & 31u;
+            out_w[widx] |= (u << boff);
+            if (boff + k > 32u) {
+                out_w[widx + 1u] |= (u >> (32u - boff));
+            }
+            end_bit += k;
+        }
+        device uint* dst = words_out + ulong(tgid) * ulong(nw);
+        for (uint w = 0u; w < nw; ++w) {
+            dst[w] = out_w[w];
+        }
+    }
 }

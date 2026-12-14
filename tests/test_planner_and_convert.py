@@ -784,6 +784,7 @@ class TestV09UnifiedPackerSageAndRepack(unittest.TestCase):
     def test_v09_canonical_pack_and_cross_abi_repack(self) -> None:
         if not conv.default_dylib_path().exists():
             self.skipTest("libsioq shared library not built")
+        import json
         import random
         import struct
         import sioq_pack_model as pack_mod
@@ -969,6 +970,7 @@ class TestV09UnifiedPackerSageAndRepack(unittest.TestCase):
     def test_resumable_part_cache_and_corrupt_recovery(self) -> None:
         if not conv.default_dylib_path().exists():
             self.skipTest("libsioq shared library not built")
+        import json
         import random
         import struct
         import sioq_pack_model as pack_mod
@@ -1134,6 +1136,56 @@ class TestV09UnifiedPackerSageAndRepack(unittest.TestCase):
             self.assertEqual(h_res["target_weights_sha256"], r_base["weights_sha256"])
             self.assertGreaterEqual(h_res["tensors"][0]["snr_after_db"], h_res["tensors"][0]["snr_before_db"])
             self.assertLess(h_res["overlay_bytes"], 8192)
+
+    def test_v092_gpu_16b_hessian_and_heal_scales(self) -> None:
+        if not conv.default_dylib_path().exists() or not conv.default_gpu_dylib_path().exists():
+            self.skipTest("libsioq and libsioq_gpu shared libraries required")
+        import json
+        import random
+        import struct
+        import sioq_pack_model as pack_mod
+
+        rng = random.Random(20261214)
+        rows, cols = 128, 256
+        raw_o = struct.pack(f"<{rows * cols}f", *[rng.gauss(0.0, 0.04) for _ in range(rows * cols)])
+        raw_e = struct.pack(f"<{rows * cols}f", *[rng.gauss(0.0, 0.04) for _ in range(rows * cols)])
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            sf = td_p / "v092_gpu.safetensors"
+            conv.write_mock_safetensors(
+                sf,
+                {
+                    "model.layers.0.self_attn.o_proj.weight": ("F32", [rows, cols], raw_o),
+                    "model.layers.0.mlp.experts.0.down_proj.weight": ("F32", [rows, cols], raw_e),
+                },
+            )
+            ov = td_p / "v092.sioq-scales"
+            r1 = pack_mod.pack_safetensors_model_to_sioq(
+                sf, td_p / "out16", abi="nax", dense_tier="HI4_ROW_U4", expert_tier="POP25_300",
+                state_bits=16, use_gpu=True, heal_scales_out=ov, verify=True, quiet=True,
+            )
+            self.assertTrue(r1["verified"])
+            self.assertTrue(ov.is_file())
+            by_name = {t["name"]: t for t in r1["tensors"]}
+            self.assertEqual(by_name["model.layers.0.self_attn.o_proj.weight"]["rotation"], 2)
+
+            hd = td_p / "hdiag.json"
+            hd.write_text(
+                json.dumps({
+                    "model.layers.0.mlp.experts.0.down_proj.weight": [
+                        10.0 if c < 32 else 1.0 for c in range(cols)
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            r2 = pack_mod.pack_safetensors_model_to_sioq(
+                sf, td_p / "out_hess", abi="nax", dense_tier="HI4_ROW_U4", expert_tier="POP25_250",
+                state_bits=12, use_gpu=True, hessian_diag_path=hd, verify=True, quiet=True,
+            )
+            self.assertTrue(r2["verified"])
+            hdr = (td_p / "out_hess" / "model-00000.sioq").read_bytes()[:256]
+            flags = struct.unpack_from("<I", hdr, 64)[0]
+            self.assertNotEqual(flags & (1 << 9), 0)
 
 
 if __name__ == "__main__":

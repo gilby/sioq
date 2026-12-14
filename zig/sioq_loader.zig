@@ -27,7 +27,7 @@ pub const VERSION_MAJOR_V6: u16 = 6;
 pub const VERSION_MAJOR_V7: u16 = 7;
 pub const VERSION_MAJOR_V8: u16 = 8;
 pub const VERSION_MAJOR_V9: u16 = 9;
-pub const VERSION_MINOR: u16 = 1;
+pub const VERSION_MINOR: u16 = 2;
 
 pub const MAX_NAME_LEN: usize = 128;
 pub const MAX_SHARDS: usize = 64;
@@ -59,6 +59,7 @@ pub const HdrFlags = struct {
     pub const HAS_AUX_REQUIRED: u32 = 1 << 22;
     pub const HAS_AUX_OPTIONAL: u32 = 1 << 23;
     pub const CANONICAL: u32 = 1 << 24;
+    pub const HOT_COMPANION: u32 = 1 << 25;
 };
 
 pub const TensorFlags = struct {
@@ -124,6 +125,7 @@ pub const AuxSubtype = enum(u8) {
     none = 0,
     draft_vocab_map = 1,
     ple_table = 2,
+    expert_sensitivity = 3,
 };
 
 pub const PleEncoding = enum(u8) {
@@ -378,6 +380,115 @@ pub const AUX_KNOWN_MASK_V8: u32 =
     (@as(u32, 1) << @intFromEnum(AuxSubtype.draft_vocab_map)) |
     (@as(u32, 1) << @intFromEnum(AuxSubtype.ple_table));
 pub const AUX_KNOWN_MASK_V9: u32 = AUX_KNOWN_MASK_V8;
+pub const AUX_KNOWN_MASK_V092: u32 = AUX_KNOWN_MASK_V9 |
+    (@as(u32, 1) << @intFromEnum(AuxSubtype.expert_sensitivity));
+
+pub const HI_COMPANION_MAGIC: u64 = 0x31304948514F4953; // "SIOQHI01" LE
+pub const HI_HEADER_VERSION: u16 = 1;
+pub const HI_ALIGN_UNIVERSAL: u32 = 65536;
+pub const HI_FLAG_SEALED: u32 = 1 << 0;
+pub const HI_FLAG_SCALE_SHARED: u32 = 1 << 1;
+pub const HI_FLAG_DOWN_SPLIT_ALIGNED: u32 = 1 << 2;
+pub const HI_FLAG_HAS_LAYER_MAP: u32 = 1 << 3;
+pub const HI_FLAG_HAS_EXPERT_CRC32: u32 = 1 << 4;
+
+pub const HiCompanionKind = enum(u16) {
+    full_replace = 0,
+    refinement_plane = 1,
+    neuron_subslab = 2,
+};
+
+pub const HiCompanionHeader = extern struct {
+    magic: u64,
+    version_major: u16,
+    version_minor: u16,
+    header_bytes: u32,
+    layout_abi: u32,
+    payload_align_bytes: u32,
+    cold_tier: u32,
+    hot_tier: u32,
+    companion_kind: u16,
+    scale_mode: u16,
+    rotation: u16,
+    group_size: u16,
+    flags: u32,
+    num_model_layers: u32,
+    num_moe_layers: u32,
+    first_moe_layer: u32,
+    num_experts: u32,
+    hidden_dim: u32,
+    moe_inter_dim: u32,
+    sub_n_cols: u32,
+    rot_seed_crc32: u32,
+    _pad0: u32,
+    file_bytes: u64,
+    payload_offset: u64,
+    up_bytes: u64,
+    dn_bytes: u64,
+    expert_stride: u64,
+    layer_map_offset: u64,
+    expert_crc_offset: u64,
+    target_weights_sha256: [32]u8,
+    header_crc32: u32,
+    reserved: [84]u8,
+};
+
+comptime {
+    if (@sizeOf(HiCompanionHeader) != 256) @compileError("HiCompanionHeader must be 256 bytes");
+}
+
+pub const SENS_MAGIC: u64 = 0x31534E4553514953; // "SIQSENS1" LE
+pub const SENS_HEADER_VERSION: u32 = 1;
+
+pub const ExpertSensHeader = extern struct {
+    magic: u64,
+    version: u32,
+    metric_id: u32,
+    num_model_layers: u32,
+    num_experts: u32,
+    cold_tier: u32,
+    hot_tier: u32,
+    shrinkage_kappa: f32,
+    flags: u32,
+    data_offset: u64,
+    header_crc32: u32,
+    reserved: [12]u8,
+};
+
+comptime {
+    if (@sizeOf(ExpertSensHeader) != 64) @compileError("ExpertSensHeader must be 64 bytes");
+}
+
+pub fn validateHiCompanion(buf: []const u8, expected_sha: ?[32]u8) LoaderError!HiCompanionHeader {
+    if (buf.len < @sizeOf(HiCompanionHeader)) return error.InvalidArg;
+    var hdr: HiCompanionHeader = undefined;
+    @memcpy(std.mem.asBytes(&hdr), buf[0..@sizeOf(HiCompanionHeader)]);
+    if (hdr.magic != HI_COMPANION_MAGIC) return error.BadMagic;
+    if (hdr.version_major != HI_HEADER_VERSION or hdr.header_bytes != @sizeOf(HiCompanionHeader)) return error.Unsupported;
+    if ((hdr.flags & HI_FLAG_SEALED) == 0) return error.InvalidArg;
+    const stored = hdr.header_crc32;
+    hdr.header_crc32 = 0;
+    if (crc32c(std.mem.asBytes(&hdr), 0) != stored) return error.BadCrc;
+    hdr.header_crc32 = stored;
+    if (hdr.file_bytes != buf.len) return error.InvalidArg;
+    if (hdr.payload_align_bytes < HI_ALIGN_UNIVERSAL or (hdr.payload_align_bytes & (hdr.payload_align_bytes - 1)) != 0) return error.InvalidArg;
+    if (hdr.companion_kind > @intFromEnum(HiCompanionKind.neuron_subslab)) return error.Unsupported;
+    _ = std.enums.fromInt(Tier, hdr.hot_tier) orelse return error.Unsupported;
+    _ = std.enums.fromInt(Tier, hdr.cold_tier) orelse return error.Unsupported;
+    if (hdr.num_model_layers == 0 or hdr.num_moe_layers == 0 or hdr.num_moe_layers > hdr.num_model_layers or hdr.num_experts == 0 or hdr.hidden_dim == 0 or hdr.moe_inter_dim == 0 or hdr.sub_n_cols == 0 or hdr.sub_n_cols > hdr.moe_inter_dim) return error.InvalidArg;
+    var acc: u8 = 0;
+    for (hdr.target_weights_sha256) |b| acc |= b;
+    if (acc == 0) return error.InvalidArg;
+    if (expected_sha) |es| {
+        if (!std.mem.eql(u8, &hdr.target_weights_sha256, &es)) return error.InvalidArg;
+    }
+    if (hdr.expert_stride == 0 or (hdr.expert_stride & (@as(u64, hdr.payload_align_bytes) - 1)) != 0) return error.InvalidArg;
+    if (hdr.up_bytes > hdr.expert_stride or hdr.dn_bytes > hdr.expert_stride - hdr.up_bytes) return error.InvalidArg;
+    if (hdr.payload_offset < @sizeOf(HiCompanionHeader) or (hdr.payload_offset & (@as(u64, hdr.payload_align_bytes) - 1)) != 0 or hdr.payload_offset > hdr.file_bytes) return error.InvalidArg;
+    const total_records: u64 = @as(u64, hdr.num_moe_layers) * @as(u64, hdr.num_experts);
+    if (total_records > (hdr.file_bytes - hdr.payload_offset) / hdr.expert_stride) return error.InvalidArg;
+    return hdr;
+}
 
 pub const LayoutAbi = enum(u32) {
     default = 0,
@@ -622,7 +733,7 @@ pub const SioqLoader = struct {
     descs: []const TensorDesc,
 
     pub fn open(dir_path: []const u8) LoaderError!SioqLoader {
-        return openWithCaps(dir_path, VERSION_MAJOR_V9, AUX_KNOWN_MASK_V9, false);
+        return openWithCaps(dir_path, VERSION_MAJOR_V9, AUX_KNOWN_MASK_V092, false);
     }
 
     pub fn openWithCaps(
@@ -1208,4 +1319,60 @@ test "sioq_loader v0.9.1 nf4_row PLE codec and scale-only overlay" {
     const nan_e4m3 = [_]u8{ 0x38, 0x7F };
     try std.testing.expect(scaleBufferIsFinite(.e4m3, &ok_e4m3));
     try std.testing.expect(!scaleBufferIsFinite(.e4m3, &nan_e4m3));
+}
+
+test "sioq_loader v0.9.2 SIOQHI01 companion validation" {
+    const alloc = std.testing.allocator;
+    const sha: [32]u8 = @splat(0xAB);
+    const fsz: usize = 65536 + 2 * 4 * 65536;
+    const buf = try alloc.alloc(u8, fsz);
+    defer alloc.free(buf);
+    @memset(buf, 0);
+
+    var hdr: HiCompanionHeader = std.mem.zeroes(HiCompanionHeader);
+    hdr.magic = HI_COMPANION_MAGIC;
+    hdr.version_major = HI_HEADER_VERSION;
+    hdr.header_bytes = @sizeOf(HiCompanionHeader);
+    hdr.layout_abi = @intFromEnum(LayoutAbi.nv_sm12x);
+    hdr.payload_align_bytes = HI_ALIGN_UNIVERSAL;
+    hdr.cold_tier = @intFromEnum(Tier.nvfp4);
+    hdr.hot_tier = @intFromEnum(Tier.fp6_e2m3);
+    hdr.companion_kind = @intFromEnum(HiCompanionKind.refinement_plane);
+    hdr.flags = HI_FLAG_SEALED | HI_FLAG_SCALE_SHARED;
+    hdr.num_model_layers = 4;
+    hdr.num_moe_layers = 2;
+    hdr.first_moe_layer = 2;
+    hdr.num_experts = 4;
+    hdr.hidden_dim = 2048;
+    hdr.moe_inter_dim = 512;
+    hdr.sub_n_cols = 512;
+    hdr.file_bytes = fsz;
+    hdr.payload_offset = 65536;
+    hdr.up_bytes = 32768;
+    hdr.dn_bytes = 32768;
+    hdr.expert_stride = 65536;
+    hdr.target_weights_sha256 = sha;
+    hdr.header_crc32 = crc32c(std.mem.asBytes(&hdr), 0);
+    @memcpy(buf[0..@sizeOf(HiCompanionHeader)], std.mem.asBytes(&hdr));
+
+    const parsed = try validateHiCompanion(buf, sha);
+    try std.testing.expectEqual(@as(u16, @intFromEnum(HiCompanionKind.refinement_plane)), parsed.companion_kind);
+
+    // Reject unassigned legacy tier ID (e.g., 8) fail-closed
+    hdr.hot_tier = 8;
+    hdr.header_crc32 = 0;
+    hdr.header_crc32 = crc32c(std.mem.asBytes(&hdr), 0);
+    @memcpy(buf[0..@sizeOf(HiCompanionHeader)], std.mem.asBytes(&hdr));
+    try std.testing.expectError(error.Unsupported, validateHiCompanion(buf, sha));
+
+    // Restore valid hot_tier and reject bad SHA & bad CRC
+    hdr.hot_tier = @intFromEnum(Tier.fp6_e2m3);
+    hdr.header_crc32 = 0;
+    hdr.header_crc32 = crc32c(std.mem.asBytes(&hdr), 0);
+    @memcpy(buf[0..@sizeOf(HiCompanionHeader)], std.mem.asBytes(&hdr));
+    var bad_sha = sha;
+    bad_sha[0] ^= 1;
+    try std.testing.expectError(error.InvalidArg, validateHiCompanion(buf, bad_sha));
+    buf[16] ^= 0xFF;
+    try std.testing.expectError(error.BadCrc, validateHiCompanion(buf, sha));
 }

@@ -920,9 +920,9 @@ static void test_wide_fwht_weights_sha_and_unassigned_ids(void) {
 static void test_v70_cross_silicon_abi_and_tiers(void) {
     CHECK(SIOQ_VERSION_MAJOR >= SIOQ_VERSION_MAJOR_V7,
           "Expected v0.7+, got v0.%u.%u", SIOQ_VERSION_MAJOR, SIOQ_VERSION_MINOR);
-    CHECK(SIOQ_VERSION_MAJOR == SIOQ_VERSION_MAJOR_V9 && SIOQ_VERSION_MINOR == 1u,
-          "Expected v0.9.1, got v0.%u.%u", SIOQ_VERSION_MAJOR, SIOQ_VERSION_MINOR);
-    CHECK(strcmp(SIOQ_VERSION_STR, "0.9.1") == 0, "Expected SIOQ_VERSION_STR == \"0.9.1\"");
+    CHECK(SIOQ_VERSION_MAJOR == SIOQ_VERSION_MAJOR_V9 && SIOQ_VERSION_MINOR == 2u,
+          "Expected v0.9.2, got v0.%u.%u", SIOQ_VERSION_MAJOR, SIOQ_VERSION_MINOR);
+    CHECK(strcmp(SIOQ_VERSION_STR, "0.9.2") == 0, "Expected SIOQ_VERSION_STR == \"0.9.2\"");
 
     /* 1. Verify sioq_abi_default_align() across all silicon ABIs */
     CHECK(sioq_abi_default_align(SIOQ_ABI_DEFAULT) == 16384u, "DEFAULT align != 16384");

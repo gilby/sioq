@@ -1,7 +1,7 @@
 # SiOQ Binary Format & Arithmetic Specification
 
-**Version:** `0.9.1` *(wire container ABI `0.9.1`: magic `"SIOQ0001"`, `version_major = 9`, `version_minor = 1`; reader backward-compatible with `v0.5` `"SIOQ0000"` and `v0.6..v0.9` `"SIOQ0001"` 256-byte headers/descriptors)*  
-**Positioning:** SiOQ is a **zero-copy mmap weight format and mixed-precision packaging/kernel** specification designed to stay strictly hardware- and model-agnostic at the container layer while cleanly separating canonical quantization math (`Family H` & `Family T`), silicon ISA tile ABIs (`layout_abi`), offline static-graph export targets (`sioq_export_graph`), and companion sidecars (`.sioq-kv`, `.sioq-scales`).  
+**Version:** `0.9.2` *(wire container ABI `0.9.2`: magic `"SIOQ0001"`, `version_major = 9`, `version_minor = 2`; reader backward-compatible with `v0.5` `"SIOQ0000"` and `v0.6..v0.9` `"SIOQ0001"` 256-byte headers/descriptors)*  
+**Positioning:** SiOQ is a **zero-copy mmap weight format and mixed-precision packaging/kernel** specification designed to stay strictly hardware- and model-agnostic at the container layer while cleanly separating canonical quantization math (`Family H` & `Family T`), silicon ISA tile ABIs (`layout_abi`), offline static-graph export targets (`sioq_export_graph`), and companion sidecars (`.sioq-kv`, `.sioq-scales`, `.sioq-hi`).  
 **Normative Source of Truth:** [`include/sioq_format.h`](include/sioq_format.h) and [`include/sioq_kv_cache.h`](include/sioq_kv_cache.h) are normative for all binary constants, struct layouts, bitmasks, and enum IDs. [`tests/test_spec_sync.py`](tests/test_spec_sync.py) enforces 1:1 parity across `SPEC.md`, `include/sioq_format.h`, `tools/sioq_convert.py`, and `zig/sioq_loader.zig` in CI. Hardware and model serving receipts live separately in [`BENCHMARKS.md`](BENCHMARKS.md).
 
 ---
@@ -30,7 +30,7 @@ Every non-empty payload slice (`data`, `scales`, `aux`) begins at an offset alig
 | ---: | ---: | :--- | :--- |
 | `0` | `8` | `magic` | `0x31303030514F4953` (`"SIOQ0001"` LE, `v0.6..v0.9`; `v0.5` `"SIOQ0000"` accepted on read) |
 | `8` | `2` | `version_major` | `5`, `6`, `7`, `8`, or `9` (pre-1.0 semantic version `0.{major}.{minor}`) |
-| `10` | `2` | `version_minor` | `1` for `0.9.1` (`0` for `0.9.0`/`0.8.0`/`0.7.0`) |
+| `10` | `2` | `version_minor` | `2` for `0.9.2` (`1` for `0.9.1`; `0` for `0.9.0`/`0.8.0`/`0.7.0`) |
 | `12` | `4` | `header_bytes` | `256` |
 | `16` | `4` | `profile` | `0=L0_LOSSLESS`, `1=P1_TRELLIS`, `2=P2_FAST_PROMPT`, `3=P3_INT8_EXACT`, `4=P1_MIXED_V6` |
 | `20` | `4` | `shard_index` | `0 .. shard_count - 1` |
@@ -53,7 +53,7 @@ Every non-empty payload slice (`data`, `scales`, `aux`) begins at an offset alig
 
 ### 1.2 Container Header Flags (`flags`)
 
-Normative active bit assignments matching [`include/sioq_format.h`](include/sioq_format.h) (`bits 0..24`; bits `4`, `10`, `17`, `18` are unassigned and available for reuse):
+Normative active bit assignments matching [`include/sioq_format.h`](include/sioq_format.h) (`bits 0..25`; bits `4`, `10`, `17`, `18` are unassigned and available for reuse):
 
 | Bit | Constant | Meaning |
 | :---: | :--- | :--- |
@@ -78,6 +78,7 @@ Normative active bit assignments matching [`include/sioq_format.h`](include/sioq
 | `22` | `SIOQ_HDR_FLAG_HAS_AUX_REQUIRED` | Container includes at least one required `SIOQ_TIER_AUX_BLOB` (`reserved[10] bit0 = 1`) |
 | `23` | `SIOQ_HDR_FLAG_HAS_AUX_OPTIONAL` | Container includes at least one optional `SIOQ_TIER_AUX_BLOB` (`reserved[10] bit0 = 0`) |
 | `24` | `SIOQ_HDR_FLAG_CANONICAL` | Portable unswizzled canonical distribution container (`SIOQ_ABI_CANONICAL = 16`) |
+| `25` | `SIOQ_HDR_FLAG_HOT_COMPANION` | Page-aligned hot-expert companion shard (`SIOQHI01`) |
 
 ### 1.3 Tensor Descriptor (`sioq_tensor_desc_t`, 256 Bytes Packed, Little-Endian)
 
@@ -369,6 +370,14 @@ Enables lightweight post-quantization scale calibration patches without rewritin
 2. Verifies base tensor payload `CRC32C` (and optional full container `CRC32C`) *before* substituting any scale buffer.
 3. Rejects any `NaN` or `±Inf` across `FP16`, `BF16`, `FP32`, `E4M3` (`0x7F`/`0xFF`), `UE8M0` (`0xFF`), and composite `HI4` leading `FP16` super-scales.
 4. Substitutes **only** the zero-copy `mmap` `scales` view; quantized `data` and `aux` pointers remain untouched.
+
+### 7.3 Hot-Expert Companion (`.sioq-hi`, `"SIOQHI01"`) & Expert Sensitivity Aux (`"SIQSENS1"`)
+
+Enables adaptive runtime MoE precision (`SiOQ-DynaMoE`) via a `65,536 B`-aligned companion shard (`SIOQHI01`, satisfying `4 KiB`, `16 KiB`, and `64 KiB` VM boundaries simultaneously) paired with an optional `AUX_BLOB` subtype `3` (`SIOQ_AUX_SUBTYPE_EXPERT_SENSITIVITY`, `"SIQSENS1"`):
+
+- **`sioq_hi_companion_header_t` (`256 B` packed LE):** Carries magic `"SIOQHI01"`, `layout_abi`, `payload_align_bytes >= 65536`, `cold_tier`, `hot_tier`, `companion_kind` (`0=FULL_REPLACE`, `1=REFINEMENT_PLANE`, `2=NEURON_SUBSLAB`), geometry (`num_model_layers`, `num_moe_layers`, `num_experts`, `hidden_dim`, `moe_inter_dim`, `sub_n_cols`), `file_bytes`, `payload_offset`, `up_bytes`, `dn_bytes`, `expert_stride`, mandatory non-zero `target_weights_sha256` pin, `SIOQ_HI_FLAG_SEALED` (written last after `fsync` + atomic rename), and `header_crc32`.
+- **`sioq_expert_sens_header_t` (`64 B` packed LE):** Carries magic `"SIQSENS1"`, `metric_id` (`1=EB_HESSIAN`, `2=LAYER_ONLY`), `num_model_layers`, `num_experts`, `cold_tier`, `hot_tier`, non-negative finite `shrinkage_kappa`, `64 B`-aligned `data_offset`, and `header_crc32`, followed by `[L]` `FP32` `layer_psi` and `[L][E]` `FP32` per-expert conditional sensitivities (all finite `>= 0`).
+- **Fail-Closed Contract:** `sioq_hi_companion_validate()` and `sioq_expert_sens_validate()` (and Zig `validateHiCompanion()`) reject unsealed files, bad CRC32C, sub-64 KiB alignment, unknown/unassigned tier IDs, truncated files, SHA-256 drift, or `NaN`/negative sensitivities.
 
 ---
 
