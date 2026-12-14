@@ -38,13 +38,21 @@ ABI_MAP = {
     "nv_sm70": 6,
 }
 
-# Active SiOQ v0.9.2 wire IDs matching include/sioq_format.h
+# Active SiOQ v0.9.3 wire IDs matching include/sioq_format.h
 SIOQ_TIER_NVFP4 = 5
+SIOQ_TIER_TRELLIS_I8 = 6
+SIOQ_TIER_PRQ_I8 = 7
 SIOQ_TIER_HI8 = 17
+SIOQ_TIER_HSQ4 = 18
 SIOQ_TIER_FP6_E2M3 = 20
 SIOQ_TIER_AFFINE_Q4_G64 = 21
 SIOQ_TIER_HI6 = 23
 SIOQ_TIER_HI4 = 24
+
+SIOQ_HI_KIND_FULL_REPLACE = 0
+SIOQ_HI_KIND_REFINEMENT_PLANE = 1
+SIOQ_HI_KIND_NEURON_SUBSLAB = 2
+SIOQ_HI_KIND_RM13_HALFBIT = 3
 
 SIOQ_SCALE_NONE = 0
 SIOQ_SCALE_G64_AFFINE_SB16 = 10
@@ -310,6 +318,16 @@ def pack_companion(args: argparse.Namespace) -> dict:
         cold_tier, hot_tier, comp_kind, scale_mode, gsize, flags = (
             SIOQ_TIER_HI4, SIOQ_TIER_HI6, 1, SIOQ_SCALE_HI_ROW_F16, 128, 2
         )
+    elif args.kind == "rm13":
+        # v0.9.3 Any-Rate RM(1,3) [8,4] +0.50 bpw residual refinement plane (4b per 8 wts + 2B/row delta)
+        up_b = (2 * W) * (D // 16) + (2 * W) * 2
+        dn_b = D * (W // 16) + D * 2
+        payload = up_b + dn_b
+        stride = (payload + ALIGN_64K - 1) & ~(ALIGN_64K - 1)
+        cold_tier, hot_tier, comp_kind, scale_mode, gsize, flags = (
+            SIOQ_TIER_TRELLIS_I8, SIOQ_TIER_TRELLIS_I8, SIOQ_HI_KIND_RM13_HALFBIT,
+            SIOQ_SCALE_HI_ROW_F16, 8, 2
+        )
     else:
         raise ValueError(f"Unsupported kind: {args.kind}")
 
@@ -396,9 +414,9 @@ def self_test() -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="SiOQ v0.9.2 DynaMoE Companion & Sensitivity Packer")
+    ap = argparse.ArgumentParser(description="SiOQ v0.9.3 DynaMoE Companion & Sensitivity Packer")
     ap.add_argument("--self-test", action="store_true")
-    ap.add_argument("--kind", choices=["plus2b", "q8_g64", "hi6"], default="plus2b")
+    ap.add_argument("--kind", choices=["plus2b", "q8_g64", "hi6", "rm13"], default="plus2b")
     ap.add_argument("--abi", choices=list(ABI_MAP.keys()), default="nv_sm70")
     ap.add_argument("--bf16-dir", default="")
     ap.add_argument("--out", default="")

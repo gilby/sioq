@@ -27,7 +27,7 @@ pub const VERSION_MAJOR_V6: u16 = 6;
 pub const VERSION_MAJOR_V7: u16 = 7;
 pub const VERSION_MAJOR_V8: u16 = 8;
 pub const VERSION_MAJOR_V9: u16 = 9;
-pub const VERSION_MINOR: u16 = 2;
+pub const VERSION_MINOR: u16 = 3;
 
 pub const MAX_NAME_LEN: usize = 128;
 pub const MAX_SHARDS: usize = 64;
@@ -66,6 +66,8 @@ pub const TensorFlags = struct {
     pub const CLASS_B_A16_DECODE: u8 = 1 << 0;
     pub const MSE_CLIPPED: u8 = 1 << 1;
     pub const SHARED_MOE_SEED: u8 = 1 << 2;
+    pub const CURVETQ_NOROT: u8 = 1 << 3;
+    pub const SINQ_NORM: u8 = 1 << 4;
 };
 
 pub const AbiFlags = struct {
@@ -81,16 +83,19 @@ pub const Tier = enum(u32) {
     mxfp4 = 4,
     nvfp4 = 5,
     trellis_i8 = 6,
-    // 7, 8 unassigned
+    prq_i8 = 7,
+    prq_fp4 = 8,
     engram_tans_fp8 = 9,
-    // 10, 11 unassigned
+    l0_bf16_top3 = 10,
+    // 11 unassigned
     i8_head = 12,
     draft_mxfp4 = 13,
     mixed_expert_bank = 14,
     // 15 unassigned
     fp4_head = 16,
     hi8 = 17,
-    // 18, 19 unassigned
+    hsq4 = 18,
+    // 19 unassigned
     fp6_e2m3 = 20,
     affine_q4_g64 = 21,
     affine_q6_g64 = 22,
@@ -104,17 +109,17 @@ pub const ScaleMode = enum(u32) {
     tile128_fp16 = 1,
     ue8m0_raw = 2,
     ue8m0_top3_pack = 3,
-    // 4 unassigned
+    l0_top3_exp = 4,
     g32_fp16_i8head = 5,
     g32_fp16_fp4head = 6,
     g32_fp16_a8 = 7,
-    // 8 unassigned
+    hsq4_row_u4_g16 = 8,
     g16_e4m3_tensor = 9,
     g64_affine_sb16 = 10,
     hi_row_f16 = 11,
     hi_g128_f16 = 12,
     hi4_g128_u4 = 13,
-    // 14 unassigned
+    hsq4_row_u2_g8 = 14,
     hi4_row_u4 = 15,
 };
 
@@ -363,7 +368,9 @@ pub fn scaleBufferIsFinite(dtype: ScaleDtype, buf: []const u8) bool {
 
 pub const Codebook = enum(u32) {
     none = 0,
-    // 1..7 unassigned
+    cpt_i8 = 1,
+    cpt_fp8 = 2,
+    // 3..7 unassigned
     pop25 = 8,
     // 9+ unassigned
 };
@@ -396,6 +403,7 @@ pub const HiCompanionKind = enum(u16) {
     full_replace = 0,
     refinement_plane = 1,
     neuron_subslab = 2,
+    rm13_halfbit = 3,
 };
 
 pub const HiCompanionHeader = extern struct {
@@ -472,7 +480,7 @@ pub fn validateHiCompanion(buf: []const u8, expected_sha: ?[32]u8) LoaderError!H
     hdr.header_crc32 = stored;
     if (hdr.file_bytes != buf.len) return error.InvalidArg;
     if (hdr.payload_align_bytes < HI_ALIGN_UNIVERSAL or (hdr.payload_align_bytes & (hdr.payload_align_bytes - 1)) != 0) return error.InvalidArg;
-    if (hdr.companion_kind > @intFromEnum(HiCompanionKind.neuron_subslab)) return error.Unsupported;
+    if (hdr.companion_kind > @intFromEnum(HiCompanionKind.rm13_halfbit)) return error.Unsupported;
     _ = std.enums.fromInt(Tier, hdr.hot_tier) orelse return error.Unsupported;
     _ = std.enums.fromInt(Tier, hdr.cold_tier) orelse return error.Unsupported;
     if (hdr.num_model_layers == 0 or hdr.num_moe_layers == 0 or hdr.num_moe_layers > hdr.num_model_layers or hdr.num_experts == 0 or hdr.hidden_dim == 0 or hdr.moe_inter_dim == 0 or hdr.sub_n_cols == 0 or hdr.sub_n_cols > hdr.moe_inter_dim) return error.InvalidArg;
@@ -544,30 +552,34 @@ pub fn tierIsHotFast(sub_tier: u16) bool {
     return sub_tier == @intFromEnum(Tier.mxfp4) or
         sub_tier == @intFromEnum(Tier.nvfp4) or
         sub_tier == @intFromEnum(Tier.affine_q4_g64) or
-        sub_tier == @intFromEnum(Tier.hi4);
+        sub_tier == @intFromEnum(Tier.hi4) or
+        sub_tier == @intFromEnum(Tier.hsq4);
 }
 
 pub fn tierSupportedByVersion(tier: u32, max_version_major: u16) bool {
-    const valid = switch (tier) {
-        0, 1, 2, 3, 4, 5, 6, 9, 12, 13, 14, 16, 17, 20, 21, 22, 23, 24, 25 => true,
+    return switch (tier) {
+        0, 1, 2, 3, 4, 5, 6, 9, 12, 13, 14, 16, 17, 20, 21, 22 => true,
+        23, 24, 25 => max_version_major > VERSION_MAJOR_V7,
+        7, 8, 10, 18 => max_version_major >= VERSION_MAJOR_V9,
         else => false,
     };
-    if (!valid) return false;
-    if (max_version_major <= VERSION_MAJOR_V7) return tier <= TIER_MAX_V7;
-    return tier <= TIER_MAX;
+}
+
+pub fn codebookIsTrellis(codebook: u32) bool {
+    return codebook == @intFromEnum(Codebook.pop25) or
+        codebook == @intFromEnum(Codebook.cpt_i8) or
+        codebook == @intFromEnum(Codebook.cpt_fp8);
 }
 
 pub fn codebookIsValid(codebook: u32) bool {
-    return codebook == @intFromEnum(Codebook.none) or
-        codebook == @intFromEnum(Codebook.pop25);
+    return codebook == @intFromEnum(Codebook.none) or codebookIsTrellis(codebook);
 }
 
 pub fn scaleModeIsValid(scale_mode: u32) bool {
-    return switch (scale_mode) {
-        0, 1, 2, 3, 5, 6, 7, 9, 10, 11, 12, 13, 15 => true,
-        else => false,
-    };
+    return scale_mode <= @intFromEnum(ScaleMode.hi4_row_u4);
 }
+
+pub const KV_PROFILE_FLAG_DAMP_STATE: u8 = 1 << 4;
 
 pub const KvProfile = extern struct {
     global_k_fmt: u8,
@@ -813,20 +825,25 @@ pub const SioqLoader = struct {
                 return error.Unsupported;
             }
             if (d.tier == @intFromEnum(Tier.trellis_i8) and
-                d.codebook != @intFromEnum(Codebook.pop25))
+                !codebookIsTrellis(d.codebook))
             {
                 return error.Unsupported;
             }
             if (max_version_major <= VERSION_MAJOR_V8 and
-                (d.codebook == @intFromEnum(Codebook.pop25) or
-                    d.scale_mode == @intFromEnum(ScaleMode.hi4_row_u4)))
+                (codebookIsTrellis(d.codebook) or
+                    d.scale_mode == @intFromEnum(ScaleMode.hi4_row_u4) or
+                    d.scale_mode == @intFromEnum(ScaleMode.hsq4_row_u2_g8) or
+                    d.scale_mode == @intFromEnum(ScaleMode.hsq4_row_u4_g16) or
+                    d.scale_mode == @intFromEnum(ScaleMode.l0_top3_exp)))
             {
                 return error.Unsupported;
             }
             if (d.shard_index >= loader.shard_count) return error.InvalidArg;
             if ((d.tier == @intFromEnum(Tier.hi8) or
                 d.tier == @intFromEnum(Tier.hi6) or
-                d.tier == @intFromEnum(Tier.hi4)) and d.cols > INT8_K_MAX)
+                d.tier == @intFromEnum(Tier.hi4) or
+                d.tier == @intFromEnum(Tier.hsq4) or
+                d.tier == @intFromEnum(Tier.prq_i8)) and d.cols > INT8_K_MAX)
             {
                 return error.Overflow;
             }
@@ -1172,15 +1189,17 @@ test "sioq_loader wire sizes, crc32c, hot-fast tiers, pop25, and memory policy" 
     try std.testing.expect(tierSupportedByVersion(@intFromEnum(Tier.aux_blob), VERSION_MAJOR_V9));
     try std.testing.expect(!tierSupportedByVersion(26, VERSION_MAJOR_V9));
     // Unassigned / freed wire IDs must fail closed
-    for ([_]u32{ 7, 8, 10, 11, 15, 18, 19 }) |t| {
+    for ([_]u32{ 11, 15, 19 }) |t| {
         try std.testing.expect(!tierSupportedByVersion(t, VERSION_MAJOR_V9));
     }
     try std.testing.expect(codebookIsValid(@intFromEnum(Codebook.none)));
+    try std.testing.expect(codebookIsValid(@intFromEnum(Codebook.cpt_i8)));
+    try std.testing.expect(codebookIsValid(@intFromEnum(Codebook.cpt_fp8)));
     try std.testing.expect(codebookIsValid(@intFromEnum(Codebook.pop25)));
-    for ([_]u32{ 1, 2, 3, 4, 5, 6, 7, 9 }) |cb| {
+    for ([_]u32{ 3, 4, 5, 6, 7, 9 }) |cb| {
         try std.testing.expect(!codebookIsValid(cb));
     }
-    for ([_]u32{ 4, 8, 14, 16 }) |sm| {
+    for ([_]u32{ 16, 17, 255 }) |sm| {
         try std.testing.expect(!scaleModeIsValid(sm));
     }
 
@@ -1358,8 +1377,8 @@ test "sioq_loader v0.9.2 SIOQHI01 companion validation" {
     const parsed = try validateHiCompanion(buf, sha);
     try std.testing.expectEqual(@as(u16, @intFromEnum(HiCompanionKind.refinement_plane)), parsed.companion_kind);
 
-    // Reject unassigned legacy tier ID (e.g., 8) fail-closed
-    hdr.hot_tier = 8;
+    // Reject unassigned legacy tier ID (e.g., 11) fail-closed
+    hdr.hot_tier = 11;
     hdr.header_crc32 = 0;
     hdr.header_crc32 = crc32c(std.mem.asBytes(&hdr), 0);
     @memcpy(buf[0..@sizeOf(HiCompanionHeader)], std.mem.asBytes(&hdr));
@@ -1375,4 +1394,173 @@ test "sioq_loader v0.9.2 SIOQHI01 companion validation" {
     try std.testing.expectError(error.InvalidArg, validateHiCompanion(buf, bad_sha));
     buf[16] ^= 0xFF;
     try std.testing.expectError(error.BadCrc, validateHiCompanion(buf, sha));
+}
+
+// =========================================================================
+// SiOQ v0.9.3 Reference Runtime Codec Helpers (Bit-Exact to C / Metal)
+// =========================================================================
+
+pub const CPT_LUT_I8: [64]i8 = .{
+    -120, -105, -95, -88, -82, -77, -72, -68,
+     -64,  -60, -57, -54, -51, -48, -45, -42,
+     -39,  -36, -34, -31, -29, -26, -24, -21,
+     -19,  -16, -13, -11,  -8,  -6,  -3,   0,
+       3,    6,   8,  11,  13,  16,  19,  21,
+      24,   26,  29,  31,  34,  36,  39,  42,
+      45,   48,  51,  54,  57,  60,  64,  68,
+      72,   77,  82,  88,  95, 105, 120,   0,
+};
+
+pub const HSQ4_GAUSS_LUT_I8: [16]i8 = .{
+    -124, -100, -80, -63, -48, -34, -20, -7,
+       7,   20,  34,  48,  63,  80, 100, 124,
+};
+
+pub fn cptEvalI8(state16: u16) i8 {
+    const p1: u32 = (@as(u32, state16) *% 0x9E3779B1 +% 0x243F6A88) >> 27;
+    const p2: u32 = (@as(u32, state16) *% 0x85EBCA77 +% 0xB7E15162) >> 27;
+    return CPT_LUT_I8[p1 + p2];
+}
+
+pub fn hsq4UnifG8ToI8(q4: u8, cg: u8) i8 {
+    const q: i32 = @as(i32, q4 & 0x0F);
+    const mult: i32 = 2 * (4 - @as(i32, cg & 3));
+    return @intCast((2 * q - 15) * mult);
+}
+
+pub fn hsq4GaussG16ToI8(q4: u8, mg: u8) i8 {
+    const p: i32 = @as(i32, HSQ4_GAUSS_LUT_I8[q4 & 0x0F]) * (@as(i32, mg & 0x0F) + 1);
+    const v: i32 = if (p >= 0) (p + 8) >> 4 else -((-p + 8) >> 4);
+    return @intCast(std.math.clamp(v, -127, 127));
+}
+
+pub fn prqDecode8I8(seed: u16) [8]i8 {
+    const base: u32 = @as(u32, seed & 0x7FFF);
+    const sign: i32 = if ((seed & 0x8000) != 0) -1 else 1;
+    var h0: u32 = base *% 0x9E3779B1 +% 0x85EBCA77;
+    h0 ^= h0 >> 16;
+    h0 *%= 0x7FEB352D;
+    h0 ^= h0 >> 15;
+    var h1: u32 = base *% 0xC2B2AE3D +% 0x27D4EB2F;
+    h1 ^= h1 >> 15;
+    h1 *%= 0x165667B1;
+    h1 ^= h1 >> 16;
+    return .{
+        @intCast(sign * @as(i32, CPT_LUT_I8[(h0 >> 0) & 63])),
+        @intCast(sign * @as(i32, CPT_LUT_I8[(h0 >> 6) & 63])),
+        @intCast(sign * @as(i32, CPT_LUT_I8[(h0 >> 12) & 63])),
+        @intCast(sign * @as(i32, CPT_LUT_I8[(h0 >> 18) & 63])),
+        @intCast(sign * @as(i32, CPT_LUT_I8[(h1 >> 0) & 63])),
+        @intCast(sign * @as(i32, CPT_LUT_I8[(h1 >> 6) & 63])),
+        @intCast(sign * @as(i32, CPT_LUT_I8[(h1 >> 12) & 63])),
+        @intCast(sign * @as(i32, CPT_LUT_I8[(h1 >> 18) & 63])),
+    };
+}
+
+pub fn rm13Apply8F32(code4: u8, delta: f32, out8: *[8]f32) void {
+    const k3: u32 = code4 & 7;
+    const sgn: f32 = if ((code4 & 8) != 0) -delta else delta;
+    inline for (0..8) |j| {
+        const par: u32 = @popCount(@as(u32, j) & k3) & 1;
+        out8[j] += if (par != 0) -sgn else sgn;
+    }
+}
+
+pub fn l0Bf16Top3Decode(raw_sm: []const u8, exp_stream: []const u8, out_bf16: []u16) LoaderError!void {
+    const n_elems = out_bf16.len;
+    if (n_elems == 0 or raw_sm.len < n_elems or exp_stream.len < 8) return error.InvalidArg;
+    const top3 = [3]u8{ exp_stream[0], exp_stream[1], exp_stream[2] };
+    const n_tiles_u32 = std.mem.readInt(u32, exp_stream[4..8], .little);
+    const n_tiles: usize = (n_elems + 127) / 128;
+    if (n_tiles_u32 != n_tiles) return error.InvalidArg;
+
+    const hdr_and_codes: usize = 8 + (n_tiles + 1) * 4 + n_tiles * 32;
+    if (exp_stream.len < hdr_and_codes) return error.InvalidArg;
+
+    const off_slice = exp_stream[8 .. 8 + (n_tiles + 1) * 4];
+    const code_slice = exp_stream[8 + (n_tiles + 1) * 4 .. hdr_and_codes];
+    const esc_slice = exp_stream[hdr_and_codes..];
+    const total_esc = std.mem.readInt(u32, off_slice[n_tiles * 4 ..][0..4], .little);
+    if (total_esc > esc_slice.len) return error.InvalidArg;
+
+    for (0..n_tiles) |t| {
+        const e0 = std.mem.readInt(u32, off_slice[t * 4 ..][0..4], .little);
+        const e1 = std.mem.readInt(u32, off_slice[(t + 1) * 4 ..][0..4], .little);
+        if (e0 > e1 or e1 > esc_slice.len) return error.InvalidArg;
+
+        const c2 = code_slice[t * 32 ..][0..32];
+        const eb = esc_slice[e0..e1];
+        var ep: usize = 0;
+        const base = t * 128;
+        const lim = @min(@as(usize, 128), n_elems - base);
+        for (0..lim) |i| {
+            const c: u8 = (c2[i >> 2] >> @intCast((i & 3) * 2)) & 3;
+            const exp: u8 = switch (c) {
+                0 => top3[0],
+                1 => top3[1],
+                2 => top3[2],
+                else => blk: {
+                    if (ep >= eb.len) return error.InvalidArg;
+                    const v = eb[ep];
+                    ep += 1;
+                    break :blk v;
+                },
+            };
+            const sm = raw_sm[base + i];
+            out_bf16[base + i] = (@as(u16, sm & 0x80) << 8) | (@as(u16, exp) << 7) | @as(u16, sm & 0x7F);
+        }
+    }
+}
+
+pub fn kvProfileHasDamp(kvp: KvProfile) bool {
+    return (kvp.flags & KV_PROFILE_FLAG_DAMP_STATE) != 0;
+}
+
+test "sioq_loader v0.9.3 codecs (HSQ4, CPT-I8, PRQ-I8, RM13, L0_BF16_TOP3, DAMP)" {
+    // 1. HSQ4 exact int8 bounds & symmetry
+    try std.testing.expectEqual(@as(i8, -120), hsq4UnifG8ToI8(0, 0));
+    try std.testing.expectEqual(@as(i8, 120), hsq4UnifG8ToI8(15, 0));
+    try std.testing.expectEqual(@as(i8, -30), hsq4UnifG8ToI8(0, 3));
+    try std.testing.expectEqual(@as(i8, -124), hsq4GaussG16ToI8(0, 15));
+    try std.testing.expectEqual(@as(i8, 124), hsq4GaussG16ToI8(15, 15));
+
+    // 2. CPT-I8 symmetry & PRQ-I8 antipodal symmetry
+    try std.testing.expectEqual(@as(i8, 0), CPT_LUT_I8[31]);
+    try std.testing.expectEqual(@as(i8, -120), CPT_LUT_I8[0]);
+    try std.testing.expectEqual(@as(i8, 120), CPT_LUT_I8[62]);
+    const p_pos = prqDecode8I8(0x1234);
+    const p_neg = prqDecode8I8(0x9234);
+    for (p_pos, p_neg) |a, b| try std.testing.expectEqual(-a, b);
+
+    // 3. RM(1,3) Walsh-Hadamard +/-delta application
+    var v8: [8]f32 = @splat(0.0);
+    rm13Apply8F32(0x01, 2.0, &v8);
+    try std.testing.expectEqual(@as(f32, 2.0), v8[0]);
+    try std.testing.expectEqual(@as(f32, -2.0), v8[1]);
+
+    // 4. Lossless L0_BF16_TOP3 encode/decode roundtrip (with escape exponent)
+    const src_bf = [_]u16{ 0x3F80, 0xBF80, 0x3F00, 0x3E80, 0x4120 }; // exp = 127,127,126,125,130(esc)
+    var raw_sm: [5]u8 = undefined;
+    for (src_bf, 0..) |w, i| raw_sm[i] = @intCast(((w >> 8) & 0x80) | (w & 0x7F));
+    var exp_buf: [8 + 8 + 32 + 1]u8 = @splat(0);
+    exp_buf[0] = 127;
+    exp_buf[1] = 126;
+    exp_buf[2] = 125;
+    std.mem.writeInt(u32, exp_buf[4..8], 1, .little); // n_tiles = 1
+    std.mem.writeInt(u32, exp_buf[8..12], 0, .little); // tile 0 esc start
+    std.mem.writeInt(u32, exp_buf[12..16], 1, .little); // tile 0 esc end
+    // codes: idx0=0, idx1=0, idx2=1, idx3=2 -> byte0 = 0 | (0<<2) | (1<<4) | (2<<6) = 0x90
+    // idx4=3 (escape) -> byte1 = 0x03
+    exp_buf[16] = 0x90;
+    exp_buf[17] = 0x03;
+    exp_buf[48] = 130; // escape exponent for idx4
+    var dec_bf: [5]u16 = undefined;
+    try l0Bf16Top3Decode(&raw_sm, &exp_buf, &dec_bf);
+    try std.testing.expectEqualSlices(u16, &src_bf, &dec_bf);
+
+    // 5. DAMP KV profile flag
+    var kvp = std.mem.zeroes(KvProfile);
+    try std.testing.expect(!kvProfileHasDamp(kvp));
+    kvp.flags = KV_PROFILE_FLAG_DAMP_STATE;
+    try std.testing.expect(kvProfileHasDamp(kvp));
 }

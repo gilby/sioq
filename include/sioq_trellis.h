@@ -27,9 +27,9 @@ extern "C" {
  * ========================================================================= */
 
 typedef struct {
-    sioq_rate_q4_t  rate_q4;       /* SIOQ_RATE_200 .. SIOQ_RATE_400 */
+    sioq_rate_q4_t  rate_q4;       /* SIOQ_RATE_075 .. SIOQ_RATE_500 */
     uint16_t        state_bits;    /* 12 or 16 */
-    sioq_codebook_t codebook;      /* SIOQ_CB_POP25 */
+    sioq_codebook_t codebook;      /* SIOQ_CB_POP25, SIOQ_CB_CPT_I8, or SIOQ_CB_CPT_FP8 */
     bool            open_chain;    /* false = closed ring128; true = 1-pass open chain */
     uint32_t        max_closures;  /* max pinned closure iterations for ring128 (default 3) */
     float           scale_override;/* 0.0f = auto-tune optimal scale via RMS/grid search */
@@ -92,6 +92,34 @@ sioq_status_t sioq_trellis_decode_matrix(const uint8_t *striped,
                                          uint64_t rot_seed_right,
                                          float *out_W);
 
+/* v0.9.3: Diagonal-Hessian weighted tail-biting Viterbi over a 128-weight vector (CurveTQ).
+ * h128 may be NULL (falls back to uniform weights). */
+sioq_status_t sioq_trellis_encode_128_weighted(const float w128[128],
+                                               const float h128[128],
+                                               const sioq_trellis_cfg_t *cfg,
+                                               const float *lut,
+                                               float scale,
+                                               uint32_t *out_words,
+                                               uint16_t *out_init_state,
+                                               bool *out_closed);
+
+/* v0.9.3: Rotation-free CurveTQ + CoS-VQ matrix trellis encoder/decoder (zero runtime FWHT).
+ * Uses optional diagonal Hessian h_diag[cols] and CoS-VQ multi-probe scale envelope + LS refit
+ * into standard SIOQ_TIER_TRELLIS_I8 striped ring128 layout (with rotation = SIOQ_ROT_NONE). */
+sioq_status_t sioq_trellis_encode_matrix_curvetq(const float *W,
+                                                 const float *h_diag,
+                                                 uint32_t rows, uint32_t cols,
+                                                 const sioq_trellis_cfg_t *cfg,
+                                                 uint8_t *out_striped,
+                                                 uint16_t *out_tile_scales_f16,
+                                                 sioq_trellis_stats_t *out_stats);
+
+sioq_status_t sioq_trellis_decode_matrix_norot(const uint8_t *striped,
+                                               const uint16_t *tile_scales_f16,
+                                               uint32_t rows, uint32_t cols,
+                                               const sioq_trellis_cfg_t *cfg,
+                                               float *out_W);
+
 /* =========================================================================
  * Router-Weighted Hessian LDL^T / Block-GPTQ Error-Feedback Quantization
  * -------------------------------------------------------------------------
@@ -132,6 +160,48 @@ sioq_status_t sioq_hessian_quantize_matrix(const float *W,
                                            uint16_t *out_tile_scales_f16,
                                            uint16_t *out_open_seeds,
                                            sioq_hessian_stats_t *out_stats);
+
+/* =========================================================================
+ * SIOQ v0.9.3: Tier 0 Zero-Wire-Change Encoder Upgrades (0% Runtime Cost)
+ * -------------------------------------------------------------------------
+ * 1. Qronos: Cross-Gram past-layer drift correction (W_star = W G^T H_tilde^{-1})
+ *    followed by Schur-complement GPTQ column rounding.
+ * 2. OSFP4 + Damped SoScale + Four-Over-Six (4/6): Wire-compatible NVFP4 encoder
+ *    with optional diagonal channel smoothing & Hessian-damped E4M3 scale search.
+ * 3. SINQ: Calibration-free 12-iteration Sinkhorn-Knopp dual-axis variance norm
+ *    for cold / rare MoE experts with zero calibration tokens.
+ * 4. GHA: Greedy block-balancing signed permutation for HI4 / HSQ4 preconditioning.
+ * ========================================================================= */
+
+sioq_status_t sioq_qronos_quantize(const float *W,
+                                   const float *X_ref,
+                                   const float *X_tilde,
+                                   uint32_t rows, uint32_t cols, uint32_t batch,
+                                   uint32_t bits, uint32_t group_size,
+                                   float damp_ratio,
+                                   float *out_W_hat);
+
+sioq_status_t sioq_nvfp4_osfp4_encode(const float *W,
+                                      const float *h_diag,
+                                      uint32_t rows, uint32_t cols,
+                                      bool use_osfp4_smooth,
+                                      uint8_t *out_codes,
+                                      uint8_t *out_scales_e4m3,
+                                      float *out_tensor_scale,
+                                      float *out_col_smooth);
+
+sioq_status_t sioq_sinq_normalize(const float *W,
+                                  uint32_t rows, uint32_t cols,
+                                  uint32_t iters,
+                                  float *out_W_norm,
+                                  float *out_row_scales,
+                                  float *out_col_scales);
+
+sioq_status_t sioq_gha_optimize(const float *W,
+                                uint32_t rows, uint32_t cols,
+                                uint32_t block_size,
+                                uint32_t *out_perm,
+                                float *out_signs);
 
 #ifdef __cplusplus
 }

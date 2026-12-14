@@ -94,13 +94,19 @@ SIOQ_HDR_FLAG_CANONICAL = 1 << 24
 SIOQ_TFLAG_CLASS_B_A16_DECODE = 1 << 0
 SIOQ_TFLAG_MSE_CLIPPED = 1 << 1
 SIOQ_TFLAG_SHARED_MOE_SEED = 1 << 2
+SIOQ_TFLAG_CURVETQ_NOROT = 1 << 3
+SIOQ_TFLAG_SINQ_NORM = 1 << 4
 
 SIOQ_TIER_NATIVE_BF16 = 0
 SIOQ_TIER_FP8_E4M3 = 3
 SIOQ_TIER_MXFP4 = 4
 SIOQ_TIER_NVFP4 = 5
 SIOQ_TIER_TRELLIS_I8 = 6
+SIOQ_TIER_PRQ_I8 = 7
+SIOQ_TIER_PRQ_FP4 = 8
+SIOQ_TIER_L0_BF16_TOP3 = 10
 SIOQ_TIER_HI8 = 17
+SIOQ_TIER_HSQ4 = 18
 SIOQ_TIER_FP6_E2M3 = 20
 SIOQ_TIER_AFFINE_Q4_G64 = 21
 SIOQ_TIER_AFFINE_Q6_G64 = 22
@@ -118,13 +124,18 @@ SIOQ_ROT_HWIDE = 2
 SIOQ_SCALE_NONE = 0
 SIOQ_SCALE_TILE128_FP16 = 1
 SIOQ_SCALE_UE8M0_RAW = 2
+SIOQ_SCALE_L0_TOP3_EXP = 4
+SIOQ_SCALE_HSQ4_ROW_U4_G16 = 8
 SIOQ_SCALE_G16_E4M3_TENSOR = 9
 SIOQ_SCALE_G64_AFFINE_SB16 = 10
 SIOQ_SCALE_HI_ROW_F16 = 11
 SIOQ_SCALE_HI_G128_F16 = 12
 SIOQ_SCALE_HI4_G128_U4 = 13
+SIOQ_SCALE_HSQ4_ROW_U2_G8 = 14
 SIOQ_SCALE_HI4_ROW_U4 = 15
 
+SIOQ_CB_CPT_I8 = 1
+SIOQ_CB_CPT_FP8 = 2
 SIOQ_CB_POP25 = 8
 
 POP25_RATE_Q4: Dict[str, int] = {
@@ -137,11 +148,99 @@ POP25_RATE_Q4: Dict[str, int] = {
     "POP25_300": 12,
 }
 
+TRELLIS_V093_SPEC: Dict[str, Tuple[int, int, bool]] = {
+    # tier_name: (rate_q4, codebook, norot_curvetq)
+    "CPT_I8_150":  (6,  SIOQ_CB_CPT_I8,  False),
+    "CPT_I8_200":  (8,  SIOQ_CB_CPT_I8,  False),
+    "CPT_I8_250":  (10, SIOQ_CB_CPT_I8,  False),
+    "CPT_I8_300":  (12, SIOQ_CB_CPT_I8,  False),
+    "CPT_FP8_200": (8,  SIOQ_CB_CPT_FP8, False),
+    "CPT_FP8_250": (10, SIOQ_CB_CPT_FP8, False),
+    "CPT_FP8_300": (12, SIOQ_CB_CPT_FP8, False),
+    "CURVETQ_200": (8,  SIOQ_CB_CPT_I8,  True),
+    "CURVETQ_250": (10, SIOQ_CB_CPT_I8,  True),
+    "CURVETQ_300": (12, SIOQ_CB_CPT_I8,  True),
+}
+
 SUPPORTED_TIERS = (
     "HI8", "HI6", "HI4_ROW_U4", "HI4_G128_U4",
+    "HSQ4_UNIF_G8", "HSQ4_GAUSS_G16",
+    "PRQ_I8", "PRQ_FP4",
     "POP25_150", "POP25_175", "POP25_200", "POP25_225", "POP25_250", "POP25_275", "POP25_300",
-    "MXFP4", "NVFP4", "E2M3", "Q6_g64", "Q4_g64", "MXFP8", "BF16",
+    "CPT_I8_150", "CPT_I8_200", "CPT_I8_250", "CPT_I8_300",
+    "CPT_FP8_200", "CPT_FP8_250", "CPT_FP8_300",
+    "CURVETQ_200", "CURVETQ_250", "CURVETQ_300",
+    "MXFP4", "NVFP4", "E2M3", "Q6_g64", "Q4_g64", "MXFP8", "BF16", "L0_BF16_TOP3",
 )
+
+OPTIMIZE_MODES = ("both", "speed", "quality")
+
+
+def select_packing_tiers(
+    optimize: str,
+    abi: str = "canonical",
+    target_bpw: Optional[float] = None,
+) -> Tuple[str, str]:
+    """Select (dense_tier, expert_tier) for SiOQ v0.9.3 optimization goal:
+      - optimize == 'speed'   : maximum tok/s & minimal compute overhead
+      - optimize == 'quality' : maximum KL/SQNR fidelity per bit budget
+      - optimize == 'both'    : Pareto-optimal Speed + Quality (default v0.9.3)
+    """
+    opt = optimize.lower()
+    if opt == "balanced":
+        opt = "both"
+    if opt not in OPTIMIZE_MODES:
+        raise ValueError(f"Unsupported optimize mode '{optimize}'; choose from {OPTIMIZE_MODES}")
+
+    is_nv_fp4 = abi in ("sm12x", "sm100", "cdna4")
+
+    if target_bpw is not None:
+        b = float(target_bpw)
+        if b >= 10.0:
+            t = "BF16" if opt == "speed" else "L0_BF16_TOP3"
+            return (t, t)
+        if b >= 7.5:
+            t = "MXFP8" if is_nv_fp4 else "HI8"
+            return (t, t)
+        if b >= 5.5:
+            if is_nv_fp4:
+                return ("E2M3", "E2M3")
+            t = "Q6_g64" if opt == "quality" else "HI6"
+            return ("HI8" if opt == "quality" else t, t)
+        if b >= 3.75:
+            if is_nv_fp4:
+                return ("E2M3", "NVFP4")
+            e_t = "HSQ4_GAUSS_G16" if opt == "quality" else "HSQ4_UNIF_G8"
+            d_t = "HI8" if opt == "quality" else ("HI6" if opt == "both" else "HSQ4_UNIF_G8")
+            return (d_t, e_t)
+        if b >= 2.75:
+            d_t = "E2M3" if is_nv_fp4 else "HI6"
+            if opt == "speed":
+                return (d_t, "POP25_300")
+            if opt == "quality":
+                return ("HI8" if not is_nv_fp4 else "E2M3", "CURVETQ_300" if not is_nv_fp4 else "CPT_FP8_300")
+            return (d_t, "CURVETQ_300" if not is_nv_fp4 else "CPT_FP8_300")
+        if b >= 2.25:
+            d_t = "E2M3" if is_nv_fp4 else "HI6"
+            if opt == "speed":
+                return (d_t, "POP25_250")
+            return (d_t, "CURVETQ_250" if not is_nv_fp4 else "CPT_FP8_250")
+        # 1.5 - 2.0 bpw
+        d_t = "E2M3" if is_nv_fp4 else "HI6"
+        if opt == "speed":
+            return (d_t, "PRQ_FP4" if is_nv_fp4 else "PRQ_I8")
+        if b <= 1.65:
+            return (d_t, "CPT_I8_150")
+        return (d_t, "CURVETQ_200" if not is_nv_fp4 else "CPT_FP8_200")
+
+    # Default mixed-precision (dense, expert) pair when target_bpw is not explicitly pinned
+    if is_nv_fp4:
+        return ("E2M3", "NVFP4")
+    if opt == "speed":
+        return ("HI6", "HSQ4_UNIF_G8")
+    if opt == "quality":
+        return ("HI8", "HSQ4_GAUSS_G16")
+    return ("HI8", "HSQ4_UNIF_G8")
 
 RECIPE_DEFAULTS: Dict[str, Tuple[str, str]] = {
     "hi-i8": ("HI8", "HI4_ROW_U4"),
@@ -774,6 +873,244 @@ def _pack_pop25_via_c(
     return ctypes.string_at(striped, out_bytes), ctypes.string_at(scales, n_tiles * 2)
 
 
+try:
+    import numpy as _np  # type: ignore
+except ImportError:
+    _np = None
+
+
+def _as_f32_cptr(vals: Sequence[float], n_el: int):
+    """Return (owner_obj, ctypes.POINTER(c_float)) without slow Python unpacking when NumPy is available."""
+    if _np is not None:
+        arr = _np.ascontiguousarray(vals, dtype=_np.float32)
+        if arr.size != n_el:
+            arr = arr.reshape(-1)[:n_el]
+        return arr, ctypes.cast(arr.ctypes.data, ctypes.POINTER(ctypes.c_float))
+    f_arr = (ctypes.c_float * n_el)(*vals)
+    return f_arr, f_arr
+
+
+def _pack_hsq4_via_c(
+    lib: ctypes.CDLL,
+    vals: Sequence[float],
+    rows: int,
+    cols: int,
+    scale_mode: int,
+    rot_mode: int,
+    rot_seed: int,
+) -> Tuple[bytes, bytes]:
+    n_el = rows * cols
+    fn = lib.sioq_hsq4_encode_packed
+    fn.argtypes = [
+        ctypes.POINTER(ctypes.c_float), ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
+    ]
+    fn.restype = ctypes.c_int
+
+    if _np is not None and rows >= 128:
+        import concurrent.futures
+        arr = _np.ascontiguousarray(vals, dtype=_np.float32).reshape(rows, cols)
+        c_row = cols // 2
+        sub_row = cols // 32
+        codes_np = _np.empty((rows, c_row), dtype=_np.uint8)
+        sup_np = _np.empty((rows,), dtype=_np.uint16)
+        sub_np = _np.empty((rows, sub_row), dtype=_np.uint8)
+        n_workers = min(max(1, os.cpu_count() or 1), 32, max(1, rows // 32))
+        chunk = (rows + n_workers - 1) // n_workers
+
+        def _worker(r0: int, r1: int) -> None:
+            nr = r1 - r0
+            sc_tmp = _np.empty(nr * 2 + nr * sub_row, dtype=_np.uint8)
+            rc = fn(
+                ctypes.cast(arr[r0:r1].ctypes.data, ctypes.POINTER(ctypes.c_float)),
+                nr, cols, scale_mode, rot_mode, rot_seed,
+                ctypes.cast(codes_np[r0:r1].ctypes.data, ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.cast(sc_tmp.ctypes.data, ctypes.POINTER(ctypes.c_uint8)),
+            )
+            if rc != 0:
+                raise RuntimeError(f"sioq_hsq4_encode_packed(mode={scale_mode}) failed: {rc}")
+            sup_np[r0:r1] = _np.frombuffer(sc_tmp[: nr * 2], dtype=_np.uint16)
+            sub_np[r0:r1] = sc_tmp[nr * 2 :].reshape(nr, sub_row)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as ex:
+            futs = [ex.submit(_worker, r0, min(rows, r0 + chunk)) for r0 in range(0, rows, chunk)]
+            for fut in futs:
+                fut.result()
+        return codes_np.tobytes(), sup_np.tobytes() + sub_np.tobytes()
+
+    _owner, f_ptr = _as_f32_cptr(vals, n_el)
+    c_len = rows * (cols // 2)
+    s_len = rows * 2 + rows * (cols // 32)
+    codes = (ctypes.c_uint8 * c_len)()
+    scales = (ctypes.c_uint8 * s_len)()
+    rc = fn(f_ptr, rows, cols, scale_mode, rot_mode, rot_seed, codes, scales)
+    if rc != 0:
+        raise RuntimeError(f"sioq_hsq4_encode_packed(mode={scale_mode}) failed: {rc}")
+    return ctypes.string_at(codes, c_len), ctypes.string_at(scales, s_len)
+
+
+def _pack_prq_via_c(
+    lib: ctypes.CDLL,
+    vals: Sequence[float],
+    rows: int,
+    cols: int,
+    fp4_mode: bool,
+    rot_mode: int,
+    rot_seed: int,
+    search_seeds: int = 2048,
+) -> Tuple[bytes, bytes]:
+    n_el = rows * cols
+    fn = lib.sioq_prq_encode_fp4 if fp4_mode else lib.sioq_prq_encode_i8
+    fn.argtypes = [
+        ctypes.POINTER(ctypes.c_float), ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_int, ctypes.c_uint64, ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_uint16),
+    ]
+    fn.restype = ctypes.c_int
+    if _np is not None and rows >= 64:
+        import concurrent.futures
+        arr = _np.ascontiguousarray(vals, dtype=_np.float32).reshape(rows, cols)
+        seeds_np = _np.empty((rows, cols // 8), dtype=_np.uint16)
+        scales_np = _np.empty((rows,), dtype=_np.uint16)
+        n_workers = min(max(1, os.cpu_count() or 1), 32, max(1, rows // 16))
+        chunk = (rows + n_workers - 1) // n_workers
+
+        def _worker(r0: int, r1: int) -> None:
+            rc = fn(
+                ctypes.cast(arr[r0:r1].ctypes.data, ctypes.POINTER(ctypes.c_float)),
+                r1 - r0, cols, rot_mode, rot_seed, search_seeds,
+                ctypes.cast(seeds_np[r0:r1].ctypes.data, ctypes.POINTER(ctypes.c_uint16)),
+                ctypes.cast(scales_np[r0:r1].ctypes.data, ctypes.POINTER(ctypes.c_uint16)),
+            )
+            if rc != 0:
+                raise RuntimeError(f"sioq_prq_encode({'fp4' if fp4_mode else 'i8'}) failed: {rc}")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as ex:
+            futs = [ex.submit(_worker, r0, min(rows, r0 + chunk)) for r0 in range(0, rows, chunk)]
+            for fut in futs:
+                fut.result()
+        return seeds_np.tobytes(), scales_np.tobytes()
+
+    _owner, f_ptr = _as_f32_cptr(vals, n_el)
+    n_seeds_out = rows * (cols // 8)
+    seeds = (ctypes.c_uint16 * n_seeds_out)()
+    scales = (ctypes.c_uint16 * rows)()
+    rc = fn(f_ptr, rows, cols, rot_mode, rot_seed, search_seeds, seeds, scales)
+    if rc != 0:
+        raise RuntimeError(f"sioq_prq_encode({'fp4' if fp4_mode else 'i8'}) failed: {rc}")
+    return ctypes.string_at(seeds, n_seeds_out * 2), ctypes.string_at(scales, rows * 2)
+
+
+def _pack_l0_bf16_top3_via_c(
+    lib: ctypes.CDLL,
+    bf16_raw: bytes,
+) -> Tuple[bytes, bytes]:
+    n_elems = len(bf16_raw) // 2
+    in_arr = (ctypes.c_uint16 * n_elems).from_buffer_copy(bf16_raw)
+    max_fn = lib.sioq_l0_bf16_top3_max_exp_bytes
+    max_fn.argtypes = [ctypes.c_size_t]
+    max_fn.restype = ctypes.c_size_t
+    exp_cap = int(max_fn(n_elems))
+    raw_sm = (ctypes.c_uint8 * n_elems)()
+    exp_stream = (ctypes.c_uint8 * exp_cap)()
+    out_exp_len = ctypes.c_size_t(0)
+    enc_fn = lib.sioq_l0_bf16_top3_encode
+    enc_fn.argtypes = [
+        ctypes.POINTER(ctypes.c_uint16), ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+    ]
+    enc_fn.restype = ctypes.c_int
+    rc = enc_fn(in_arr, n_elems, raw_sm, exp_stream, exp_cap, ctypes.byref(out_exp_len))
+    if rc != 0:
+        raise RuntimeError(f"sioq_l0_bf16_top3_encode failed: {rc}")
+    return ctypes.string_at(raw_sm, n_elems), ctypes.string_at(exp_stream, int(out_exp_len.value))
+
+
+def _pack_trellis_v093_via_c(
+    lib: ctypes.CDLL,
+    conv_mod: Any,
+    vals: Sequence[float],
+    rows: int,
+    cols: int,
+    rate_q4: int,
+    codebook: int,
+    norot_curvetq: bool,
+    seed_l: int,
+    seed_r: int,
+    state_bits: int = 12,
+    h_diag: Optional[Sequence[float]] = None,
+) -> Tuple[bytes, bytes]:
+    n_el = rows * cols
+    _owner, f_ptr = _as_f32_cptr(vals, n_el)
+    grp_bytes = int(lib.sioq_ring128_group_bytes(rate_q4))
+    out_bytes = (rows // 32) * (cols // 128) * grp_bytes
+    n_tiles = (rows // 128) * (cols // 128)
+    striped = (ctypes.c_uint8 * out_bytes)()
+    scales = (ctypes.c_uint16 * n_tiles)()
+    cfg = conv_mod.SioqTrellisCfg(
+        rate_q4=rate_q4,
+        state_bits=state_bits,
+        codebook=codebook,
+        open_chain=False,
+        max_closures=3,
+        scale_override=0.0,
+    )
+    stats = conv_mod.SioqTrellisStats()
+    if norot_curvetq:
+        hd_arr = (ctypes.c_float * cols)(*[float(x) for x in h_diag]) if (h_diag is not None and len(h_diag) == cols) else None
+        fn = lib.sioq_trellis_encode_matrix_curvetq
+        fn.argtypes = [
+            ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(conv_mod.SioqTrellisCfg),
+            ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint16),
+            ctypes.POINTER(conv_mod.SioqTrellisStats),
+        ]
+        fn.restype = ctypes.c_int
+        rc = fn(f_ptr, hd_arr, rows, cols, ctypes.byref(cfg), striped, scales, ctypes.byref(stats))
+        if rc != 0:
+            raise RuntimeError(f"sioq_trellis_encode_matrix_curvetq failed: {rc}")
+    else:
+        rc = lib.sioq_trellis_encode_matrix(
+            f_ptr, rows, cols, ctypes.byref(cfg), seed_l, seed_r, striped, scales, None, ctypes.byref(stats)
+        )
+        if rc != 0:
+            raise RuntimeError(f"sioq_trellis_encode_matrix(cb={codebook}, rate_q4={rate_q4}) failed: {rc}")
+    return ctypes.string_at(striped, out_bytes), ctypes.string_at(scales, n_tiles * 2)
+
+
+def _pack_nvfp4_osfp4_via_c(
+    lib: ctypes.CDLL,
+    vals: Sequence[float],
+    rows: int,
+    cols: int,
+    h_diag: Optional[Sequence[float]] = None,
+    use_osfp4_smooth: bool = False,
+) -> Tuple[bytes, bytes, bytes]:
+    n_el = rows * cols
+    _owner, f_ptr = _as_f32_cptr(vals, n_el)
+    hd_arr = (ctypes.c_float * cols)(*[float(x) for x in h_diag]) if (h_diag is not None and len(h_diag) == cols) else None
+    c_len = rows * (cols // 2)
+    s_len = rows * (cols // 16)
+    codes = (ctypes.c_uint8 * c_len)()
+    scales = (ctypes.c_uint8 * s_len)()
+    t_scale = ctypes.c_float(1.0)
+    fn = lib.sioq_nvfp4_osfp4_encode
+    fn.argtypes = [
+        ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_bool,
+        ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+    ]
+    fn.restype = ctypes.c_int
+    rc = fn(f_ptr, hd_arr, rows, cols, bool(use_osfp4_smooth), codes, scales, ctypes.byref(t_scale), None)
+    if rc != 0:
+        raise RuntimeError(f"sioq_nvfp4_osfp4_encode failed: {rc}")
+    return ctypes.string_at(codes, c_len), ctypes.string_at(scales, s_len), struct.pack("<f", float(t_scale.value))
+
+
 # =============================================================================
 # Sensitivity-Aware Tier Selection & Streaming Safetensors -> .sioq Packer
 # =============================================================================
@@ -807,11 +1144,16 @@ def classify_tensor_tier(
         rows *= int(d)
     cols = int(shape[-1])
     target = expert_tier if _EXPERT_RE.search(name) else dense_tier
-    if "lm_head" in name.lower() and (target in ("HI4_ROW_U4", "HI4_G128_U4", "NVFP4", "MXFP4", "Q4_g64") or target.startswith("POP25_")):
-        target = "HI8" if target.startswith(("HI", "POP")) else "E2M3"
-    if target in ("HI8", "HI6", "HI4_ROW_U4", "HI4_G128_U4") and (cols % 128 != 0):
+    if "lm_head" in name.lower() and (
+        target in ("HI4_ROW_U4", "HI4_G128_U4", "HSQ4_UNIF_G8", "HSQ4_GAUSS_G16", "NVFP4", "MXFP4", "Q4_g64", "PRQ_I8", "PRQ_FP4")
+        or target.startswith(("POP25_", "CPT_", "CURVETQ_"))
+    ):
+        target = "HI8" if target.startswith(("HI", "HSQ", "POP", "CPT", "CURVETQ", "PRQ_I8")) else "E2M3"
+    if target in ("HI8", "HI6", "HI4_ROW_U4", "HI4_G128_U4", "HSQ4_UNIF_G8", "HSQ4_GAUSS_G16") and (cols % 128 != 0):
         return "BF16"
-    if target.startswith("POP25_") and (rows % 128 != 0 or cols % 128 != 0):
+    if (target.startswith(("POP25_", "CPT_", "CURVETQ_"))) and (rows % 128 != 0 or cols % 128 != 0):
+        return "BF16"
+    if target in ("PRQ_I8", "PRQ_FP4") and (cols % 8 != 0):
         return "BF16"
     if target in ("Q4_g64", "Q6_g64") and (cols % 64 != 0):
         return "BF16"
@@ -1005,13 +1347,15 @@ def pack_safetensors_model_to_sioq(
     use_gpu: bool = False,
     hessian_diag_path: Optional[Union[str, Path]] = None,
     heal_scales_out: Optional[Union[str, Path]] = None,
+    optimize: Optional[str] = None,
+    target_bpw: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Stream one or more safetensors files into a page-aligned v0.9.2 .sioq container
+    """Stream one or more safetensors files into a page-aligned v0.9.3 .sioq container
     for target silicon ABI (`canonical`, `nax`, `sm12x`, `gfx115x`, ...) with
-    library-computed `weights_sha256`, CRC32C verification, optional atomic per-tensor
-    resumable staging (`--work-dir`/`--resume`/`--stage-only`), optional GPU 12b/16b
-    Viterbi + LS scale refit (`--gpu`), optional diagonal-Hessian proximal calibration
-    (`--hessian-diag`), and optional `.sioq-scales` healing (`--heal-scales`)."""
+    optional `--optimize speed|quality|both` and `--target-bpw`, library-computed
+    `weights_sha256`, CRC32C verification, optional atomic per-tensor resumable staging,
+    optional GPU 12b/16b Viterbi + LS scale refit, diagonal-Hessian calibration,
+    and `.sioq-scales` healing."""
     import sioq_convert as conv
 
     if abi not in ABI_NAME_TO_ENUM:
@@ -1021,7 +1365,9 @@ def pack_safetensors_model_to_sioq(
     if stage_only and work_dir is None:
         raise ValueError("--stage-only requires --work-dir")
     abi_enum = ABI_NAME_TO_ENUM[abi]
-    if recipe is not None:
+    if optimize is not None:
+        def_dense, def_expert = select_packing_tiers(optimize, abi=abi, target_bpw=target_bpw)
+    elif recipe is not None:
         if recipe not in RECIPE_DEFAULTS:
             raise ValueError(f"Unsupported recipe '{recipe}'. Choose from {sorted(RECIPE_DEFAULTS)}")
         def_dense, def_expert = RECIPE_DEFAULTS[recipe]
@@ -1060,7 +1406,7 @@ def pack_safetensors_model_to_sioq(
     if not stage_only:
         out_path.mkdir(parents=True, exist_ok=True)
         max_shard_bytes = int(shard_gib * (1024 ** 3))
-        profile = SIOQ_PROFILE_P3_INT8_EXACT if (d_tier.startswith("HI") or e_tier.startswith("HI")) else SIOQ_PROFILE_L0_LOSSLESS
+        profile = SIOQ_PROFILE_P3_INT8_EXACT if (d_tier.startswith(("HI", "HSQ")) or e_tier.startswith(("HI", "HSQ"))) else SIOQ_PROFILE_L0_LOSSLESS
         rc = lib.sioq_writer_open(
             str(out_path).encode("utf-8"),
             ctypes.c_int(profile),
@@ -1136,6 +1482,12 @@ def pack_safetensors_model_to_sioq(
                             data_b = f32_list_to_bf16_bytes(_raw_to_f32_list(dtype, raw))
                         else:
                             data_b = raw
+                    elif tier_name == "L0_BF16_TOP3":
+                        bf16_raw = raw if dtype == "BF16" else f32_list_to_bf16_bytes(_raw_to_f32_list(dtype, raw))
+                        data_b, scale_b = _pack_l0_bf16_top3_via_c(lib, bf16_raw)
+                        desc.tier = SIOQ_TIER_L0_BF16_TOP3
+                        desc.scale_mode = SIOQ_SCALE_L0_TOP3_EXP
+                        desc.rate_q4 = 48
                     else:
                         vals = _raw_to_f32_list(dtype, raw)
                         is_expert = bool(_EXPERT_RE.search(name))
@@ -1191,13 +1543,67 @@ def pack_safetensors_model_to_sioq(
                             desc.rot_seed_right = rot_seed
                             if is_expert:
                                 desc.reserved[0] = SIOQ_TFLAG_SHARED_MOE_SEED
+                        elif tier_name in ("HSQ4_UNIF_G8", "HSQ4_GAUSS_G16"):
+                            use_hwide = bool(_HWIDE_TENSOR_RE.search(name))
+                            rot_mode = SIOQ_ROT_HWIDE if use_hwide else SIOQ_ROT_H128
+                            sm = SIOQ_SCALE_HSQ4_ROW_U2_G8 if tier_name == "HSQ4_UNIF_G8" else SIOQ_SCALE_HSQ4_ROW_U4_G16
+                            data_b, scale_b = _pack_hsq4_via_c(lib, vals, rows, cols, sm, rot_mode, rot_seed)
+                            desc.tier = SIOQ_TIER_HSQ4
+                            desc.act_mode = SIOQ_ACT_I8_ROT
+                            desc.rotation = rot_mode
+                            desc.scale_mode = sm
+                            desc.rate_q4 = 17
+                            desc.rot_seed_right = rot_seed
+                            tflags = SIOQ_TFLAG_MSE_CLIPPED | (SIOQ_TFLAG_SHARED_MOE_SEED if is_expert else 0)
+                            desc.reserved[0] = tflags
+                        elif tier_name in ("PRQ_I8", "PRQ_FP4"):
+                            fp4_m = (tier_name == "PRQ_FP4")
+                            rot_mode = SIOQ_ROT_H128 if (cols % 128 == 0) else SIOQ_ROT_NONE
+                            data_b, scale_b = _pack_prq_via_c(lib, vals, rows, cols, fp4_m, rot_mode, rot_seed)
+                            desc.tier = SIOQ_TIER_PRQ_FP4 if fp4_m else SIOQ_TIER_PRQ_I8
+                            desc.act_mode = SIOQ_ACT_BF16 if fp4_m else SIOQ_ACT_I8_ROT
+                            desc.rotation = rot_mode
+                            desc.scale_mode = SIOQ_SCALE_HI_ROW_F16
+                            desc.rate_q4 = 8
+                            desc.rot_seed_right = rot_seed
+                            if is_expert:
+                                desc.reserved[0] = SIOQ_TFLAG_SHARED_MOE_SEED
+                        elif tier_name in TRELLIS_V093_SPEC:
+                            rate_q4, cb_id, norot_ctq = TRELLIS_V093_SPEC[tier_name]
+                            seed_l = (rot_seed ^ 0xA5A5A5A5A5A5A5A5) | 1
+                            h_diag = h_diag_map.get(name)
+                            if h_diag is not None:
+                                used_hessian = True
+                            data_b, scale_b = _pack_trellis_v093_via_c(
+                                lib, conv, vals, rows, cols, rate_q4, cb_id, norot_ctq,
+                                seed_l, rot_seed, state_bits=state_bits, h_diag=h_diag,
+                            )
+                            desc.tier = SIOQ_TIER_TRELLIS_I8
+                            desc.act_mode = SIOQ_ACT_I8_ROT if cb_id != SIOQ_CB_CPT_FP8 else SIOQ_ACT_BF16
+                            desc.rotation = SIOQ_ROT_NONE if norot_ctq else SIOQ_ROT_H128
+                            desc.scale_mode = SIOQ_SCALE_TILE128_FP16
+                            desc.codebook = cb_id
+                            desc.rate_q4 = rate_q4
+                            desc.state_bits = state_bits
+                            desc.rot_seed_left = 0 if norot_ctq else seed_l
+                            desc.rot_seed_right = 0 if norot_ctq else rot_seed
+                            tflags = (SIOQ_TFLAG_CURVETQ_NOROT if norot_ctq else 0) | (SIOQ_TFLAG_SHARED_MOE_SEED if is_expert else 0)
+                            desc.reserved[0] = tflags
                         elif tier_name == "MXFP4":
                             data_b, scale_b = pack_mxfp4(vals, rows, cols)
                             desc.tier = SIOQ_TIER_MXFP4
                             desc.scale_mode = SIOQ_SCALE_UE8M0_RAW
                             desc.rate_q4 = 17
                         elif tier_name == "NVFP4":
-                            data_b, scale_b, aux_b = pack_nvfp4(vals, rows, cols)
+                            h_diag = h_diag_map.get(name)
+                            if optimize in ("quality", "both") or h_diag is not None:
+                                if h_diag is not None:
+                                    used_hessian = True
+                                data_b, scale_b, aux_b = _pack_nvfp4_osfp4_via_c(
+                                    lib, vals, rows, cols, h_diag=h_diag, use_osfp4_smooth=False
+                                )
+                            else:
+                                data_b, scale_b, aux_b = pack_nvfp4(vals, rows, cols)
                             desc.tier = SIOQ_TIER_NVFP4
                             desc.scale_mode = SIOQ_SCALE_G16_E4M3_TENSOR
                             desc.rate_q4 = 18
@@ -1318,7 +1724,8 @@ def pack_safetensors_model_to_sioq(
         "abi": abi,
         "layout_abi": abi_enum,
         "payload_align_bytes": ABI_DEFAULT_ALIGN[abi_enum],
-        "recipe": recipe or "abi-default",
+        "recipe": recipe or (f"optimize:{optimize}" if optimize else "abi-default"),
+        "optimize": optimize,
         "dense_tier": d_tier,
         "expert_tier": e_tier,
         "tensor_count": len(tensor_summaries),
@@ -1396,6 +1803,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Unified v0.9 canonical recipe (hi-i8 or mxfp)",
     )
     parser.add_argument(
+        "--optimize",
+        choices=("both", "speed", "quality", "balanced"),
+        default=None,
+        help="v0.9.3 packing optimization goal: speed, quality, or both (Pareto best)",
+    )
+    parser.add_argument(
+        "--target-bpw",
+        type=float,
+        default=None,
+        help="Optional target bits/weight for --optimize (e.g., 16, 8, 6, 4, 3, 2.5, 2, 1.5)",
+    )
+    parser.add_argument(
         "--dense-tier",
         choices=list(SUPPORTED_TIERS),
         default=None,
@@ -1458,6 +1877,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         use_gpu=args.gpu,
         hessian_diag_path=args.hessian_diag,
         heal_scales_out=args.heal_scales,
+        optimize=args.optimize,
+        target_bpw=args.target_bpw,
     )
     return 0
 

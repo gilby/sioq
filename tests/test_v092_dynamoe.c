@@ -75,9 +75,9 @@ static void test_hi_companion_validation(void) {
     memcpy(buf, &h, sizeof(h));
     assert(sioq_hi_companion_validate(buf, fsz, sha, NULL) == SIOQ_ERR_INVALID_ARG);
 
-    /* Fail closed on unassigned legacy tier ID (e.g., 8) */
+    /* Fail closed on unassigned legacy tier ID (e.g., 11) */
     h = make_valid_hi(&fsz, sha);
-    h.hot_tier = 8u;
+    h.hot_tier = 11u;
     h.header_crc32 = 0u;
     h.header_crc32 = sioq_crc32c(&h, sizeof(h), 0u);
     memcpy(buf, &h, sizeof(h));

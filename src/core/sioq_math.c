@@ -193,11 +193,74 @@ float sioq_f16_to_f32(uint16_t bits) {
 #endif
 }
 
+/* v0.9.3 SiOQ-CPT symmetric zero-mean 64-byte Gaussian-optimal LUTs (center idx=31 -> 0) */
+const int8_t SIOQ_CPT_LUT_I8[64] = {
+    -120, -105, -95, -88, -82, -77, -72, -68,
+     -64,  -60, -57, -54, -51, -48, -45, -42,
+     -39,  -36, -34, -31, -29, -26, -24, -21,
+     -19,  -16, -13, -11,  -8,  -6,  -3,   0,
+       3,    6,   8,  11,  13,  16,  19,  21,
+      24,   26,  29,  31,  34,  36,  39,  42,
+      45,   48,  51,  54,  57,  60,  64,  68,
+      72,   77,  82,  88,  95, 105, 120,   0
+};
+
+const uint8_t SIOQ_CPT_LUT_FP8[64] = {
+    0xDDu, 0xDCu, 0xDAu, 0xDAu, 0xD9u, 0xD8u, 0xD8u, 0xD7u,
+    0xD6u, 0xD5u, 0xD5u, 0xD4u, 0xD3u, 0xD2u, 0xD2u, 0xD1u,
+    0xD1u, 0xD0u, 0xCFu, 0xCEu, 0xCDu, 0xCBu, 0xCAu, 0xC9u,
+    0xC8u, 0xC6u, 0xC4u, 0xC2u, 0xBEu, 0xBAu, 0xB2u, 0x00u,
+    0x32u, 0x3Au, 0x3Eu, 0x42u, 0x44u, 0x46u, 0x48u, 0x49u,
+    0x4Au, 0x4Bu, 0x4Du, 0x4Eu, 0x4Fu, 0x50u, 0x51u, 0x51u,
+    0x52u, 0x52u, 0x53u, 0x54u, 0x55u, 0x55u, 0x56u, 0x57u,
+    0x58u, 0x58u, 0x59u, 0x5Au, 0x5Au, 0x5Cu, 0x5Du, 0x00u
+};
+
+float sioq_e4m3_to_f32(uint8_t bits) {
+    const float sgn = (bits & 0x80u) ? -1.0f : 1.0f;
+    const uint32_t e = (bits >> 3u) & 0x0Fu;
+    const uint32_t m = bits & 0x07u;
+    if (e == 15u && m == 7u) return 0.0f; /* NaN -> 0 */
+    if (e == 0u) return sgn * ((float)m * 0.125f) * ldexpf(1.0f, -6);
+    return sgn * (1.0f + (float)m * 0.125f) * ldexpf(1.0f, (int)e - 7);
+}
+
+uint8_t sioq_f32_to_e4m3(float x) {
+    if (!isfinite(x) || x == 0.0f) return 0u;
+    const uint8_t sgn = (x < 0.0f) ? 0x80u : 0x00u;
+    const float ax = fabsf(x);
+    if (ax >= 448.0f) return (uint8_t)(sgn | 0x7Eu);
+    if (ax < ldexpf(1.0f, -6)) {
+        int m = (int)lrintf(ax * 512.0f);
+        if (m <= 0) return 0u;
+        if (m >= 8) return (uint8_t)(sgn | (1u << 3u));
+        return (uint8_t)(sgn | (uint8_t)m);
+    }
+    int exp = 0;
+    float mant = frexpf(ax, &exp); /* ax = mant * 2^exp, mant in [0.5, 1.0) */
+    int e = exp - 1;
+    int m = (int)lrintf((mant * 2.0f - 1.0f) * 8.0f);
+    if (m >= 8) { m = 0; e += 1; }
+    int biased = e + 7;
+    if (biased >= 15 && m >= 7) return (uint8_t)(sgn | 0x7Eu);
+    if (biased > 15) return (uint8_t)(sgn | 0x7Eu);
+    if (biased <= 0) return (uint8_t)(sgn | (uint8_t)(m > 0 ? m : 1));
+    return (uint8_t)(sgn | ((uint8_t)biased << 3u) | ((uint8_t)m & 7u));
+}
+
 /* Procedural 16-bit codebook evaluator:
- *   - SIOQ_CB_POP25 : Universal direct-INT8 25-level popcount(mix16(s) >> 8) - 12 in {-12..+12} */
+ *   - SIOQ_CB_POP25   : Universal direct-INT8 25-level popcount(mix16(s) >> 8) - 12 in {-12..+12}
+ *   - SIOQ_CB_CPT_I8  : 2-mul top-5-bit sum Gaussian-optimal 64B INT8 LUT in [-120..+120]
+ *   - SIOQ_CB_CPT_FP8 : 2-mul top-5-bit sum Gaussian-optimal 64B FP8 E4M3 LUT */
 float sioq_codebook_eval(uint16_t state16, sioq_codebook_t cb) {
     if (cb == SIOQ_CB_POP25) {
         return (float)sioq_pop25_eval_i8(state16);
+    }
+    if (cb == SIOQ_CB_CPT_I8) {
+        return (float)sioq_cpt_eval_i8(state16);
+    }
+    if (cb == SIOQ_CB_CPT_FP8) {
+        return sioq_cpt_eval_fp8_f32(state16);
     }
     return 0.0f;
 }

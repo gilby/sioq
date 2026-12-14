@@ -1,19 +1,32 @@
-# SiOQ — Silicon-Optimized Quantization (`v0.9.2-beta`)
+# SiOQ — Silicon-Optimized Quantization (`v0.9.3-beta`)
 
 > [!NOTE]
-> **Beta (Pre-1.0):** SiOQ `v0.9.2-beta` (wire container ABI `0.9.2`, magic `"SIOQ0001"`, backward-compatible reader for `v0.5..v0.9.1`) is currently in beta. The binary container specification, header fields, tier definitions, and reference tooling are subject to change prior to `1.0`.
+> **Beta (Pre-1.0):** SiOQ `v0.9.3-beta` (wire container ABI `0.9.3`, magic `"SIOQ0001"`, backward-compatible reader for `v0.5..v0.9.2`) is currently in beta. The binary container specification, header fields, tier definitions, and reference tooling are subject to change prior to `1.0`.
 
 **SiOQ** *(pronounced "sigh-ock" — **Si**licon-**O**ptimized **Q**uantization)* is **a zero-copy mmap weight format and mixed-precision packaging/kernel** specification designed to stay hardware- and model-agnostic at the container layer while cleanly separating canonical quantization math (`Family H` & `Family T`) from silicon ISA tile ABIs (`layout_abi`) and offline static-graph export targets (`sioq_export.py`).
 
 One shared 256-byte container format produces lean, page-aligned weight packs for **each silicon generation**—hardware-verified across **Apple M5 Pro / Max / Ultra Metal 4.1 NAX (`nax`)**, **Apple M1–M4 Metal 3.2 SIMD (`msimd`)**, **NVIDIA Blackwell Workstation/Edge (`sm12x`: DGX Spark GB10 `sm_121a`, RTX Pro 6000, RTX 5090)**, **NVIDIA Volta (`sm70`)**, and **AMD RDNA 3.5 (`gfx115x`: Strix Halo `gfx1151`, ROCm/HIP & Vulkan 1.3)**, with portable canonical distribution (`SIOQ_ABI_CANONICAL = 16`), single-pass lossless ABI repacking (`sioq_repack.py`), reserved tile ABIs for **NVIDIA Ampere/Ada (`sm8x`)**, **Hopper (`sm90`)**, **Datacenter Blackwell (`sm100`)**, **AMD CDNA 3 (`cdna3` with lossless `E4M3FN → E4M3FNUZ` NaN scrub)**, **AMD CDNA 4 (`cdna4`)**, **AMD RDNA 4 (`rdna4`)**, and **Intel Arc Battlemage (`xe2`, Vulkan `VK_KHR_cooperative_matrix` + 64 MiB discrete staging)**, plus offline static-graph exporters (`sioq_export.py`) for NPUs and Cloud Systolic ASICs.
 
-- **Full Wire Format & Arithmetic Specification:** [SPEC.md](SPEC.md) *(v0.9.2, wire magic `"SIOQ0001"`, normative header [`include/sioq_format.h`](include/sioq_format.h))*
+- **Full Wire Format & Arithmetic Specification:** [SPEC.md](SPEC.md) *(v0.9.3, wire magic `"SIOQ0001"`, normative header [`include/sioq_format.h`](include/sioq_format.h))*
 - **Cross-Silicon Hardware & Live Serving Receipts:** [BENCHMARKS.md](BENCHMARKS.md)
 - **Shared Reference Zig Runtime Modules:** [`zig/sioq_loader.zig`](zig/sioq_loader.zig), [`zig/siokv_cache.zig`](zig/siokv_cache.zig), [`zig/sam_lookup.zig`](zig/sam_lookup.zig)
 - **Serving Engine ([`gilby/TensorFold` fork](https://github.com/gilby/TensorFold/tree/sioq), `sioq` branch):** forked from `ashhart/TensorFold` with native SiOQ support
 - **Pre-Converted Pure-SiOQ Models on Hugging Face (`<Model>-SiOQ-<L0 | X.Ybpw>-<ISA>`):** See the full cross-silicon table in [Pre-Converted Models & Serving Quick Start](#pre-converted-models--serving-quick-start) below (covering Apple Silicon `nax`, NVIDIA Blackwell `sm12x`, and AMD RDNA 3.5 `gfx115x`).
 
 ---
+
+## What's New in SiOQ v0.9.3 (`Speed` / `Quality` / `Both` Packing Stack)
+
+- **Unified `--optimize speed | quality | both` Packing & Planning (`tools/sioq_pack_model.py`, `tools/sioq_planner.py`, `sioq_select_packing_name`):** First-class optimization presets across every bit level (`L0`, `8b`, `6b`, `4b`, `3b`, `2.5b`, `2b`, `1.5b`) and silicon ABI:
+  - **4-Bit (`HSQ4`, `SIOQ_TIER_HSQ4 = 18`):** Zero-LUT `HSQ4-Unif-G8` (`SIOQ_SCALE_HSQ4_ROW_U2_G8 = 14`, `w_i8 = (2*q-15)*(2*(4-cg))`, **`81.20 TOPS`** Metal 4.1 NAX prefill — faster than `HI4_ROW_U4` `79.54 TOPS` at `+0.5 dB` higher SQNR — default for **Speed** & **Both**) and 16B Gaussian LUT `HSQ4-Gauss-G16-U4` (`SIOQ_SCALE_HSQ4_ROW_U4_G16 = 8`, `+1.0–1.1 dB` over `HI4` — default for **Quality**).
+  - **1.5–3.0-Bit (`CPT-I8` / `CPT-FP8` + `CurveTQ` + `PRQ` + TurboNAX `POP25`):**
+    - **`SiOQ-CPT` (`SIOQ_CB_CPT_I8 = 1`, `SIOQ_CB_CPT_FP8 = 2`):** 2-mul top-5-bit sum symmetric zero-mean 64B Gaussian LUT (`67.85 TOPS` NAX, `0-ULP`) paired with rotation-free **`CurveTQ`** (`SIOQ_TFLAG_CURVETQ_NOROT`, `SIOQ_ROT_NONE`, diagonal-Hessian weighted tail-biting Viterbi + `CoS-VQ` multi-probe LS refit — zero runtime FWHT, beats rotated `POP25 3.0b` at `2.0 bpw`!).
+    - **TurboNAX `POP25` Upgrade:** Upgraded `k_sioq_pop25_prefill` to `32×32×128` direct `a_dev` + double-buffered `tg_w[2]` + branchless `uint64_t` window (**`74.43 TOPS`**, `3.19×` faster, `0-ULP`).
+    - **`SiOQ-PRQ` (`SIOQ_TIER_PRQ_I8 = 7`, `SIOQ_TIER_PRQ_FP4 = 8`):** Stateless 16-bit seed -> 8 weights (`68.11 TOPS` prefill, **`2.5×` faster M=1 decode than `CPT-I8`**, static-NPU exportable — **Speed** winner at `1.5–2.0 bpw`).
+    - **Any-Rate `RM(1,3)` Half-Bit Refinement Plane (`SIOQ_HI_KIND_RM13_HALFBIT = 3` in `.sioq-hi`):** `+0.50 bpw` extended-Hamming `[8,4]` residual plane (`+2.1 dB` per half-bit, `50.55 TOPS` fused into `CPT-I8` NAX, `0-ULP`).
+  - **Lossless `L0` BF16 (`SIOQ_TIER_L0_BF16_TOP3 = 10`, `SIOQ_SCALE_L0_TOP3_EXP = 4`):** Bit-exact `0`-diff BF16 Top-3 exponent packing (`~10.9–12.6 bpw`, `-21%` to `-32%` RAM with zero weight loss).
+  - **Tier 0 Zero-Wire-Change Encoders (`src/encoder/sioq_hessian.c`):** `sioq_qronos_quantize` (cross-Gram past-layer drift correction), `sioq_nvfp4_osfp4_encode` (`OSFP4` smoothing + damped `SoScale` + `Four-Over-Six` on wire-compatible `NVFP4`), `sioq_sinq_normalize` (calibration-free Sinkhorn-Knopp for cold MoE experts), and `sioq_gha_optimize` (greedy block-balancing signed permutation).
+  - **RCO Global Constrained Lagrangian Bit Allocator & `DAMP` Recurrent-State KV (`tools/sioq_planner.py`, `SIOQ_KV_PROFILE_FLAG_DAMP_STATE`):** Exact Lagrange-multiplier bisection with contrast-calibrated MoE sensitivity + decay-aware `Q8/Q6/Q4` recurrent-state quantization for GDN/KDA heads.
 
 ## What's New in SiOQ v0.9.2
 
@@ -85,10 +98,21 @@ One shared 256-byte container format produces lean, page-aligned weight packs fo
 
 ---
 
-## Naming Convention (`<Model>-SiOQ-<L0 | X.Ybpw>-<ISA>`)
+## Naming Convention (Static & SiOQ-DynaMoE Split Cold + Shared Hot)
 
-- **Precision `<L0 | X.Ybpw>`:** Either `L0` (lossless release weights with zero quantization loss relative to the upstream checkpoint) or `<X.Y>bpw` (exact measured effective bits-per-weight rounded to 1 decimal place, e.g. `2.9bpw`, `4.6bpw`, `5.2bpw`, `6.1bpw`). Codec acronyms are intentionally omitted from the model pack slug—internal per-silicon tensor codecs (`NVFP4`, `E2M3`, `Q6_g64`, `Q4_g64`, `HI4`, `HI6`, `HI8`, `POP25`, etc.) are self-described inside the `.sioq` container's tensor descriptors.
-- **Hardware `<ISA>`:** `nax` (Apple M5+), `msimd` (Apple M1–M4), `sm12x` (NVIDIA DGX Spark GB10 / RTX Pro 6000 / RTX 50), `gfx115x` (AMD Strix Halo `gfx1151`), `sm8x` (A40 / A100), `sm70` (V100), `sm100` (B200 / GB200).
+| Pack Role | Repository Slug Pattern | Examples |
+|---|---|---|
+| **Static SiOQ Pack** | `<Model>-SiOQ-<L0 \| X.Ybpw>-<ISA>` | `DeepSeek-V4.1-Flash-SiOQ-L0-nax`<br>`GLM-5.3-Flash-SiOQ-4.5bpw-nax`<br>`Qwen4-35B-A3B-SiOQ-7.6bpw-sm12x` |
+| **DynaMoE Cold Pack** *(standalone runnable)* | `<Model>-SiOQ-DynaMoE-<X.Ybpw>-<ISA>` | `Kimi-K3.1-Pro-SiOQ-DynaMoE-1.0bpw-nax`<br>`Kimi-K3.1-Pro-SiOQ-DynaMoE-1.5bpw-nax` |
+| **Shared Hot Companion** *(ABI-neutral, shared across cold packs)* | `<Model>-SiOQ-Hot-<Tier>` | `Kimi-K3.1-Pro-SiOQ-Hot-MXFP4`<br>`Kimi-K3.1-Pro-SiOQ-Hot-Hybrid-2.25b`<br>`GLM-5.3-SiOQ-Hot-HI4` |
+| **Companion Drafter** *(optional speculative drafter)* | `<Model>-<Drafter>-SiOQ-<Tier \| X.Ybpw>[-<ISA>]` | `Kimi-K3.1-Pro-DSpark-SiOQ-Q8`<br>`Flint-DFlash2-SiOQ-5.2bpw-sm12x` |
+
+- **Static Precision `<L0 | X.Ybpw>`:** Either `L0` (lossless release weights with zero quantization loss relative to the upstream checkpoint) or `<X.Y>bpw` (exact measured effective bits-per-weight rounded to 1 decimal place, e.g. `2.9bpw`, `4.6bpw`, `5.2bpw`, `6.1bpw`). Codec acronyms are intentionally omitted from static/cold slugs—internal per-silicon tensor codecs (`NVFP4`, `E2M3`, `Q6_g64`, `Q4_g64`, `HI4`, `HI6`, `HI8`, `HSQ4`, `CPT`, `PRQ`, `POP25`, etc.) are self-described inside the `.sioq` container's tensor descriptors.
+- **Hardware `<ISA>`:** `nax` (Apple M5+), `msimd` (Apple M1–M4), `sm12x` (NVIDIA DGX Spark GB10 / RTX Pro 6000 / RTX 50), `gfx115x` (AMD Strix Halo `gfx1151`), `sm8x` (A40 / A100), `sm70` (V100), `sm100` (B200 / GB200), or `canonical` for unswizzled portable containers.
+- **Split Cold + Shared Hot Rules (DynaMoE):**
+  - **No RAM-SKU suffixes** (never `-512G` or `-256G`): a single DynaMoE cold + shared hot pair scales elastically across host RAM budgets via `TF_SIOQ_DYNAMOE_HOT_GIB` (e.g. cold-only on `384 GiB`, `74 GiB` hot on `512 GiB`, `550 GiB` hot on `1 TiB`). Document the RAM scaling table in the model card.
+  - **Cold repo layout:** Contains standalone `.sioq` shards (`head.sioq`, `layer_XXX.sioq`), `config.json`, tokenizer files, and an optional pre-seeded read-only `warm.siqprof` (`SIQPROF1`, auto-loaded when `TF_SIOQ_DYNAMOE_PROFILE[_PATH]` is unset).
+  - **Shared Hot repo layout:** Contains ABI-neutral `SIOQHI01` shards (`layer_XXX.sioq-hi` / `layer_XXX.sioqhi`) shared across multiple cold bitwidths and target ISAs without duplicating multi-hundred-GB/TB hot payloads. Point runtimes at it with `TF_SIOQ_DYNAMOE_HOT_DIR=/path/to/<Model>-SiOQ-Hot-<Tier>` (partial edge-layer downloads are supported; missing layers stay cold).
 
 ---
 

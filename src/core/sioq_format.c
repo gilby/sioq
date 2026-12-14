@@ -629,7 +629,7 @@ sioq_status_t sioq_writer_add_tensor(sioq_writer_t *w,
         return SIOQ_ERR_UNSUPPORTED;
     }
     if (desc_template->tier == (uint32_t)SIOQ_TIER_TRELLIS_I8 &&
-        desc_template->codebook != (uint32_t)SIOQ_CB_POP25) {
+        !sioq_codebook_is_trellis(desc_template->codebook)) {
         return SIOQ_ERR_UNSUPPORTED;
     }
     if (!sioq_scale_mode_is_valid(desc_template->scale_mode)) {
@@ -637,7 +637,9 @@ sioq_status_t sioq_writer_add_tensor(sioq_writer_t *w,
     }
     if ((desc_template->tier == (uint32_t)SIOQ_TIER_HI8 ||
          desc_template->tier == (uint32_t)SIOQ_TIER_HI6 ||
-         desc_template->tier == (uint32_t)SIOQ_TIER_HI4) &&
+         desc_template->tier == (uint32_t)SIOQ_TIER_HI4 ||
+         desc_template->tier == (uint32_t)SIOQ_TIER_HSQ4 ||
+         desc_template->tier == (uint32_t)SIOQ_TIER_PRQ_I8) &&
         desc_template->cols > SIOQ_INT8_K_MAX) {
         return SIOQ_ERR_OVERFLOW;
     }
@@ -1095,13 +1097,16 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
             return SIOQ_ERR_UNSUPPORTED;
         }
         if (d.tier == (uint32_t)SIOQ_TIER_TRELLIS_I8 &&
-            d.codebook != (uint32_t)SIOQ_CB_POP25) {
+            !sioq_codebook_is_trellis(d.codebook)) {
             sioq_reader_close(r);
             return SIOQ_ERR_UNSUPPORTED;
         }
         if (eff_max_major <= SIOQ_VERSION_MAJOR_V8 &&
-            (d.codebook == (uint32_t)SIOQ_CB_POP25 ||
-             d.scale_mode == (uint32_t)SIOQ_SCALE_HI4_ROW_U4)) {
+            (sioq_codebook_is_trellis(d.codebook) ||
+             d.scale_mode == (uint32_t)SIOQ_SCALE_HI4_ROW_U4 ||
+             d.scale_mode == (uint32_t)SIOQ_SCALE_HSQ4_ROW_U2_G8 ||
+             d.scale_mode == (uint32_t)SIOQ_SCALE_HSQ4_ROW_U4_G16 ||
+             d.scale_mode == (uint32_t)SIOQ_SCALE_L0_TOP3_EXP)) {
             sioq_reader_close(r);
             return SIOQ_ERR_UNSUPPORTED;
         }
@@ -1235,6 +1240,62 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
                 return SIOQ_ERR_INVALID_ARG;
             }
         }
+        /* SIOQ v0.9.3: validate HSQ4 (zero-LUT HSQ4-Unif-G8 or 16B-LUT HSQ4-Gauss-G16-U4). */
+        if (d.tier == (uint32_t)SIOQ_TIER_HSQ4) {
+            if (d.rows == 0u || d.cols == 0u || (d.cols & 127u) != 0u ||
+                d.act_mode != (uint32_t)SIOQ_ACT_I8_ROT) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+            if (d.cols > SIOQ_INT8_K_MAX) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_OVERFLOW;
+            }
+            const uint64_t need_codes = (uint64_t)d.rows * (uint64_t)(d.cols >> 1u);
+            const uint64_t need_super = (uint64_t)d.rows * 2ULL;
+            uint64_t need_subscales = 0ULL;
+            if (d.scale_mode == (uint32_t)SIOQ_SCALE_HSQ4_ROW_U2_G8) {
+                /* 2 bits per 8 weights = 1 byte per 32 weights */
+                need_subscales = (uint64_t)d.rows * (uint64_t)(d.cols >> 5u);
+            } else if (d.scale_mode == (uint32_t)SIOQ_SCALE_HSQ4_ROW_U4_G16) {
+                /* 4 bits per 16 weights = 1 byte per 32 weights */
+                need_subscales = (uint64_t)d.rows * (uint64_t)(d.cols >> 5u);
+            } else {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+            if (d.data_bytes < need_codes || d.scale_bytes < need_super + need_subscales) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+        }
+        /* SIOQ v0.9.3: validate PRQ_I8 / PRQ_FP4 (16-bit seed per 8 weights + per-row FP16 scale). */
+        if (d.tier == (uint32_t)SIOQ_TIER_PRQ_I8 || d.tier == (uint32_t)SIOQ_TIER_PRQ_FP4) {
+            if (d.rows == 0u || d.cols == 0u || (d.cols & 7u) != 0u) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+            if (d.tier == (uint32_t)SIOQ_TIER_PRQ_I8 && d.cols > SIOQ_INT8_K_MAX) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_OVERFLOW;
+            }
+            const uint64_t need_seeds = (uint64_t)d.rows * (uint64_t)(d.cols >> 3u) * 2ULL;
+            const uint64_t need_scales = (uint64_t)d.rows * 2ULL;
+            if (d.data_bytes < need_seeds || d.scale_bytes < need_scales) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+        }
+        /* SIOQ v0.9.3: validate L0_BF16_TOP3 (lossless bit-exact BF16 exponent packing). */
+        if (d.tier == (uint32_t)SIOQ_TIER_L0_BF16_TOP3) {
+            if (d.rows == 0u || d.cols == 0u ||
+                d.scale_mode != (uint32_t)SIOQ_SCALE_L0_TOP3_EXP ||
+                d.data_bytes < (uint64_t)d.rows * (uint64_t)d.cols ||
+                d.scale_bytes < 4ULL) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+        }
         /* SIOQ v0.8.0: validate AUX_BLOB (fail closed on unknown required=1 subtype; skip optional) */
         if (d.tier == (uint32_t)SIOQ_TIER_AUX_BLOB) {
             const uint8_t subtype = d.reserved[8];
@@ -1312,7 +1373,7 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
                     (hdr0.version_major <= SIOQ_VERSION_MAJOR_V7 && (uint32_t)ent.sub_tier > SIOQ_TIER_MAX_V7) ||
                     !sioq_codebook_is_valid((uint32_t)ent.codebook) ||
                     (ent.sub_tier == (uint16_t)SIOQ_TIER_TRELLIS_I8 &&
-                     ent.codebook != (uint16_t)SIOQ_CB_POP25)) {
+                     !sioq_codebook_is_trellis((uint32_t)ent.codebook))) {
                     sioq_reader_close(r);
                     return SIOQ_ERR_UNSUPPORTED;
                 }
@@ -2254,11 +2315,12 @@ sioq_status_t sioq_scale_overlay_validate_against(const sioq_scale_overlay_t *ov
             }
         }
 
-        /* For composite HI4 scales=[super_f16 | sub_u4], enforce finite FP16 super-scales */
+        /* For composite HI4 / HSQ4 scales=[super_f16 | sub_u4/u2], enforce finite FP16 super-scales */
         const void *ov_scales = (const uint8_t *)ov->base + e.data_offset;
-        if (d->tier == (uint32_t)SIOQ_TIER_HI4 &&
+        if ((d->tier == (uint32_t)SIOQ_TIER_HI4 || d->tier == (uint32_t)SIOQ_TIER_HSQ4) &&
             e.scale_dtype == (uint32_t)SIOQ_SCALE_DTYPE_RAW) {
-            const uint64_t need_super = (d->scale_mode == (uint32_t)SIOQ_SCALE_HI4_ROW_U4 ||
+            const uint64_t need_super = (d->tier == (uint32_t)SIOQ_TIER_HSQ4 ||
+                                         d->scale_mode == (uint32_t)SIOQ_SCALE_HI4_ROW_U4 ||
                                          d->scale_mode == (uint32_t)SIOQ_SCALE_HI_ROW_F16)
                                             ? ((uint64_t)d->rows * 2ULL)
                                             : ((uint64_t)d->rows * (uint64_t)(d->cols >> 7u) * 2ULL);

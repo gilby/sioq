@@ -170,9 +170,9 @@ class TestSpecSync(unittest.TestCase):
         hdr_scales = parse_c_enum(self.hdr_text, "sioq_scale_mode_t")
         hdr_cbs = parse_c_enum(self.hdr_text, "sioq_codebook_t")
 
-        self.assertEqual(set(hdr_tiers.keys()), set(range(26)) - {7, 8, 10, 11, 15, 18, 19})
-        self.assertEqual(set(hdr_scales.keys()), set(range(16)) - {4, 8, 14})
-        self.assertEqual(set(hdr_cbs.keys()), {0, 8})
+        self.assertEqual(set(hdr_tiers.keys()), set(range(26)) - {11, 15, 19})
+        self.assertEqual(set(hdr_scales.keys()), set(range(16)))
+        self.assertEqual(set(hdr_cbs.keys()), {0, 1, 2, 8})
 
         # 1. SPEC.md §2.1 / §2.2 / §2.3 exact 1:1 registry parity
         spec_tiers = parse_spec_table_id_const(self.spec_text, "### 2.1 Tensor Tier Registry", "SIOQ_TIER_")

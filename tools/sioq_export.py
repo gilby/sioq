@@ -44,23 +44,31 @@ FAMILY_T_TIERS: FrozenSet[int] = frozenset({
 
 FAMILY_T_CODEBOOKS: FrozenSet[int] = frozenset({
     conv.SIOQ_CB_POP25,
+    conv.SIOQ_CB_CPT_I8,
+    conv.SIOQ_CB_CPT_FP8,
 })
 
 BASE_FAMILY_H_NPU: FrozenSet[int] = frozenset({
     conv.SIOQ_TIER_NATIVE_FP16,
     conv.SIOQ_TIER_NATIVE_BF16,
+    conv.SIOQ_TIER_L0_BF16_TOP3,
     conv.SIOQ_TIER_HI8,
     conv.SIOQ_TIER_HI4,
+    conv.SIOQ_TIER_HSQ4,
+    conv.SIOQ_TIER_PRQ_I8,
     conv.SIOQ_TIER_AUX_BLOB,
 })
 
 BASE_FAMILY_H_ASIC: FrozenSet[int] = frozenset({
     conv.SIOQ_TIER_NATIVE_FP16,
     conv.SIOQ_TIER_NATIVE_BF16,
+    conv.SIOQ_TIER_L0_BF16_TOP3,
     conv.SIOQ_TIER_FP8_E4M3,
     conv.SIOQ_TIER_HI8,
     conv.SIOQ_TIER_HI6,
     conv.SIOQ_TIER_HI4,
+    conv.SIOQ_TIER_HSQ4,
+    conv.SIOQ_TIER_PRQ_I8,
     conv.SIOQ_TIER_AUX_BLOB,
 })
 
@@ -134,7 +142,11 @@ TIER_NAMES: Dict[int, str] = {
     4: "MXFP4",
     5: "NVFP4",
     6: "TRELLIS_I8",
+    7: "PRQ_I8",
+    8: "PRQ_FP4",
+    10: "L0_BF16_TOP3",
     17: "HI8",
+    18: "HSQ4",
     20: "FP6_E2M3",
     23: "HI6",
     24: "HI4",

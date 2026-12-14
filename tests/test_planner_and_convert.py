@@ -1187,6 +1187,116 @@ class TestV09UnifiedPackerSageAndRepack(unittest.TestCase):
             flags = struct.unpack_from("<I", hdr, 64)[0]
             self.assertNotEqual(flags & (1 << 9), 0)
 
+    def test_v093_speed_quality_both_rco_and_codecs(self) -> None:
+        if not conv.default_dylib_path().exists():
+            self.skipTest("libsioq shared library not built")
+        import random
+        import struct
+        import sioq_export as exp_mod
+        import sioq_pack_model as pack_mod
+        import sioq_planner as pl
+
+        # 1. Verify Speed / Quality / Both tier selector across bit budgets & ABIs
+        self.assertEqual(pack_mod.select_packing_tiers("speed", "nax", 4.0)[1], "HSQ4_UNIF_G8")
+        self.assertEqual(pack_mod.select_packing_tiers("quality", "nax", 4.0)[1], "HSQ4_GAUSS_G16")
+        self.assertEqual(pack_mod.select_packing_tiers("both", "nax", 4.0)[1], "HSQ4_UNIF_G8")
+        self.assertEqual(pack_mod.select_packing_tiers("speed", "nax", 2.0)[1], "PRQ_I8")
+        self.assertEqual(pack_mod.select_packing_tiers("both", "nax", 2.0)[1], "CURVETQ_200")
+        self.assertEqual(pack_mod.select_packing_tiers("both", "sm12x", 4.0)[1], "NVFP4")
+        self.assertEqual(pack_mod.select_packing_tiers("both", "nax", 16.0), ("L0_BF16_TOP3", "L0_BF16_TOP3"))
+        self.assertEqual(pack_mod.select_packing_tiers("speed", "nax", 16.0), ("BF16", "BF16"))
+
+        # 2. Verify RCO Lagrangian allocator + contrast-calibrated MoE sensitivity
+        specs = [
+            pl.SageTensorSpec("router", 1024, 1.0, role="router"),
+            pl.SageTensorSpec("lm_head", 1_000_000, 10.0, role="lm_head"),
+            pl.SageTensorSpec("layers.0.attn.o_proj", 4_000_000, 5.0, role="dense"),
+            pl.SageTensorSpec("layers.0.experts.hot", 8_000_000, 4.0, role="expert"),
+            pl.SageTensorSpec("layers.0.experts.cold_common", 8_000_000, 0.2, role="expert"),
+            pl.SageTensorSpec("layers.0.experts.cold_rare_code", 8_000_000, 0.2, role="expert"),
+        ]
+        contrast = {"layers.0.experts.cold_rare_code": 25.0}
+        for mode in ("both", "speed", "quality", "mxfp"):
+            res = pl.rco_allocate_tiers(specs, target_gib=0.015, optimize=mode, contrast_weights=contrast)
+            self.assertEqual(res["allocator"], "rco_lagrangian")
+            self.assertLessEqual(res["allocated_gib"], 0.015 + 1e-6)
+            by_nm = {a["name"]: a for a in res["assignments"]}
+            self.assertEqual(by_nm["router"]["tier"], "BF16")
+            self.assertGreaterEqual(by_nm["lm_head"]["bpw"], 6.0)
+            self.assertGreaterEqual(
+                by_nm["layers.0.experts.cold_rare_code"]["bpw"],
+                by_nm["layers.0.experts.cold_common"]["bpw"],
+            )
+
+        # 3. End-to-end packing, CRC32C verification, scale healing, and export gating for v0.9.3 tiers
+        rng = random.Random(20260903)
+        rows, cols = 128, 128
+        raw_d = struct.pack(f"<{rows * cols}f", *[rng.gauss(0.0, 0.04) for _ in range(rows * cols)])
+        raw_e = struct.pack(f"<{rows * cols}f", *[rng.gauss(0.0, 0.04) for _ in range(rows * cols)])
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            sf = td_p / "v093.safetensors"
+            conv.write_mock_safetensors(
+                sf,
+                {
+                    "layers.0.attn.o_proj.weight": ("F32", [rows, cols], raw_d),
+                    "layers.0.mlp.experts.0.w1.weight": ("F32", [rows, cols], raw_e),
+                },
+            )
+            # 3a. --optimize both @ 4.0 bpw -> HSQ4_UNIF_G8 + heal scales + static-graph exportable!
+            ov_hsq = td_p / "hsq4.sioq-scales"
+            r_both = pack_mod.pack_safetensors_model_to_sioq(
+                sf, td_p / "pack_both_4b", abi="canonical", optimize="both", target_bpw=4.0,
+                heal_scales_out=ov_hsq, verify=True, quiet=True,
+            )
+            self.assertTrue(r_both["verified"])
+            self.assertEqual(r_both["expert_tier"], "HSQ4_UNIF_G8")
+            self.assertTrue(ov_hsq.is_file())
+            man = exp_mod.sioq_export_graph(td_p / "pack_both_4b", td_p / "exp_hsq4", target="tpu-pallas")
+            self.assertEqual(man["tensor_count"], 2)
+
+            # 3b. --optimize speed @ 2.0 bpw -> PRQ_I8 (static-NPU exportable!)
+            r_spd = pack_mod.pack_safetensors_model_to_sioq(
+                sf, td_p / "pack_spd_2b", abi="canonical", optimize="speed", target_bpw=2.0,
+                verify=True, quiet=True,
+            )
+            self.assertTrue(r_spd["verified"])
+            self.assertEqual(r_spd["expert_tier"], "PRQ_I8")
+            man_prq = exp_mod.sioq_export_graph(td_p / "pack_spd_2b", td_p / "exp_prq", target="tpu-pallas")
+            self.assertEqual(man_prq["tensor_count"], 2)
+
+            # 3c. --optimize both @ 2.0 bpw -> CURVETQ_200 (rotation=0, healable, MUST fail closed on static export!)
+            ov_ctq = td_p / "ctq.sioq-scales"
+            r_ctq = pack_mod.pack_safetensors_model_to_sioq(
+                sf, td_p / "pack_ctq_2b", abi="canonical", optimize="both", target_bpw=2.0,
+                heal_scales_out=ov_ctq, verify=True, quiet=True,
+            )
+            self.assertTrue(r_ctq["verified"])
+            self.assertEqual(r_ctq["expert_tier"], "CURVETQ_200")
+            self.assertTrue(ov_ctq.is_file())
+            by_nm = {t["name"]: t for t in r_ctq["tensors"]}
+            self.assertEqual(by_nm["layers.0.mlp.experts.0.w1.weight"]["rotation"], 0)
+            with self.assertRaises(ValueError):
+                exp_mod.sioq_export_graph(td_p / "pack_ctq_2b", td_p / "exp_ctq_fail", target="ane-coreml")
+
+            # 3d. --optimize both @ 16.0 bpw -> L0_BF16_TOP3 (lossless, verified!)
+            r_l0 = pack_mod.pack_safetensors_model_to_sioq(
+                sf, td_p / "pack_l0", abi="canonical", optimize="both", target_bpw=16.0,
+                verify=True, quiet=True,
+            )
+            self.assertTrue(r_l0["verified"])
+            self.assertEqual(r_l0["dense_tier"], "L0_BF16_TOP3")
+
+            # 3e. --optimize quality on sm12x @ 4.0 bpw -> NVFP4 + Four-Over-Six + heal scales!
+            ov_nv = td_p / "nvfp4.sioq-scales"
+            r_nv = pack_mod.pack_safetensors_model_to_sioq(
+                sf, td_p / "pack_nv", abi="sm12x", optimize="quality", target_bpw=4.0,
+                heal_scales_out=ov_nv, verify=True, quiet=True,
+            )
+            self.assertTrue(r_nv["verified"])
+            self.assertEqual(r_nv["expert_tier"], "NVFP4")
+            self.assertTrue(ov_nv.is_file())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

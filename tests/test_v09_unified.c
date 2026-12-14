@@ -406,7 +406,7 @@ static void test_v09_canonical_weights_sha256_and_repack(void) {
         CHECK(sioq_writer_open(d_canon, SIOQ_PROFILE_P3_INT8_EXACT, 4ULL << 20, &w) == SIOQ_OK, "canon open");
         CHECK(sioq_writer_set_layout_abi(w, SIOQ_ABI_CANONICAL, 0u) == SIOQ_OK, "canon abi");
 
-        /* Negative writer checks: unassigned codebook IDs (e.g. 7, 9), scale mode 14, tier 18 must be rejected on write */
+        /* Negative writer checks: unassigned codebook IDs (e.g. 7, 9), scale mode 16, tier 19 must be rejected on write */
         sioq_tensor_desc_t bad = d_pop25;
         bad.codebook = (sioq_codebook_t)9u;
         CHECK(sioq_writer_add_tensor(w, &bad, pop25_words, sizeof(pop25_words), pop25_sc, sizeof(pop25_sc), NULL, 0u)
@@ -415,13 +415,13 @@ static void test_v09_canonical_weights_sha256_and_repack(void) {
         CHECK(sioq_writer_add_tensor(w, &bad, pop25_words, sizeof(pop25_words), pop25_sc, sizeof(pop25_sc), NULL, 0u)
               == SIOQ_ERR_UNSUPPORTED, "unassigned codebook 7 must fail on write");
         sioq_tensor_desc_t bad_sm = d_hi4;
-        bad_sm.scale_mode = (sioq_scale_mode_t)14u;
+        bad_sm.scale_mode = (sioq_scale_mode_t)16u;
         CHECK(sioq_writer_add_tensor(w, &bad_sm, hi4_codes, sizeof(hi4_codes), hi4_scales, sizeof(hi4_scales), NULL, 0u)
-              == SIOQ_ERR_UNSUPPORTED, "unassigned scale_mode 14 must fail on write");
+              == SIOQ_ERR_UNSUPPORTED, "unassigned scale_mode 16 must fail on write");
         sioq_tensor_desc_t bad_tier = d_hi4;
-        bad_tier.tier = (sioq_tier_t)18u;
+        bad_tier.tier = (sioq_tier_t)19u;
         CHECK(sioq_writer_add_tensor(w, &bad_tier, hi4_codes, sizeof(hi4_codes), hi4_scales, sizeof(hi4_scales), NULL, 0u)
-              == SIOQ_ERR_UNSUPPORTED, "unassigned tier 18 must fail on write");
+              == SIOQ_ERR_UNSUPPORTED, "unassigned tier 19 must fail on write");
 
         CHECK(sioq_writer_add_tensor(w, &d_hi4, hi4_codes, sizeof(hi4_codes), hi4_scales, sizeof(hi4_scales), NULL, 0u) == SIOQ_OK, "add hi4");
         CHECK(sioq_writer_add_tensor(w, &d_hi8, hi8_codes, sizeof(hi8_codes), hi8_sc, sizeof(hi8_sc), NULL, 0u) == SIOQ_OK, "add hi8");

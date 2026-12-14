@@ -39,6 +39,7 @@ import sioq_pack_model as pm  # noqa: E402
 
 SIOQ_SCALE_DTYPE_RAW = 0
 SIOQ_SCALE_DTYPE_FP16 = 1
+SIOQ_SCALE_DTYPE_E4M3 = 4
 SIOQ_SCALE_OVERLAY_FLAG_REQUIRE_BASE_CRC = 1 << 0
 
 
@@ -113,17 +114,30 @@ def _heal_pop25_tile_scales(
         max_closures=3,
         scale_override=0.0,
     )
-    rc = lib.sioq_trellis_decode_matrix(
-        ctypes.cast(data_ptr, ctypes.POINTER(ctypes.c_uint8)),
-        ones_f16,
-        None,
-        rows,
-        cols,
-        ctypes.byref(cfg),
-        int(desc.rot_seed_left),
-        int(desc.rot_seed_right),
-        w_unit_buf,
-    )
+    if int(desc.rotation) == pm.SIOQ_ROT_NONE:
+        dec_nr = lib.sioq_trellis_decode_matrix_norot
+        dec_nr.argtypes = [
+            ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint16),
+            ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(conv.SioqTrellisCfg), ctypes.POINTER(ctypes.c_float),
+        ]
+        dec_nr.restype = ctypes.c_int
+        rc = dec_nr(
+            ctypes.cast(data_ptr, ctypes.POINTER(ctypes.c_uint8)),
+            ones_f16, rows, cols, ctypes.byref(cfg), w_unit_buf,
+        )
+    else:
+        rc = lib.sioq_trellis_decode_matrix(
+            ctypes.cast(data_ptr, ctypes.POINTER(ctypes.c_uint8)),
+            ones_f16,
+            None,
+            rows,
+            cols,
+            ctypes.byref(cfg),
+            int(desc.rot_seed_left),
+            int(desc.rot_seed_right),
+            w_unit_buf,
+        )
     if rc != 0:
         raise RuntimeError(f"sioq_trellis_decode_matrix failed during scale healing: {rc}")
     w_unit = list(w_unit_buf)
@@ -214,7 +228,15 @@ def heal_sioq_scales(
             desc_p = lib.sioq_reader_tensor_at(reader, ctypes.c_uint32(idx))
             desc = desc_p.contents
             name = desc.name.decode("utf-8", errors="replace").rstrip("\x00")
-            if int(desc.tier) != pm.SIOQ_TIER_TRELLIS_I8 or int(desc.scale_mode) != pm.SIOQ_SCALE_TILE128_FP16:
+            if int(desc.tier) == pm.SIOQ_TIER_TRELLIS_I8 and int(desc.scale_mode) == pm.SIOQ_SCALE_TILE128_FP16:
+                pass
+            elif int(desc.tier) == pm.SIOQ_TIER_HSQ4 and int(desc.scale_mode) in (
+                pm.SIOQ_SCALE_HSQ4_ROW_U2_G8, pm.SIOQ_SCALE_HSQ4_ROW_U4_G16
+            ):
+                pass
+            elif int(desc.tier) == pm.SIOQ_TIER_NVFP4 and int(desc.scale_mode) == pm.SIOQ_SCALE_G16_E4M3_TENSOR:
+                pass
+            else:
                 continue
             if name not in ref_map:
                 continue
@@ -228,7 +250,7 @@ def heal_sioq_scales(
 
             dtype, _, raw = ref_map[name]
             w_ref = pm._raw_to_f32_list(dtype, raw)
-            cols = int(desc.cols)
+            rows, cols = int(desc.rows), int(desc.cols)
             if h_diag_by_tensor and name in h_diag_by_tensor:
                 h_diag = list(h_diag_by_tensor[name])
             else:
@@ -236,8 +258,104 @@ def heal_sioq_scales(
 
             base_sc = ctypes.string_at(s_ptr.value, int(desc.scale_bytes))
             base_crc = int(lib.sioq_crc32c(s_ptr, ctypes.c_size_t(int(desc.scale_bytes)), ctypes.c_uint32(0)))
-            new_sc, snr0, snr1 = _heal_pop25_tile_scales(lib, desc, d_ptr.value, base_sc, w_ref, h_diag)
-            patches_py.append((name.encode("utf-8"), int(desc.tier), int(desc.scale_mode), SIOQ_SCALE_DTYPE_FP16, base_crc, new_sc))
+            if int(desc.tier) == pm.SIOQ_TIER_TRELLIS_I8:
+                new_sc, snr0, snr1 = _heal_pop25_tile_scales(lib, desc, d_ptr.value, base_sc, w_ref, h_diag)
+                dtype_out = SIOQ_SCALE_DTYPE_FP16
+            elif int(desc.tier) == pm.SIOQ_TIER_HSQ4:
+                # Heal leading per-row FP16 super-scales of HSQ4 while preserving packed sub-scales
+                sub_len = rows * (cols // 32)
+                ones_sup = struct.pack(f"<{rows}H", *([0x3C00] * rows))
+                unit_scales = ones_sup + base_sc[rows * 2 : rows * 2 + sub_len]
+                w_unit_buf = (ctypes.c_float * (rows * cols))()
+                dec_fn = lib.sioq_hsq4_decode_packed
+                dec_fn.argtypes = [
+                    ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
+                    ctypes.c_uint64, ctypes.POINTER(ctypes.c_float),
+                ]
+                dec_fn.restype = ctypes.c_int
+                us_buf = ctypes.create_string_buffer(unit_scales, len(unit_scales))
+                rc_d = dec_fn(
+                    ctypes.cast(d_ptr.value, ctypes.POINTER(ctypes.c_uint8)),
+                    ctypes.cast(us_buf, ctypes.POINTER(ctypes.c_uint8)),
+                    rows, cols, int(desc.scale_mode), int(desc.rotation), int(desc.rot_seed_right),
+                    w_unit_buf,
+                )
+                if rc_d != 0:
+                    raise RuntimeError(f"sioq_hsq4_decode_packed failed: {rc_d}")
+                w_unit = list(w_unit_buf)
+                old_f16 = struct.unpack_from(f"<{rows}H", base_sc, 0)
+                new_f16: List[int] = []
+                sig = err0 = err1 = 0.0
+                for r in range(rows):
+                    s0 = _f16_u16_to_f32(old_f16[r])
+                    num = den = 0.0
+                    base_r = r * cols
+                    for c in range(cols):
+                        hw = h_diag[c]
+                        wr = w_ref[base_r + c]
+                        wu = w_unit[base_r + c]
+                        num += hw * wr * wu
+                        den += hw * wu * wu
+                        sig += hw * wr * wr
+                        err0 += hw * (wr - wu * s0) ** 2
+                    s1_u16 = _f32_to_f16_u16(num / den) if (den > 1e-20 and num > 0.0) else old_f16[r]
+                    s1 = _f16_u16_to_f32(s1_u16)
+                    new_f16.append(s1_u16)
+                    for c in range(cols):
+                        hw = h_diag[c]
+                        wr = w_ref[base_r + c]
+                        err1 += hw * (wr - w_unit[base_r + c] * s1) ** 2
+                new_sc = struct.pack(f"<{rows}H", *new_f16) + base_sc[rows * 2 :]
+                snr0 = 10.0 * math.log10(sig / max(err0, 1e-30))
+                snr1 = 10.0 * math.log10(sig / max(err1, 1e-30))
+                dtype_out = SIOQ_SCALE_DTYPE_RAW
+            else:
+                # NVFP4: heal per-16 E4M3FN scales with damped Hessian SoScale holding E2M1 nibbles fixed
+                aux_b = ctypes.string_at(a_ptr.value, int(desc.aux_bytes)) if int(desc.aux_bytes) >= 4 else struct.pack("<f", 1.0)
+                t_scale = struct.unpack("<f", aux_b[:4])[0]
+                code_b = ctypes.string_at(d_ptr.value, int(desc.data_bytes))
+                n_blk = cols // 16
+                h_mean = sum(h_diag) / max(len(h_diag), 1)
+                h_damp = [0.70 * float(h) + 0.30 * h_mean for h in h_diag]
+                new_e4 = bytearray(len(base_sc))
+                sig = err0 = err1 = 0.0
+                for r in range(rows):
+                    for b in range(n_blk):
+                        old_c = base_sc[r * n_blk + b]
+                        s0 = pm._E4M3_TABLE[old_c] * t_scale
+                        c_off = r * (cols // 2) + b * 8
+                        o_off = r * cols + b * 16
+                        u16 = [0.0] * 16
+                        for i in range(8):
+                            by = code_b[c_off + i]
+                            u16[2 * i] = pm._E2M1_TABLE[by & 0x0F]
+                            u16[2 * i + 1] = pm._E2M1_TABLE[by >> 4]
+                        num = den = 0.0
+                        for i in range(16):
+                            hw = h_damp[b * 16 + i]
+                            wr = w_ref[o_off + i]
+                            num += hw * wr * u16[i]
+                            den += hw * u16[i] * u16[i]
+                            sig += hw * wr * wr
+                            err0 += hw * (wr - u16[i] * s0) ** 2
+                        if den > 1e-20 and num > 0.0 and t_scale > 0.0:
+                            s_opt = (num / den) / t_scale
+                            best_c = pm._quant_e4m3fn_byte(s_opt) & 0x7F
+                            if best_c == 0 and old_c > 0:
+                                best_c = old_c
+                        else:
+                            best_c = old_c
+                        new_e4[r * n_blk + b] = best_c
+                        s1 = pm._E4M3_TABLE[best_c] * t_scale
+                        for i in range(16):
+                            hw = h_damp[b * 16 + i]
+                            err1 += hw * (w_ref[o_off + i] - u16[i] * s1) ** 2
+                new_sc = bytes(new_e4)
+                snr0 = 10.0 * math.log10(sig / max(err0, 1e-30))
+                snr1 = 10.0 * math.log10(sig / max(err1, 1e-30))
+                dtype_out = SIOQ_SCALE_DTYPE_E4M3
+            patches_py.append((name.encode("utf-8"), int(desc.tier), int(desc.scale_mode), dtype_out, base_crc, new_sc))
             reports.append({
                 "name": name,
                 "scale_bytes": len(new_sc),

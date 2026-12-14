@@ -71,7 +71,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "No Metal GPU device available.\n");
             return 1;
         }
-        printf("=== SiOQ v0.9.0 Metal 4.1 NAX Verification & Benchmark ===\n");
+        printf("=== SiOQ v0.9.3 Metal 4.1 NAX Verification & Benchmark ===\n");
         printf("Device: %s\n", [[dev name] UTF8String]);
 
         NSError *err = nil;
@@ -99,6 +99,14 @@ int main(int argc, char **argv) {
         id<MTLComputePipelineState> pso_hi4   = make_pso(dev, lib, @"k_sioq_hi4_prefill_row");
         id<MTLComputePipelineState> pso_pop_p = make_pso(dev, lib, @"k_sioq_pop25_prefill");
         id<MTLComputePipelineState> pso_pop_d = make_pso(dev, lib, @"k_sioq_pop25_decode");
+        id<MTLComputePipelineState> pso_hsq8_p = make_pso(dev, lib, @"k_sioq_hsq4_unif_g8_prefill");
+        id<MTLComputePipelineState> pso_hsq8_d = make_pso(dev, lib, @"k_sioq_hsq4_unif_g8_decode");
+        id<MTLComputePipelineState> pso_hsq16_p = make_pso(dev, lib, @"k_sioq_hsq4_g16_prefill");
+        id<MTLComputePipelineState> pso_cpt_p  = make_pso(dev, lib, @"k_sioq_cpt_i8_prefill_2b");
+        id<MTLComputePipelineState> pso_cpt_d  = make_pso(dev, lib, @"k_sioq_cpt_i8_decode_2b");
+        id<MTLComputePipelineState> pso_rm13_p = make_pso(dev, lib, @"k_sioq_cpt_i8_rm13_prefill_2p5b");
+        id<MTLComputePipelineState> pso_prq_p  = make_pso(dev, lib, @"k_sioq_prq_i8_prefill_2b");
+        id<MTLComputePipelineState> pso_prq_d  = make_pso(dev, lib, @"k_sioq_prq_i8_decode_2b");
 
         // ------------------------------------------------------------------
         // 1. Parity Verification (M=64, N=128, K=512; Wide-FWHT rot_width=512)
@@ -292,28 +300,243 @@ int main(int argc, char **argv) {
                pop_p_mism, pM * pN, pop_d_mism, pN, (pop_p_mism == 0 && pop_d_mism == 0) ? "PASS" : "FAIL");
         if (pop_p_mism != 0 || pop_d_mism != 0) return 5;
 
+        // 1e. Verify v0.9.3 HSQ4-Unif-G8 (Speed/Both 4b) Prefill + Decode (0-ULP)
+        uint8_t *hsq8_c = (uint8_t *)malloc((size_t)pN * (pK >> 1u));
+        uint8_t *hsq8_s = (uint8_t *)malloc(sioq_hsq4_scales_bytes(pN, pK, SIOQ_SCALE_HSQ4_ROW_U2_G8));
+        sioq_hsq4_encode_packed(W, pN, pK, SIOQ_SCALE_HSQ4_ROW_U2_G8, SIOQ_ROT_H128, 0x51090093ULL, hsq8_c, hsq8_s);
+        sioq_hsq4_gemm_i8_ref_packed(gpu_ai8, gpu_asc, hsq8_c, hsq8_s, SIOQ_SCALE_HSQ4_ROW_U2_G8, pM, pN, pK, C_ref);
+        id<MTLBuffer> b_H8C = [dev newBufferWithBytes:hsq8_c length:(size_t)pN * (pK >> 1u) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_H8S = [dev newBufferWithBytes:hsq8_s length:sioq_hsq4_scales_bytes(pN, pK, SIOQ_SCALE_HSQ4_ROW_U2_G8) options:MTLResourceStorageModeShared];
+        {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_hsq8_p];
+            [enc setBuffer:b_A offset:0 atIndex:0];
+            [enc setBuffer:b_AS offset:0 atIndex:1];
+            [enc setBuffer:b_H8C offset:0 atIndex:2];
+            [enc setBuffer:b_H8S offset:0 atIndex:3];
+            [enc setBuffer:b_C offset:0 atIndex:4];
+            [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((pN + 63u) / 64u, (pM + 63u) / 64u, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        }
+        int hsq8_p_mism = 0;
+        for (size_t i = 0; i < (size_t)pM * pN; ++i)
+            if (memcmp(&gpu_c[i], &C_ref[i], sizeof(float)) != 0) hsq8_p_mism++;
+        {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_hsq8_d];
+            [enc setBuffer:b_A offset:0 atIndex:0];
+            [enc setBuffer:b_AS offset:0 atIndex:1];
+            [enc setBuffer:b_H8C offset:0 atIndex:2];
+            [enc setBuffer:b_H8S offset:0 atIndex:3];
+            [enc setBuffer:b_Y1 offset:0 atIndex:4];
+            [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(pN, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        }
+        int hsq8_d_mism = 0;
+        for (uint32_t n = 0u; n < pN; ++n)
+            if (memcmp(&gpu_y1[n], &C_ref[n], sizeof(float)) != 0) hsq8_d_mism++;
+        printf("[PARITY] k_sioq_hsq4_unif_g8_prefill: %d/%u, decode: %d/%u (0-ULP=%s)\n",
+               hsq8_p_mism, pM * pN, hsq8_d_mism, pN, (hsq8_p_mism == 0 && hsq8_d_mism == 0) ? "PASS" : "FAIL");
+        if (hsq8_p_mism != 0 || hsq8_d_mism != 0) return 6;
+
+        // 1f. Verify v0.9.3 HSQ4-Gauss-G16-U4 (Quality 4b) Prefill (0-ULP)
+        uint8_t *hsq16_c = (uint8_t *)malloc((size_t)pN * (pK >> 1u));
+        uint8_t *hsq16_s = (uint8_t *)malloc(sioq_hsq4_scales_bytes(pN, pK, SIOQ_SCALE_HSQ4_ROW_U4_G16));
+        sioq_hsq4_encode_packed(W, pN, pK, SIOQ_SCALE_HSQ4_ROW_U4_G16, SIOQ_ROT_H128, 0x51090093ULL, hsq16_c, hsq16_s);
+        sioq_hsq4_gemm_i8_ref_packed(gpu_ai8, gpu_asc, hsq16_c, hsq16_s, SIOQ_SCALE_HSQ4_ROW_U4_G16, pM, pN, pK, C_ref);
+        id<MTLBuffer> b_H16C = [dev newBufferWithBytes:hsq16_c length:(size_t)pN * (pK >> 1u) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_H16S = [dev newBufferWithBytes:hsq16_s length:sioq_hsq4_scales_bytes(pN, pK, SIOQ_SCALE_HSQ4_ROW_U4_G16) options:MTLResourceStorageModeShared];
+        {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_hsq16_p];
+            [enc setBuffer:b_A offset:0 atIndex:0];
+            [enc setBuffer:b_AS offset:0 atIndex:1];
+            [enc setBuffer:b_H16C offset:0 atIndex:2];
+            [enc setBuffer:b_H16S offset:0 atIndex:3];
+            [enc setBuffer:b_C offset:0 atIndex:4];
+            [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((pN + 63u) / 64u, (pM + 63u) / 64u, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        }
+        int hsq16_mism = 0;
+        for (size_t i = 0; i < (size_t)pM * pN; ++i)
+            if (memcmp(&gpu_c[i], &C_ref[i], sizeof(float)) != 0) hsq16_mism++;
+        printf("[PARITY] k_sioq_hsq4_g16_prefill: %d/%u (0-ULP=%s)\n",
+               hsq16_mism, pM * pN, (hsq16_mism == 0) ? "PASS" : "FAIL");
+        if (hsq16_mism != 0) return 7;
+
+        // 1g. Verify v0.9.3 CPT-I8 (2.0b) Prefill + Decode AND CPT-I8 + RM(1,3) (2.5b) Prefill (0-ULP)
+        int8_t *cpt_i8 = (int8_t *)malloc((size_t)pN * pK);
+        for (uint32_t n = 0u; n < pN; ++n) {
+            for (uint32_t b = 0u; b < nb_p; ++b) {
+                const uint32_t *wd = pop_w + ((size_t)n * nb_p + b) * 8u;
+                for (uint32_t ts = 0u; ts < 128u; ++ts) {
+                    uint32_t bp = 256u - ((ts + 1u) * 2u);
+                    uint32_t wi = bp >> 5u, bo = bp & 31u;
+                    uint32_t val = wd[wi] >> bo;
+                    if (bo + 16u > 32u) val |= wd[(wi + 1u) & 7u] << (32u - bo);
+                    cpt_i8[(size_t)n * pK + (b << 7u) + ts] = sioq_cpt_eval_i8((uint16_t)(val & 0xFFFFu));
+                }
+            }
+        }
+        sioq_hi8_gemm_i8_ref(gpu_ai8, gpu_asc, cpt_i8, pop_s, SIOQ_SCALE_HI_ROW_F16, pM, pN, pK, C_ref);
+        {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_cpt_p];
+            [enc setBuffer:b_A offset:0 atIndex:0];
+            [enc setBuffer:b_AS offset:0 atIndex:1];
+            [enc setBuffer:b_PW offset:0 atIndex:2];
+            [enc setBuffer:b_PS offset:0 atIndex:3];
+            [enc setBuffer:b_C offset:0 atIndex:4];
+            [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((pN + 63u) / 64u, (pM + 63u) / 64u, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        }
+        int cpt_p_mism = 0;
+        for (size_t i = 0; i < (size_t)pM * pN; ++i)
+            if (memcmp(&gpu_c[i], &C_ref[i], sizeof(float)) != 0) cpt_p_mism++;
+        {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_cpt_d];
+            [enc setBuffer:b_A offset:0 atIndex:0];
+            [enc setBuffer:b_AS offset:0 atIndex:1];
+            [enc setBuffer:b_PW offset:0 atIndex:2];
+            [enc setBuffer:b_PS offset:0 atIndex:3];
+            [enc setBuffer:b_Y1 offset:0 atIndex:4];
+            [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(pN, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        }
+        int cpt_d_mism = 0;
+        for (uint32_t n = 0u; n < pN; ++n)
+            if (memcmp(&gpu_y1[n], &C_ref[n], sizeof(float)) != 0) cpt_d_mism++;
+        printf("[PARITY] k_sioq_cpt_i8_prefill_2b: %d/%u, decode: %d/%u (0-ULP=%s)\n",
+               cpt_p_mism, pM * pN, cpt_d_mism, pN, (cpt_p_mism == 0 && cpt_d_mism == 0) ? "PASS" : "FAIL");
+        if (cpt_p_mism != 0 || cpt_d_mism != 0) return 8;
+
+        // 1h. Verify CPT-I8 + RM(1,3) fused 2.50 bpw (0-ULP)
+        uint8_t *rm_nib = (uint8_t *)malloc((size_t)pN * (pK >> 4u));
+        int8_t  *rm_del = (int8_t *)malloc((size_t)pN);
+        for (size_t i = 0; i < (size_t)pN * (pK >> 4u); ++i) rm_nib[i] = (uint8_t)(next_u64() & 0xFFu);
+        for (uint32_t n = 0u; n < pN; ++n) rm_del[n] = (int8_t)(3 + (n & 7u));
+        sioq_rm13_apply_plane_i8(rm_nib, rm_del, pN, pK, cpt_i8);
+        sioq_hi8_gemm_i8_ref(gpu_ai8, gpu_asc, cpt_i8, pop_s, SIOQ_SCALE_HI_ROW_F16, pM, pN, pK, C_ref);
+        id<MTLBuffer> b_RMN = [dev newBufferWithBytes:rm_nib length:(size_t)pN * (pK >> 4u) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_RMD = [dev newBufferWithBytes:rm_del length:(size_t)pN options:MTLResourceStorageModeShared];
+        {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_rm13_p];
+            [enc setBuffer:b_A offset:0 atIndex:0];
+            [enc setBuffer:b_AS offset:0 atIndex:1];
+            [enc setBuffer:b_PW offset:0 atIndex:2];
+            [enc setBuffer:b_PS offset:0 atIndex:3];
+            [enc setBuffer:b_C offset:0 atIndex:4];
+            [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+            [enc setBuffer:b_RMN offset:0 atIndex:6];
+            [enc setBuffer:b_RMD offset:0 atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake((pN + 63u) / 64u, (pM + 63u) / 64u, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        }
+        int rm13_mism = 0;
+        for (size_t i = 0; i < (size_t)pM * pN; ++i)
+            if (memcmp(&gpu_c[i], &C_ref[i], sizeof(float)) != 0) rm13_mism++;
+        printf("[PARITY] k_sioq_cpt_i8_rm13_prefill_2p5b: %d/%u (0-ULP=%s)\n",
+               rm13_mism, pM * pN, (rm13_mism == 0) ? "PASS" : "FAIL");
+        if (rm13_mism != 0) return 9;
+
+        // 1i. Verify PRQ-I8 (Speed 2.0b) Prefill + Decode (0-ULP)
+        uint16_t *prq_seeds = (uint16_t *)malloc((size_t)pN * (pK >> 3u) * sizeof(uint16_t));
+        uint16_t *prq_s = (uint16_t *)malloc((size_t)pN * sizeof(uint16_t));
+        sioq_prq_encode_i8(W, pN, pK, SIOQ_ROT_H128, 0x51090093ULL, 512u, prq_seeds, prq_s);
+        sioq_prq_gemm_i8_ref(gpu_ai8, gpu_asc, prq_seeds, prq_s, pM, pN, pK, C_ref);
+        id<MTLBuffer> b_PRQW = [dev newBufferWithBytes:prq_seeds length:(size_t)pN * (pK >> 3u) * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_PRQS = [dev newBufferWithBytes:prq_s length:(size_t)pN * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+        {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_prq_p];
+            [enc setBuffer:b_A offset:0 atIndex:0];
+            [enc setBuffer:b_AS offset:0 atIndex:1];
+            [enc setBuffer:b_PRQW offset:0 atIndex:2];
+            [enc setBuffer:b_PRQS offset:0 atIndex:3];
+            [enc setBuffer:b_C offset:0 atIndex:4];
+            [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((pN + 63u) / 64u, (pM + 63u) / 64u, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        }
+        int prq_p_mism = 0;
+        for (size_t i = 0; i < (size_t)pM * pN; ++i)
+            if (memcmp(&gpu_c[i], &C_ref[i], sizeof(float)) != 0) prq_p_mism++;
+        {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_prq_d];
+            [enc setBuffer:b_A offset:0 atIndex:0];
+            [enc setBuffer:b_AS offset:0 atIndex:1];
+            [enc setBuffer:b_PRQW offset:0 atIndex:2];
+            [enc setBuffer:b_PRQS offset:0 atIndex:3];
+            [enc setBuffer:b_Y1 offset:0 atIndex:4];
+            [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(pN, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        }
+        int prq_d_mism = 0;
+        for (uint32_t n = 0u; n < pN; ++n)
+            if (memcmp(&gpu_y1[n], &C_ref[n], sizeof(float)) != 0) prq_d_mism++;
+        printf("[PARITY] k_sioq_prq_i8_prefill_2b: %d/%u, decode: %d/%u (0-ULP=%s)\n",
+               prq_p_mism, pM * pN, prq_d_mism, pN, (prq_p_mism == 0 && prq_d_mism == 0) ? "PASS" : "FAIL");
+        if (prq_p_mism != 0 || prq_d_mism != 0) return 10;
+
         // ------------------------------------------------------------------
         // 2. Throughput Benchmark (M=512, N=4096, K=4096 prefill; M=1 decode)
         // ------------------------------------------------------------------
         const uint32_t bM = 512u, bN = 4096u, bK = 4096u;
         const double ops = 2.0 * (double)bM * (double)bN * (double)bK;
-        id<MTLBuffer> bb_A  = [dev newBufferWithLength:(size_t)bM * bK options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bb_AS = [dev newBufferWithLength:(size_t)bM * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bb_W8 = [dev newBufferWithLength:(size_t)bN * bK options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bb_S8 = [dev newBufferWithLength:(size_t)bN * sizeof(uint16_t) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bb_W4 = [dev newBufferWithLength:(size_t)bN * (bK >> 1u) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bb_S4 = [dev newBufferWithLength:sioq_hi4_scales_bytes(bN, bK, SIOQ_SCALE_HI4_ROW_U4) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bb_PW = [dev newBufferWithLength:(size_t)bN * (bK >> 7u) * 8u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bb_C  = [dev newBufferWithLength:(size_t)bM * bN * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bb_A    = [dev newBufferWithLength:(size_t)bM * bK options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bb_AS   = [dev newBufferWithLength:(size_t)bM * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bb_W8   = [dev newBufferWithLength:(size_t)bN * bK options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bb_S8   = [dev newBufferWithLength:(size_t)bN * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bb_W4   = [dev newBufferWithLength:(size_t)bN * (bK >> 1u) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bb_S4   = [dev newBufferWithLength:sioq_hi4_scales_bytes(bN, bK, SIOQ_SCALE_HI4_ROW_U4) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bb_PW   = [dev newBufferWithLength:(size_t)bN * (bK >> 7u) * 8u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bb_PRQ  = [dev newBufferWithLength:(size_t)bN * (bK >> 3u) * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bb_RMN  = [dev newBufferWithLength:(size_t)bN * (bK >> 4u) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bb_RMD  = [dev newBufferWithLength:(size_t)bN options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bb_C    = [dev newBufferWithLength:(size_t)bM * bN * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bb_Y1   = [dev newBufferWithLength:(size_t)bN * sizeof(float) options:MTLResourceStorageModeShared];
         SioqV09GemmArgs bga = {bM, bN, bK, 8u};
 
         const int warmup = 3, iters = 15;
-        id<MTLComputePipelineState> psos[3] = {pso_hi8, pso_hi4, pso_pop_p};
-        id<MTLBuffer> wb[3] = {bb_W8, bb_W4, bb_PW};
-        id<MTLBuffer> sb[3] = {bb_S8, bb_S4, bb_S8};
-        const char *names[3] = {"k_sioq_hi8_prefill_row", "k_sioq_hi4_prefill_row", "k_sioq_pop25_prefill"};
+        id<MTLComputePipelineState> psos[8] = {
+            pso_hi8, pso_hi4, pso_hsq8_p, pso_hsq16_p, pso_pop_p, pso_cpt_p, pso_rm13_p, pso_prq_p
+        };
+        id<MTLBuffer> wb[8] = {bb_W8, bb_W4, bb_W4, bb_W4, bb_PW, bb_PW, bb_PW, bb_PRQ};
+        id<MTLBuffer> sb[8] = {bb_S8, bb_S4, bb_S4, bb_S4, bb_S8, bb_S8, bb_S8, bb_S8};
+        const char *names[8] = {
+            "k_sioq_hi8_prefill_row",
+            "k_sioq_hi4_prefill_row",
+            "k_sioq_hsq4_unif_g8_prefill",
+            "k_sioq_hsq4_g16_prefill",
+            "k_sioq_pop25_prefill (TurboNAX)",
+            "k_sioq_cpt_i8_prefill_2b",
+            "k_sioq_cpt_i8_rm13_prefill_2p5b",
+            "k_sioq_prq_i8_prefill_2b"
+        };
 
-        for (int k = 0; k < 3; ++k) {
+        for (int k = 0; k < 8; ++k) {
             for (int w = 0; w < warmup; ++w) {
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -324,11 +547,13 @@ int main(int argc, char **argv) {
                 [enc setBuffer:sb[k] offset:0 atIndex:3];
                 [enc setBuffer:bb_C offset:0 atIndex:4];
                 [enc setBytes:&bga length:sizeof(bga) atIndex:5];
+                if (k == 6) {
+                    [enc setBuffer:bb_RMN offset:0 atIndex:6];
+                    [enc setBuffer:bb_RMD offset:0 atIndex:7];
+                }
                 [enc dispatchThreadgroups:MTLSizeMake(bN / 64u, bM / 64u, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                [enc endEncoding];
-                [cb commit];
-                [cb waitUntilCompleted];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
             }
             double best_s = 1e9;
             for (int it = 0; it < iters; ++it) {
@@ -341,21 +566,68 @@ int main(int argc, char **argv) {
                 [enc setBuffer:sb[k] offset:0 atIndex:3];
                 [enc setBuffer:bb_C offset:0 atIndex:4];
                 [enc setBytes:&bga length:sizeof(bga) atIndex:5];
+                if (k == 6) {
+                    [enc setBuffer:bb_RMN offset:0 atIndex:6];
+                    [enc setBuffer:bb_RMD offset:0 atIndex:7];
+                }
                 [enc dispatchThreadgroups:MTLSizeMake(bN / 64u, bM / 64u, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                [enc endEncoding];
-                [cb commit];
-                [cb waitUntilCompleted];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
                 double dt = [cb GPUEndTime] - [cb GPUStartTime];
                 if (dt > 0.0 && dt < best_s) best_s = dt;
             }
-            printf("[BENCH M=512 4096x4096] %-24s : %.3f ms (%.2f TOPS)\n",
+            printf("[BENCH M=512 4096x4096] %-32s : %.3f ms (%.2f TOPS)\n",
                    names[k], best_s * 1e3, (ops / best_s) / 1e12);
+        }
+
+        // M=1 Decode latency for HSQ4-Unif-G8, POP25, CPT-I8, PRQ-I8
+        id<MTLComputePipelineState> dpsos[4] = {pso_hsq8_d, pso_pop_d, pso_cpt_d, pso_prq_d};
+        id<MTLBuffer> dwb[4] = {bb_W4, bb_PW, bb_PW, bb_PRQ};
+        id<MTLBuffer> dsb[4] = {bb_S4, bb_S8, bb_S8, bb_S8};
+        const char *dnames[4] = {
+            "k_sioq_hsq4_unif_g8_decode",
+            "k_sioq_pop25_decode",
+            "k_sioq_cpt_i8_decode_2b",
+            "k_sioq_prq_i8_decode_2b"
+        };
+        for (int k = 0; k < 4; ++k) {
+            for (int w = 0; w < warmup; ++w) {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:dpsos[k]];
+                [enc setBuffer:bb_A offset:0 atIndex:0];
+                [enc setBuffer:bb_AS offset:0 atIndex:1];
+                [enc setBuffer:dwb[k] offset:0 atIndex:2];
+                [enc setBuffer:dsb[k] offset:0 atIndex:3];
+                [enc setBuffer:bb_Y1 offset:0 atIndex:4];
+                [enc setBytes:&bga length:sizeof(bga) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(bN, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            }
+            double best_s = 1e9;
+            for (int it = 0; it < iters; ++it) {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:dpsos[k]];
+                [enc setBuffer:bb_A offset:0 atIndex:0];
+                [enc setBuffer:bb_AS offset:0 atIndex:1];
+                [enc setBuffer:dwb[k] offset:0 atIndex:2];
+                [enc setBuffer:dsb[k] offset:0 atIndex:3];
+                [enc setBuffer:bb_Y1 offset:0 atIndex:4];
+                [enc setBytes:&bga length:sizeof(bga) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(bN, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                double dt = [cb GPUEndTime] - [cb GPUStartTime];
+                if (dt > 0.0 && dt < best_s) best_s = dt;
+            }
+            printf("[BENCH M=1   4096x4096] %-32s : %.1f us\n", dnames[k], best_s * 1e6);
         }
 
         free(X); free(signs); free(W); free(hi8_c); free(hi8_s);
         free(C_ref); free(hi4_c); free(hi4_s); free(pop_w); free(pop_s); free(pop_i8);
-        printf("=== ALL METAL 4.1 NAX v0.9 KERNELS VERIFIED (0-ULP) ===\n");
+        free(hsq8_c); free(hsq8_s); free(hsq16_c); free(hsq16_s);
+        free(cpt_i8); free(rm_nib); free(rm_del); free(prq_seeds); free(prq_s);
+        printf("=== ALL METAL 4.1 NAX v0.9.3 KERNELS VERIFIED (0-ULP) ===\n");
         return 0;
     }
 }

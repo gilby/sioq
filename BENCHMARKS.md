@@ -1,9 +1,9 @@
-# SiOQ v0.9.0 Cross-Silicon Verification & Benchmark Receipts
+# SiOQ v0.9.3 Cross-Silicon Verification & Benchmark Receipts
 
 All measurements below were collected directly on production hardware tiers across **Apple Silicon** (`Apple M5 Ultra 512 GiB` / `256 GiB` Metal 4.1 NAX, `Apple M5 Max` Metal 4.1 NAX, `Apple M5 Pro 64 GiB` Metal 4.1 NAX, `Apple M3 Ultra 512 GiB` Metal 3.2 SIMD), **NVIDIA Blackwell Edge** (`NVIDIA DGX Spark GB10 128 GiB`, CUDA `sm_121a`), **NVIDIA Volta** (`Tesla V100-PCIE-32GB`, `sm_70`), and **AMD RDNA 3.5** (`AMD Strix Halo 128 GiB`, ROCm/HIP `gfx1151` & Vulkan 1.3).
 
 - **Build flags:** `-O3 -std=c11 -Wall -Wextra -Werror` (`0` compiler warnings, `0` linker warnings)
-- **Sanitizers & CI:** All 7 C11 unit test binaries (including `test_v09_unified` + `vulkan/sioq_vulkan.c`) pass `-fsanitize=address,undefined` with `0` errors and `0` leaks; `test_spec_sync.py`, `test_planner_and_convert.py` (including Gate A5 8-ABI repack parity & 6-target static-graph export), all 3 shared Zig modules (`sioq_loader.zig`, `siokv_cache.zig`, `sam_lookup.zig`), and `privacy_check.py` pass with `0` errors.
+- **Sanitizers & CI:** All 10 C11 unit test binaries (including `test_v09_unified`, `test_v092_dynamoe`, `test_v093_codecs`, and `vulkan/sioq_vulkan.c`) pass `-fsanitize=address,undefined` with `0` errors and `0` leaks; `test_spec_sync.py`, `test_planner_and_convert.py` (including Gate A5 8-ABI repack parity, 6-target static-graph export, and v0.9.3 `speed`/`quality`/`both` RCO planner + codecs), `sioq_pack_companion.py --self-test`, all 3 shared Zig modules (`sioq_loader.zig`, `siokv_cache.zig`, `sam_lookup.zig`), and `privacy_check.py` pass with `0` errors.
 - **Measurement Protocol:** Strict alternating `A-B-B-A` benchmarking with `0`-byte greedy speculative parity (`plain == drafted`, `c=1 == c=N`, `resumed == fresh`), thermal-throttle verification (`0%` capping), and local NVMe serving (`0` network storage reads). Fleet-wide `T=1.0` sweeps use 3 seeds (`101, 202, 303`) with each model card's recommended sampling parameters (`max_tokens=256`); quality accuracy uses TensorFold's `228`-item `quality_suite.py` (`digest=cb6d38c977a7`, `T=0`, breakdown `gsm8k/100`, `mmlu/100`, `instructions/20`, `long_context/8`).
 
 ---
@@ -120,7 +120,22 @@ All 5 standardized `v0.9.0` direct-`INT8` kernels (`k_sioq_act_rot_hwide_i8_tok`
 | **AMD Strix Halo** (ROCm/HIP `gfx1151` `iu8` WMMA) | `max_i8_diff=0` | `0/8192` (`0-ULP`) · **`13.61 TOPS`** (`1.262 ms`) | `0/8192` (`0-ULP`) · **`10.71 TOPS`** (`1.604 ms`, `78.7%` of HI8!) | `0/8192` (`0-ULP`) · **`3.98 TOPS`** (`4.318 ms`) | `0/128` (`0-ULP`) |
 | **Vulkan 1.3 Cooperative Matrix** (`vulkan/*.comp`) | `spirv-val` PASS | `scalar` + `VK_KHR_cooperative_matrix` PASS | `scalar` + `VK_KHR_cooperative_matrix` PASS | `spirv-val` PASS | `sioq_vulkan.c` ASan/UBSan PASS |
 
-- **Gate A5 Cross-ABI Parity Audit (PASSED):** Canonical `-canonical-i8` (`HI8` + `HI4_ROW_U4` + `ROT_HWIDE` + `BF16`) and `-canonical-mxfp` (`FP6_E2M3` + `MXFP4` + `FP8_E4M3` with `0x80` bytes) repacked cleanly via `sioq_repack.py` across all 8 runtime ABIs (`nax`, `sm12x`, `gfx115x`, `xe2`, `sm90`, `cdna3`, `cdna4`, `rdna4`) with **bit-identical `weights_sha256`**, **`0-ULP` float32 dequant parity**, `Class A` static `act_mode` invariance, lossless `CDNA 3` `0x80 → 0x00` `E4M3FNUZ` scrub + exact `×2` scale re-bias, and fail-closed `sioq_export.py` static-graph export across all 6 NPU/ASIC targets (`ane-coreml`, `xdna2-aie`, `intel-npu-ov`, `hexagon-qnn`, `tpu-pallas`, `trainium2-neuron`; strictly rejecting `POP25`).
+- **Gate A5 Cross-ABI Parity Audit (PASSED):** Canonical `-canonical-i8` (`HI8` + `HI4_ROW_U4` + `ROT_HWIDE` + `BF16`) and `-canonical-mxfp` (`FP6_E2M3` + `MXFP4` + `FP8_E4M3` with `0x80` bytes) repacked cleanly via `sioq_repack.py` across all 8 runtime ABIs (`nax`, `sm12x`, `gfx115x`, `xe2`, `sm90`, `cdna3`, `cdna4`, `rdna4`) with **bit-identical `weights_sha256`**, **`0-ULP` float32 dequant parity**, `Class A` static `act_mode` invariance, lossless `CDNA 3` `0x80 → 0x00` `E4M3FNUZ` scrub + exact `×2` scale re-bias, and fail-closed `sioq_export.py` static-graph export across all 6 NPU/ASIC targets (`ane-coreml`, `xdna2-aie`, `intel-npu-ov`, `hexagon-qnn`, `tpu-pallas`, `trainium2-neuron`; strictly rejecting `POP25`, `CPT_I8`, and `CPT_FP8`).
+
+### 5.6 SiOQ v0.9.3 `Speed` / `Quality` / `Both` Metal 4.1 NAX Receipts (`Apple M5 Max`, `MTLMathModeSafe`, `0-ULP`)
+
+All 8 prefill (`M=512, N=4096, K=4096`) and 4 decode (`M=1, N=4096, K=4096`, cached) Metal 4.1 NAX kernels in `metal/sioq_hi_kernels.metal` — including **TurboNAX** `k_sioq_pop25_prefill` (`32×32×128` direct `a_dev` + double-buffered `tg_w[2]` + branchless `uint64_t` 4-weight window) and the new `v0.9.3` `HSQ4`, `CPT-I8`, `CPT-I8+RM(1,3)`, and `PRQ-I8` kernels — were verified live via `build/sioq_v09_nax_bench` on Apple M5 Max with **100% bit-exact `0-ULP` parity** (`0/8192` prefill mismatches, `0/128` decode mismatches):
+
+| Kernel (`metal/sioq_hi_kernels.metal`) | Mode / Bit Width | Prefill Parity (`0-ULP`) | Prefill `M=512 4096²` (`ms` / `TOPS`) | Decode Parity (`0-ULP`) | Decode `M=1 4096²` (cached) | Optimization Role (`--optimize`) |
+|---|---|---:|---:|---:|---:|---|
+| `k_sioq_hi8_prefill_row` | `HI8` (`8.0 bpw`) | `0/8192` | `0.189 ms` · **`91.00 TOPS`** | — | — | `8-bit` Speed / Quality / Both |
+| `k_sioq_hsq4_unif_g8_prefill` / `_decode` | `HSQ4-Unif-G8` (`4.25 bpw`, `0`-LUT) | `0/8192` | `0.212 ms` · **`81.20 TOPS`** | `0/128` | **`19.0 µs`** | **`4-bit` Speed & Both** *(beats `HI4` `79.54 TOPS`)* |
+| `k_sioq_hi4_prefill_row` | `HI4_ROW_U4` (`4.25 bpw`) | `0/8192` | `0.216 ms` · `79.54 TOPS` | — | — | `4-bit` v0.9.0 baseline |
+| `k_sioq_pop25_prefill` / `_decode` **(TurboNAX)** | `POP25` (`2.0 bpw` / `2.5 bpw`) | `0/8192` | `0.231 ms` · **`74.43 TOPS`** *(**`3.19×`** vs v0.9.2)* | `0/128` | `70.1 µs` | **`2.5–3.0-bit` Speed** |
+| `k_sioq_prq_i8_prefill_2b` / `_decode_2b` | `PRQ-I8` (`2.0 bpw`, antipodal 16-bit seed) | `0/8192` | `0.221 ms` · **`77.77 TOPS`** | `0/128` | **`30.6 µs`** *(**`2.6×`** vs `CPT-I8`)* | **`1.5–2.0-bit` Speed** |
+| `k_sioq_cpt_i8_prefill_2b` / `_decode_2b` | `CPT-I8` (`2.0 bpw`, 64B zero-mean LUT) | `0/8192` | `0.253 ms` · **`67.85 TOPS`** | `0/128` | `79.9 µs` | **`1.5–3.0-bit` Quality & Both** *(+ `CurveTQ` `ROT_NONE`)* |
+| `k_sioq_hsq4_g16_prefill` | `HSQ4-Gauss-G16-U4` (`4.25 bpw`) | `0/8192` | `0.305 ms` · **`56.37 TOPS`** | — | — | **`4-bit` Quality** |
+| `k_sioq_cpt_i8_rm13_prefill_2p5b` | `CPT-I8 + RM(1,3)` (`2.5 bpw` plane) | `0/8192` | `0.340 ms` · **`50.55 TOPS`** | — | — | **`2.5-bit` Quality** *(runtime `+0.5b` companion plane)* |
 
 ### 5.4 NVIDIA Volta (`Tesla V100-PCIE-32GB`, `sm_70`, `900 GB/s` HBM2, `200 W` Cap, Non-P2P PCIe)
 All 6 `sm_70` packs are pure **`SIOQ0001` v0.8.0** (`SIOQ_ABI_NV_SM70 = 6`, `4 KiB`-aligned, `0` `.safetensors` files), after 3 optimization rounds (`V1–V3`):

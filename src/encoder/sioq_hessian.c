@@ -379,7 +379,7 @@ sioq_status_t sioq_hessian_quantize_matrix(const float *W,
     if (!hessian_rate_valid(tcfg->rate_q4) || (tcfg->state_bits != 12u && tcfg->state_bits != 16u)) {
         return SIOQ_ERR_INVALID_ARG;
     }
-    if (tcfg->codebook != SIOQ_CB_POP25) {
+    if (!sioq_codebook_is_trellis((uint32_t)tcfg->codebook)) {
         return SIOQ_ERR_UNSUPPORTED;
     }
     if (tcfg->open_chain && !out_open_seeds) {
@@ -720,4 +720,474 @@ sioq_status_t sioq_hessian_quantize_matrix(const float *W,
     free(h_tile);
     free(w_tile);
     return st;
+}
+
+/* =========================================================================
+ * SIOQ v0.9.3: Tier 0 Zero-Wire-Change Encoders
+ *   1. sioq_qronos_quantize      (Cross-Gram past-error correction + Schur GPTQ)
+ *   2. sioq_nvfp4_osfp4_encode   (OSFP4 smoothing + damped SoScale + Four-Over-Six)
+ *   3. sioq_sinq_normalize       (12-iter calibration-free Sinkhorn-Knopp)
+ *   4. sioq_gha_optimize         (Greedy block-balancing signed permutation)
+ * ========================================================================= */
+
+static int invert_spd_cholesky(const double *H_in, uint32_t n, double *Hinv_out) {
+    double *L = (double *)calloc((size_t)n * n, sizeof(double));
+    if (!L) return -1;
+    for (uint32_t i = 0u; i < n; ++i) {
+        for (uint32_t j = 0u; j <= i; ++j) {
+            double s = H_in[(size_t)i * n + j];
+            for (uint32_t k = 0u; k < j; ++k) s -= L[(size_t)i * n + k] * L[(size_t)j * n + k];
+            if (i == j) {
+                if (!(s > 1e-18)) { free(L); return -1; }
+                L[(size_t)i * n + i] = sqrt(s);
+            } else {
+                L[(size_t)i * n + j] = s / L[(size_t)j * n + j];
+            }
+        }
+    }
+    /* Compute L^{-1} */
+    double *Linv = (double *)calloc((size_t)n * n, sizeof(double));
+    if (!Linv) { free(L); return -1; }
+    for (uint32_t i = 0u; i < n; ++i) {
+        Linv[(size_t)i * n + i] = 1.0 / L[(size_t)i * n + i];
+        for (uint32_t j = 0u; j < i; ++j) {
+            double s = 0.0;
+            for (uint32_t k = j; k < i; ++k) s -= L[(size_t)i * n + k] * Linv[(size_t)k * n + j];
+            Linv[(size_t)i * n + j] = s / L[(size_t)i * n + i];
+        }
+    }
+    /* H^{-1} = L^{-T} L^{-1} */
+    memset(Hinv_out, 0, (size_t)n * n * sizeof(double));
+    for (uint32_t k = 0u; k < n; ++k) {
+        const double *lk = Linv + (size_t)k * n;
+        for (uint32_t i = 0u; i <= k; ++i) {
+            const double lki = lk[i];
+            double *hi = Hinv_out + (size_t)i * n;
+            for (uint32_t j = i; j <= k; ++j) {
+                hi[j] += lki * lk[j];
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+        for (uint32_t j = i + 1u; j < n; ++j) {
+            Hinv_out[(size_t)j * n + i] = Hinv_out[(size_t)i * n + j];
+        }
+    }
+    free(L);
+    free(Linv);
+    return 0;
+}
+
+sioq_status_t sioq_qronos_quantize(const float *W,
+                                   const float *X_ref,
+                                   const float *X_tilde,
+                                   uint32_t rows, uint32_t cols, uint32_t batch,
+                                   uint32_t bits, uint32_t group_size,
+                                   float damp_ratio,
+                                   float *out_W_hat) {
+    if (!W || !X_ref || !X_tilde || !out_W_hat ||
+        rows == 0u || cols == 0u || batch == 0u ||
+        bits < 2u || bits > 8u || group_size == 0u || (cols % group_size) != 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    const int qmax = (1 << (bits - 1u)) - 1;
+    const uint32_t ng = cols / group_size;
+    const double damp = (damp_ratio > 0.0f) ? (double)damp_ratio : 0.01;
+
+    double *H = (double *)calloc((size_t)cols * cols, sizeof(double));
+    double *G = (double *)calloc((size_t)cols * cols, sizeof(double));
+    double *Hinv = (double *)malloc((size_t)cols * cols * sizeof(double));
+    double *M = (double *)malloc((size_t)cols * cols * sizeof(double));
+    double *P = (double *)calloc((size_t)cols * cols, sizeof(double));
+    float  *W_work = (float *)malloc((size_t)rows * cols * sizeof(float));
+    float  *scales = (float *)malloc((size_t)rows * ng * sizeof(float));
+    double *u_vec = (double *)malloc((size_t)cols * sizeof(double));
+    if (!H || !G || !Hinv || !M || !P || !W_work || !scales || !u_vec) {
+        free(H); free(G); free(Hinv); free(M); free(P); free(W_work); free(scales); free(u_vec);
+        return SIOQ_ERR_OOM;
+    }
+
+    /* H = (1/B) X_tilde^T X_tilde, G = (1/B) X_tilde^T X_ref */
+    const double inv_b = 1.0 / (double)batch;
+    for (uint32_t b = 0u; b < batch; ++b) {
+        const float *xt = X_tilde + (size_t)b * cols;
+        const float *xr = X_ref   + (size_t)b * cols;
+        for (uint32_t i = 0u; i < cols; ++i) {
+            const double xti = (double)xt[i] * inv_b;
+            double *hi = H + (size_t)i * cols;
+            double *gi = G + (size_t)i * cols;
+            for (uint32_t j = i; j < cols; ++j) hi[j] += xti * (double)xt[j];
+            for (uint32_t j = 0u; j < cols; ++j) gi[j] += xti * (double)xr[j];
+        }
+    }
+    for (uint32_t i = 0u; i < cols; ++i) {
+        for (uint32_t j = i + 1u; j < cols; ++j) {
+            H[(size_t)j * cols + i] = H[(size_t)i * cols + j];
+        }
+    }
+    double tr = 0.0;
+    for (uint32_t i = 0u; i < cols; ++i) tr += H[(size_t)i * cols + i];
+    const double d_add = (tr / (double)cols) * damp + 1e-8;
+    for (uint32_t i = 0u; i < cols; ++i) {
+        H[(size_t)i * cols + i] += d_add;
+        G[(size_t)i * cols + i] += d_add;
+    }
+
+    if (invert_spd_cholesky(H, cols, Hinv) != 0) {
+        /* Retry with heavier damping for ill-conditioned calibration batches */
+        for (uint32_t i = 0u; i < cols; ++i) {
+            H[(size_t)i * cols + i] += d_add * 10.0;
+            G[(size_t)i * cols + i] += d_add * 10.0;
+        }
+        if (invert_spd_cholesky(H, cols, Hinv) != 0) {
+            free(H); free(G); free(Hinv); free(M); free(P); free(W_work); free(scales); free(u_vec);
+            return SIOQ_ERR_INVALID_ARG;
+        }
+    }
+
+    /* Step 0 (Qronos): W_star = W * G^T * H_tilde^{-1} */
+    for (uint32_t i = 0u; i < cols; ++i) {
+        double *pi = P + (size_t)i * cols;
+        for (uint32_t k = 0u; k < cols; ++k) {
+            const double g_ki = G[(size_t)k * cols + i];
+            const double *hk = Hinv + (size_t)k * cols;
+            for (uint32_t j = 0u; j < cols; ++j) pi[j] += g_ki * hk[j];
+        }
+    }
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const float *wr = W + (size_t)r * cols;
+        float *ww = W_work + (size_t)r * cols;
+        for (uint32_t j = 0u; j < cols; ++j) {
+            double acc = 0.0;
+            for (uint32_t i = 0u; i < cols; ++i) acc += (double)wr[i] * P[(size_t)i * cols + j];
+            ww[j] = (float)acc;
+        }
+    }
+
+    /* Step 1: Schur-complement GPTQ column-by-column rounding with dynamic group-entry scale refit */
+    memcpy(M, Hinv, (size_t)cols * cols * sizeof(double));
+    for (uint32_t j = 0u; j < cols; ++j) {
+        if ((j % group_size) == 0u) {
+            const uint32_t g = j / group_size;
+            for (uint32_t r = 0u; r < rows; ++r) {
+                const float *wr = W_work + (size_t)r * cols + j;
+                float amax = 1e-12f;
+                for (uint32_t i = 0u; i < group_size; ++i) {
+                    const float a = fabsf(wr[i]);
+                    if (a > amax) amax = a;
+                }
+                float best_s = amax / (float)qmax;
+                float best_e = 1e30f;
+                for (int t = 0; t <= 8; ++t) {
+                    const float s = (amax * (0.76f + 0.03f * (float)t)) / (float)qmax;
+                    const float inv_s = 1.0f / (s + 1e-20f);
+                    float e = 0.0f;
+                    for (uint32_t i = 0u; i < group_size; ++i) {
+                        const float q = rintf(fmaxf(-(float)qmax, fminf((float)qmax, wr[i] * inv_s)));
+                        const float d = wr[i] - q * s;
+                        e += d * d;
+                    }
+                    if (e < best_e) { best_e = e; best_s = s; }
+                }
+                scales[(size_t)r * ng + g] = best_s;
+            }
+        }
+        double mjj = M[(size_t)j * cols + j];
+        if (mjj < 1e-12) mjj = 1e-12;
+        const double inv_mjj = 1.0 / mjj;
+        for (uint32_t k = j + 1u; k < cols; ++k) u_vec[k] = M[(size_t)j * cols + k] * inv_mjj;
+
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const float s = scales[(size_t)r * ng + (j / group_size)];
+            const float wval = W_work[(size_t)r * cols + j];
+            const float q = rintf(fmaxf(-(float)qmax, fminf((float)qmax, wval / (s + 1e-20f))));
+            const float qval = q * s;
+            out_W_hat[(size_t)r * cols + j] = qval;
+            const double err = (double)wval - (double)qval;
+            float *ww = W_work + (size_t)r * cols;
+            for (uint32_t k = j + 1u; k < cols; ++k) {
+                ww[k] -= (float)(err * u_vec[k]);
+            }
+        }
+        for (uint32_t k = j + 1u; k < cols; ++k) {
+            const double uk = u_vec[k];
+            double *mk = M + (size_t)k * cols;
+            const double *mj = M + (size_t)j * cols;
+            for (uint32_t l = k; l < cols; ++l) {
+                const double v = mk[l] - uk * mj[l];
+                mk[l] = v;
+                M[(size_t)l * cols + k] = v;
+            }
+        }
+    }
+
+    free(H); free(G); free(Hinv); free(M); free(P); free(W_work); free(scales); free(u_vec);
+    return SIOQ_OK;
+}
+
+static inline uint8_t nvfp4_f32_to_e2m1(float x) {
+    const uint8_t sgn = (x < 0.0f) ? 8u : 0u;
+    const float ax = fabsf(x);
+    uint8_t c;
+    if      (ax < 0.25f) c = 0u;
+    else if (ax < 0.75f) c = 1u;
+    else if (ax < 1.25f) c = 2u;
+    else if (ax < 1.75f) c = 3u;
+    else if (ax < 2.50f) c = 4u;
+    else if (ax < 3.50f) c = 5u;
+    else if (ax < 5.00f) c = 6u;
+    else                 c = 7u;
+    return (c == 0u) ? 0u : (uint8_t)(sgn | c);
+}
+
+static inline float nvfp4_e2m1_to_f32(uint8_t c) {
+    static const float k_pos[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
+    const float v = k_pos[c & 7u];
+    return (c & 8u) ? -v : v;
+}
+
+sioq_status_t sioq_nvfp4_osfp4_encode(const float *W,
+                                      const float *h_diag,
+                                      uint32_t rows, uint32_t cols,
+                                      bool use_osfp4_smooth,
+                                      uint8_t *out_codes,
+                                      uint8_t *out_scales_e4m3,
+                                      float *out_tensor_scale,
+                                      float *out_col_smooth) {
+    if (!W || !out_codes || !out_scales_e4m3 || !out_tensor_scale ||
+        rows == 0u || cols == 0u || (cols & 15u) != 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+
+    float *W_work = (float *)malloc((size_t)rows * cols * sizeof(float));
+    float *smooth = (float *)malloc((size_t)cols * sizeof(float));
+    float *h_work = h_diag ? (float *)malloc((size_t)cols * sizeof(float)) : NULL;
+    if (!W_work || !smooth || (h_diag && !h_work)) {
+        free(W_work); free(smooth); free(h_work);
+        return SIOQ_ERR_OOM;
+    }
+
+    for (uint32_t c = 0u; c < cols; ++c) smooth[c] = 1.0f;
+    if (use_osfp4_smooth && h_diag) {
+        for (uint32_t c = 0u; c < cols; ++c) {
+            float wmax = 1e-8f;
+            for (uint32_t r = 0u; r < rows; ++r) {
+                const float a = fabsf(W[(size_t)r * cols + c]);
+                if (a > wmax) wmax = a;
+            }
+            const float xrms = sqrtf(fmaxf(h_diag[c], 1e-10f));
+            float s = powf(xrms / (wmax + 1e-6f), 0.35f);
+            if (s < 0.25f) s = 0.25f;
+            if (s > 4.0f)  s = 4.0f;
+            smooth[c] = s;
+        }
+    }
+    if (out_col_smooth) memcpy(out_col_smooth, smooth, (size_t)cols * sizeof(float));
+
+    float amax_t = 0.0f;
+    for (uint32_t r = 0u; r < rows; ++r) {
+        for (uint32_t c = 0u; c < cols; ++c) {
+            const float v = W[(size_t)r * cols + c] * smooth[c];
+            W_work[(size_t)r * cols + c] = v;
+            const float a = fabsf(v);
+            if (isfinite(a) && a > amax_t) amax_t = a;
+        }
+    }
+
+    if (h_work) {
+        double h_mean = 0.0;
+        for (uint32_t c = 0u; c < cols; ++c) {
+            h_work[c] = fmaxf(h_diag[c], 1e-12f) / (smooth[c] * smooth[c]);
+            h_mean += (double)h_work[c];
+        }
+        h_mean /= (double)cols;
+        /* Shrinkage damping prevents a single massive outlier from starving 15 neighbors */
+        for (uint32_t c = 0u; c < cols; ++c) {
+            h_work[c] = 0.70f * h_work[c] + 0.30f * (float)h_mean;
+        }
+    }
+
+    float g_scale = (amax_t > 0.0f) ? (amax_t / (6.0f * 256.0f)) : 1.0f;
+    if (g_scale < 1e-12f) g_scale = 1.0f;
+    *out_tensor_scale = g_scale;
+
+    const uint32_t n_blk = cols >> 4u;
+    for (uint32_t r = 0u; r < rows; ++r) {
+        for (uint32_t b = 0u; b < n_blk; ++b) {
+            const float *w16 = W_work + (size_t)r * cols + (size_t)b * 16u;
+            const float *h16 = h_work ? (h_work + (size_t)b * 16u) : NULL;
+            float bmax = 0.0f;
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                const float a = fabsf(w16[i]);
+                if (isfinite(a) && a > bmax) bmax = a;
+            }
+            if (bmax <= 0.0f) {
+                out_scales_e4m3[(size_t)r * n_blk + b] = 0u;
+                memset(out_codes + (size_t)r * (cols >> 1u) + (size_t)b * 8u, 0, 8u);
+                continue;
+            }
+            const uint8_t c6 = sioq_f32_to_e4m3((bmax / 6.0f) / g_scale) & 0x7Fu;
+            const uint8_t c4 = sioq_f32_to_e4m3((bmax / 4.0f) / g_scale) & 0x7Fu;
+            int lo = (int)c6 - (h16 ? 6 : 0);
+            int hi = ((int)c4 > (int)c6 ? (int)c4 : (int)c6) + (h16 ? 4 : 0);
+            if (lo < 1) lo = 1;
+            if (hi > 126) hi = 126;
+
+            uint8_t best_sc = c6;
+            double best_err = 1e300;
+            uint8_t best_nib[16];
+            memset(best_nib, 0, sizeof(best_nib));
+
+            for (int cand = lo; cand <= hi; ++cand) {
+                /* If no Hessian, evaluate Four-Over-Six {c6, c4} directly */
+                if (!h16 && cand != (int)c6 && cand != (int)c4) continue;
+                const float s_eff = sioq_e4m3_to_f32((uint8_t)cand) * g_scale;
+                if (s_eff <= 1e-20f) continue;
+                const float inv_s = 1.0f / s_eff;
+                double err = 0.0;
+                uint8_t nib[16];
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    const uint8_t code = nvfp4_f32_to_e2m1(w16[i] * inv_s);
+                    const float rec = nvfp4_e2m1_to_f32(code) * s_eff;
+                    const double d = (double)w16[i] - (double)rec;
+                    err += (h16 ? (double)h16[i] : 1.0) * d * d;
+                    nib[i] = code;
+                }
+                if (err < best_err) {
+                    best_err = err;
+                    best_sc = (uint8_t)cand;
+                    memcpy(best_nib, nib, sizeof(best_nib));
+                }
+            }
+            out_scales_e4m3[(size_t)r * n_blk + b] = best_sc;
+            uint8_t *cdst = out_codes + (size_t)r * (cols >> 1u) + (size_t)b * 8u;
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                cdst[i] = (uint8_t)((best_nib[2u * i] & 0x0Fu) | ((best_nib[2u * i + 1u] & 0x0Fu) << 4u));
+            }
+        }
+    }
+
+    free(W_work); free(smooth); free(h_work);
+    return SIOQ_OK;
+}
+
+sioq_status_t sioq_sinq_normalize(const float *W,
+                                  uint32_t rows, uint32_t cols,
+                                  uint32_t iters,
+                                  float *out_W_norm,
+                                  float *out_row_scales,
+                                  float *out_col_scales) {
+    if (!W || !out_W_norm || !out_row_scales || !out_col_scales || rows == 0u || cols == 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    const uint32_t n_it = (iters == 0u) ? 12u : iters;
+    memcpy(out_W_norm, W, (size_t)rows * cols * sizeof(float));
+    for (uint32_t r = 0u; r < rows; ++r) out_row_scales[r] = 1.0f;
+    for (uint32_t c = 0u; c < cols; ++c) out_col_scales[c] = 1.0f;
+
+    for (uint32_t it = 0u; it < n_it; ++it) {
+        for (uint32_t c = 0u; c < cols; ++c) {
+            double ss = 0.0;
+            for (uint32_t r = 0u; r < rows; ++r) {
+                const double v = (double)out_W_norm[(size_t)r * cols + c];
+                ss += v * v;
+            }
+            const float std = (float)sqrt(ss / (double)rows + 1e-12);
+            out_col_scales[c] *= std;
+            const float inv = 1.0f / std;
+            for (uint32_t r = 0u; r < rows; ++r) out_W_norm[(size_t)r * cols + c] *= inv;
+        }
+        for (uint32_t r = 0u; r < rows; ++r) {
+            double ss = 0.0;
+            float *wrow = out_W_norm + (size_t)r * cols;
+            for (uint32_t c = 0u; c < cols; ++c) ss += (double)wrow[c] * (double)wrow[c];
+            const float std = (float)sqrt(ss / (double)cols + 1e-12);
+            out_row_scales[r] *= std;
+            const float inv = 1.0f / std;
+            for (uint32_t c = 0u; c < cols; ++c) wrow[c] *= inv;
+        }
+    }
+    return SIOQ_OK;
+}
+
+typedef struct {
+    uint32_t col;
+    double   energy;
+} gha_col_t;
+
+static int cmp_gha_col_desc(const void *a, const void *b) {
+    const gha_col_t *ea = (const gha_col_t *)a;
+    const gha_col_t *eb = (const gha_col_t *)b;
+    if (eb->energy > ea->energy) return 1;
+    if (eb->energy < ea->energy) return -1;
+    return (ea->col < eb->col) ? -1 : 1;
+}
+
+sioq_status_t sioq_gha_optimize(const float *W,
+                                uint32_t rows, uint32_t cols,
+                                uint32_t block_size,
+                                uint32_t *out_perm,
+                                float *out_signs) {
+    if (!W || !out_perm || !out_signs || rows == 0u || cols == 0u ||
+        block_size == 0u || (cols % block_size) != 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    const uint32_t n_blk = cols / block_size;
+    gha_col_t *col_e = (gha_col_t *)malloc((size_t)cols * sizeof(gha_col_t));
+    double *blk_e = (double *)calloc((size_t)n_blk, sizeof(double));
+    uint32_t *blk_cnt = (uint32_t *)calloc((size_t)n_blk, sizeof(uint32_t));
+    if (!col_e || !blk_e || !blk_cnt) {
+        free(col_e); free(blk_e); free(blk_cnt);
+        return SIOQ_ERR_OOM;
+    }
+
+    /* Compute per-column L2 energy & sort descending */
+    for (uint32_t c = 0u; c < cols; ++c) {
+        double ss = 0.0;
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const double v = (double)W[(size_t)r * cols + c];
+            ss += v * v;
+        }
+        col_e[c].col = c;
+        col_e[c].energy = ss;
+    }
+    qsort(col_e, (size_t)cols, sizeof(gha_col_t), cmp_gha_col_desc);
+
+    /* Greedy Longest-Processing-Time (LPT) assignment across blocks so outlier columns
+     * spread uniformly across Hadamard blocks rather than colliding in one block! */
+    for (uint32_t i = 0u; i < cols; ++i) {
+        uint32_t best_b = 0u;
+        double min_e = 1e300;
+        for (uint32_t b = 0u; b < n_blk; ++b) {
+            if (blk_cnt[b] < block_size && blk_e[b] < min_e) {
+                min_e = blk_e[b];
+                best_b = b;
+            }
+        }
+        const uint32_t dst_pos = best_b * block_size + blk_cnt[best_b];
+        out_perm[dst_pos] = col_e[i].col;
+        blk_cnt[best_b]++;
+        blk_e[best_b] += col_e[i].energy;
+    }
+
+    /* Greedy sign balancing within each block to minimize DC / low-frequency Hadamard spikes */
+    for (uint32_t b = 0u; b < n_blk; ++b) {
+        double running = 0.0;
+        for (uint32_t j = 0u; j < block_size; ++j) {
+            const uint32_t pos = b * block_size + j;
+            const uint32_t col = out_perm[pos];
+            double col_sum = 0.0;
+            for (uint32_t r = 0u; r < rows; ++r) col_sum += (double)W[(size_t)r * cols + col];
+            if ((running >= 0.0 && col_sum >= 0.0) || (running < 0.0 && col_sum < 0.0)) {
+                out_signs[pos] = -1.0f;
+                running -= col_sum;
+            } else {
+                out_signs[pos] = 1.0f;
+                running += col_sum;
+            }
+        }
+    }
+
+    free(col_e); free(blk_e); free(blk_cnt);
+    return SIOQ_OK;
 }

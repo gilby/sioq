@@ -1561,6 +1561,242 @@ def sage_allocate_tiers(
 
 
 # =============================================================================
+# 7c. v0.9.3 RCO Global Constrained Lagrangian Bit Allocator + Speed/Quality/Both
+# =============================================================================
+
+# Empirically measured v0.9.3 (tier_name, effective_bpw, snr_db) ladders per optimization goal
+RCO_LADDERS: Dict[str, Tuple[Tuple[str, float, float], ...]] = {
+    "both": (
+        ("CPT_I8_150",     1.501,  9.35),
+        ("CURVETQ_200",    2.001, 14.66),
+        ("CURVETQ_250",    2.501, 17.50),
+        ("CURVETQ_300",    3.001, 19.65),
+        ("HSQ4_UNIF_G8",   4.254, 22.20),
+        ("HI6_ROW",        6.004, 31.83),
+        ("HI8_ROW",        8.004, 44.03),
+        ("L0_BF16_TOP3",  11.800, 96.00),
+    ),
+    "speed": (
+        ("PRQ_I8",         2.004, 11.40),
+        ("POP25_250",      2.501, 14.56),
+        ("POP25_300",      3.001, 17.29),
+        ("HSQ4_UNIF_G8",   4.254, 22.20),
+        ("HI6_ROW",        6.004, 31.83),
+        ("HI8_ROW",        8.004, 44.03),
+        ("BF16",          16.000, 96.00),
+    ),
+    "quality": (
+        ("CPT_I8_150",     1.501,  9.35),
+        ("CURVETQ_200",    2.001, 14.66),
+        ("CURVETQ_250",    2.501, 17.50),
+        ("CURVETQ_300",    3.001, 19.65),
+        ("HSQ4_GAUSS_G16", 4.254, 22.80),
+        ("Q6_g64",         6.500, 33.40),
+        ("HI8_ROW",        8.004, 44.03),
+        ("L0_BF16_TOP3",  11.800, 96.00),
+    ),
+    "mxfp": (
+        ("CPT_FP8_200",    2.001, 12.60),
+        ("CPT_FP8_250",    2.501, 15.65),
+        ("CPT_FP8_300",    3.001, 18.60),
+        ("NVFP4",          4.500, 23.10),
+        ("FP6_E2M3",       6.250, 31.00),
+        ("FP8_E4M3",       8.250, 31.80),
+        ("L0_BF16_TOP3",  11.800, 96.00),
+    ),
+}
+
+
+def rco_allocate_tiers(
+    tensors: List[SageTensorSpec],
+    target_gib: float,
+    optimize: str = "both",
+    contrast_weights: Optional[Dict[str, float]] = None,
+    non_lm_budget_gib: float = 1.2,
+) -> Dict[str, object]:
+    """SiOQ v0.9.3 RCO Global Constrained Lagrangian Bit Allocator + Contrast MoE Sensitivity.
+
+    Solves:
+        min_{t_i}  sum_i w_i * D(t_i)  subject to  sum_i bytes_i(t_i) <= target_bytes
+    via exact 60-step bisection over the global Lagrange multiplier lambda > 0, followed
+    by a greedy residual-budget polish pass to tighten budget utilization.
+
+    Supports `optimize` in {'both', 'balanced', 'speed', 'quality', 'mxfp'}.
+    `contrast_weights` optionally multiplies each tensor's sensitivity by its conditional
+    rare-domain (e.g. code/math) contrast importance so cold specialist experts are
+    never starved below safe distortion levels.
+    """
+    key = "both" if optimize.lower() == "balanced" else optimize.lower()
+    if key not in RCO_LADDERS:
+        raise ValueError(f"Unsupported RCO optimize mode '{optimize}'; choose from {sorted(RCO_LADDERS)}")
+    ladder = RCO_LADDERS[key]
+    target_bytes = int(target_gib * GIB)
+
+    fixed_bf16: Dict[str, bool] = {}
+    min_idx: Dict[str, int] = {}
+    eff_weight: Dict[str, float] = {}
+
+    for t in tensors:
+        if t.role in ("router", "ssm", "norm"):
+            fixed_bf16[t.name] = True
+            min_idx[t.name] = -1
+            eff_weight[t.name] = 0.0
+            continue
+        fixed_bf16[t.name] = False
+        cw = float(contrast_weights.get(t.name, 1.0)) if contrast_weights else 1.0
+        eff_weight[t.name] = max(t.sensitivity * max(cw, 1e-6), 1e-12)
+        if t.role == "lm_head":
+            min_idx[t.name] = next(i for i, (_, bpw, _) in enumerate(ladder) if bpw >= 6.0)
+        elif t.role == "dense":
+            min_idx[t.name] = next(i for i, (_, bpw, _) in enumerate(ladder) if bpw >= 4.0)
+        else:
+            min_idx[t.name] = 0
+
+    def t_bytes(t: SageTensorSpec, li: int) -> int:
+        if li < 0:
+            return t.params * 2
+        return int(math.ceil(t.params * ladder[li][1] / 8.0))
+
+    def t_dist(t: SageTensorSpec, li: int) -> float:
+        if li < 0:
+            return 0.0
+        return eff_weight[t.name] * (10.0 ** (-ladder[li][2] / 10.0))
+
+    # Relax dense floor if minimum legal footprint already exceeds budget
+    min_total = sum(t_bytes(t, min_idx[t.name]) for t in tensors)
+    if min_total > target_bytes:
+        for t in tensors:
+            if not fixed_bf16[t.name] and t.role == "dense":
+                min_idx[t.name] = 0
+
+    # Exact Lagrangian bisection over lambda >= 0:
+    # minimize sum_i [ w_i * D(t_i) + lambda * bytes_i(t_i) ]
+    lo, hi = 0.0, 1.0
+    # Expand hi until allocation fits inside target_bytes
+    for _ in range(40):
+        tot_b = 0
+        for t in tensors:
+            if fixed_bf16[t.name]:
+                tot_b += t_bytes(t, -1)
+                continue
+            best_i = min_idx[t.name]
+            best_obj = float("inf")
+            for li in range(min_idx[t.name], len(ladder)):
+                obj = t_dist(t, li) + hi * float(t_bytes(t, li))
+                if obj < best_obj:
+                    best_obj = obj
+                    best_i = li
+            tot_b += t_bytes(t, best_i)
+        if tot_b <= target_bytes:
+            break
+        hi *= 4.0
+
+    idx_map: Dict[str, int] = {t.name: min_idx[t.name] for t in tensors}
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        tot_b = 0
+        cand_map: Dict[str, int] = {}
+        for t in tensors:
+            if fixed_bf16[t.name]:
+                cand_map[t.name] = -1
+                tot_b += t_bytes(t, -1)
+                continue
+            best_i = min_idx[t.name]
+            best_obj = float("inf")
+            for li in range(min_idx[t.name], len(ladder)):
+                obj = t_dist(t, li) + mid * float(t_bytes(t, li))
+                if obj < best_obj:
+                    best_obj = obj
+                    best_i = li
+            cand_map[t.name] = best_i
+            tot_b += t_bytes(t, best_i)
+        if tot_b > target_bytes:
+            lo = mid
+        else:
+            hi = mid
+            idx_map = cand_map
+
+    # Residual greedy polish for any remaining Slack bytes
+    cur_bytes = sum(t_bytes(t, idx_map[t.name]) for t in tensors)
+    while True:
+        best_gpb = 0.0
+        best_move: Optional[Tuple[SageTensorSpec, int, int]] = None
+        for t in tensors:
+            if fixed_bf16[t.name]:
+                continue
+            ci = idx_map[t.name]
+            if ci + 1 >= len(ladder):
+                continue
+            db = t_bytes(t, ci + 1) - t_bytes(t, ci)
+            if db <= 0 or cur_bytes + db > target_bytes:
+                continue
+            dd = t_dist(t, ci) - t_dist(t, ci + 1)
+            gpb = dd / float(db)
+            if gpb > best_gpb:
+                best_gpb = gpb
+                best_move = (t, ci + 1, db)
+        if best_move is None:
+            break
+        tw, ni, db = best_move
+        idx_map[tw.name] = ni
+        cur_bytes += db
+
+    assignments: List[Dict[str, object]] = []
+    non_lm_bytes = 0
+    total_params = 0
+    total_dist = 0.0
+    for t in tensors:
+        li = idx_map[t.name]
+        b = t_bytes(t, li)
+        d = t_dist(t, li)
+        tier_name = "BF16" if li < 0 else ladder[li][0]
+        bpw = 16.0 if li < 0 else ladder[li][1]
+        is_norot = tier_name.startswith("CURVETQ_") or tier_name in ("NVFP4", "FP6_E2M3", "FP8_E4M3", "BF16", "L0_BF16_TOP3")
+        use_hwide = (
+            not is_norot
+            and li >= 0
+            and tier_name.startswith(("HI", "HSQ"))
+            and (t.role == "lm_head" or any(s in t.name.lower() for s in _HWIDE_ROLES_SUBSTR))
+        )
+        if t.role == "non_lm":
+            non_lm_bytes += b
+        total_params += t.params
+        total_dist += d
+        assignments.append({
+            "name": t.name,
+            "role": t.role,
+            "tier": tier_name,
+            "bpw": bpw,
+            "bytes": b,
+            "rotation": "NONE" if is_norot else ("HWIDE" if use_hwide else "H128"),
+            "shared_moe_seed": (not is_norot and t.role == "expert" and li >= 0),
+        })
+
+    warnings: List[str] = []
+    non_lm_gib = non_lm_bytes / GIB
+    if non_lm_gib > non_lm_budget_gib:
+        warnings.append(
+            f"Non-LM footprint {non_lm_gib:.2f} GiB exceeds {non_lm_budget_gib:.2f} GiB discipline cap"
+        )
+    if cur_bytes > target_bytes:
+        warnings.append(
+            f"Minimum legal floor ({cur_bytes / GIB:.2f} GiB) exceeds target ({target_gib:.2f} GiB)"
+        )
+    return {
+        "allocator": "rco_lagrangian",
+        "optimize": key,
+        "lambda": hi,
+        "target_gib": target_gib,
+        "allocated_gib": cur_bytes / GIB,
+        "avg_bpw": (cur_bytes * 8.0 / total_params) if total_params > 0 else 0.0,
+        "total_weighted_distortion": total_dist,
+        "non_lm_gib": non_lm_gib,
+        "warnings": warnings,
+        "assignments": assignments,
+    }
+
+
+# =============================================================================
 # 8. Canonical Suite & CLI Reporting
 # =============================================================================
 

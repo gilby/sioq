@@ -646,7 +646,7 @@ sioq_status_t sioq_trellis_encode_matrix(const float *W,
     if (!trellis_rate_valid(cfg->rate_q4) || (cfg->state_bits != 12u && cfg->state_bits != 16u)) {
         return SIOQ_ERR_INVALID_ARG;
     }
-    if (cfg->codebook != SIOQ_CB_POP25) {
+    if (!sioq_codebook_is_trellis((uint32_t)cfg->codebook)) {
         return SIOQ_ERR_UNSUPPORTED;
     }
     if (cfg->open_chain && !out_open_seeds) {
@@ -781,7 +781,7 @@ sioq_status_t sioq_trellis_decode_matrix(const uint8_t *striped,
     if (!trellis_rate_valid(cfg->rate_q4) || (cfg->state_bits != 12u && cfg->state_bits != 16u)) {
         return SIOQ_ERR_INVALID_ARG;
     }
-    if (cfg->codebook != SIOQ_CB_POP25) {
+    if (!sioq_codebook_is_trellis((uint32_t)cfg->codebook)) {
         return SIOQ_ERR_UNSUPPORTED;
     }
     if (cfg->open_chain && !open_seeds) {
@@ -852,5 +852,352 @@ sioq_status_t sioq_trellis_decode_matrix(const uint8_t *striped,
     free(signs_left);
     free(signs_right);
     free(tile);
+    return st;
+}
+
+/* =========================================================================
+ * v0.9.3: Diagonal-Hessian Weighted Tail-Biting Viterbi (CurveTQ + CoS-VQ)
+ * ========================================================================= */
+
+static void viterbi_step_weighted(const float * restrict cost_prev,
+                                  float * restrict cost_curr,
+                                  float * restrict min_c,
+                                  uint8_t * restrict bp_out,
+                                  const float * restrict lut,
+                                  float wn,
+                                  float hw,
+                                  uint32_t n_states,
+                                  uint32_t k) {
+    if (k == 0u) {
+        const uint32_t xmask = 0xA5A5u & (n_states - 1u);
+        for (uint32_t s = 0u; s < n_states; s++) {
+            float d = wn - lut[s ^ xmask];
+            cost_curr[s] = cost_prev[s] + hw * d * d;
+        }
+        return;
+    }
+    const uint32_t K = 1u << k;
+    const uint32_t M = n_states >> k;
+    for (uint32_t base = 0u; base < M; base++) {
+        float vmin = cost_prev[base];
+        uint8_t vidx = 0u;
+        for (uint32_t hi = 1u; hi < K; hi++) {
+            float vc = cost_prev[(size_t)hi * M + base];
+            if (vc < vmin) {
+                vmin = vc;
+                vidx = (uint8_t)hi;
+            }
+        }
+        min_c[base] = vmin;
+        if (bp_out != NULL) bp_out[base] = vidx;
+    }
+    for (uint32_t base = 0u; base < M; base++) {
+        const float mc = min_c[base];
+        const float * restrict l = lut + ((size_t)base << k);
+        float * restrict dst = cost_curr + ((size_t)base << k);
+        for (uint32_t u = 0u; u < K; u++) {
+            float d = wn - l[u];
+            dst[u] = mc + hw * d * d;
+        }
+    }
+}
+
+sioq_status_t sioq_trellis_encode_128_weighted(const float w128[128],
+                                               const float h128[128],
+                                               const sioq_trellis_cfg_t *cfg,
+                                               const float *lut,
+                                               float scale,
+                                               uint32_t *out_words,
+                                               uint16_t *out_init_state,
+                                               bool *out_closed) {
+    if (!h128) {
+        return sioq_trellis_encode_128(w128, cfg, lut, scale, out_words, out_init_state, out_closed);
+    }
+    if (!w128 || !cfg || !lut || !out_words) return SIOQ_ERR_INVALID_ARG;
+    if (!trellis_rate_valid(cfg->rate_q4)) return SIOQ_ERR_INVALID_ARG;
+    if (cfg->state_bits != 12u && cfg->state_bits != 16u) return SIOQ_ERR_INVALID_ARG;
+    if (!isfinite(scale) || scale < 0.0f) return SIOQ_ERR_INVALID_ARG;
+
+    const uint32_t s_bits    = (uint32_t)cfg->state_bits;
+    const uint32_t n_states  = 1u << s_bits;
+    const uint32_t bp_stride = n_states >> 1u;
+    const uint32_t nw        = (uint32_t)cfg->rate_q4;
+
+    uint8_t pat[4];
+    sioq_rate_pattern(cfg->rate_q4, pat);
+
+    float wn[128], hw[128];
+    const double inv_scale = (scale > 0.0f) ? (1.0 / (double)scale) : 0.0;
+    for (uint32_t t = 0u; t < 128u; t++) {
+        wn[t] = (scale > 0.0f && isfinite(w128[t])) ? (float)((double)w128[t] * inv_scale) : 0.0f;
+        hw[t] = (isfinite(h128[t]) && h128[t] > 0.0f) ? h128[t] : 1e-6f;
+    }
+
+    trellis_ws_t *ws = trellis_ws_acquire(n_states);
+    if (!ws) return SIOQ_ERR_OOM;
+
+    /* Pass 0: Rotated 128-step open pass starting at t=64 (t=64..127, 0..63), matching
+     * sioq_trellis_encode_128 so t=0..7 sits in the middle with full 64-step past & future context. */
+    memset(ws->cost0, 0, (size_t)n_states * sizeof(float));
+    float *c0 = ws->cost0;
+    float *c1 = ws->cost1;
+    for (uint32_t step = 0u; step < 128u; step++) {
+        uint32_t t = (64u + step) & 127u;
+        viterbi_step_weighted(c0, c1, ws->min_c, ws->bp + (size_t)step * bp_stride,
+                              lut, wn[t], hw[t], n_states, pat[t & 3u]);
+        float *tmp = c0; c0 = c1; c1 = tmp;
+    }
+    float open_cost = 0.0f;
+    uint32_t best_end = argmin_cost(c0, n_states, &open_cost);
+    uint8_t sym[128];
+    uint32_t s_at_0 = 0u;
+    uint32_t start_64 = backtrack_128_rot(ws->bp, bp_stride, pat, s_bits, 64u, best_end, sym, &s_at_0);
+    bool closed = (start_64 == best_end);
+    uint32_t init_state = s_at_0;
+
+    if (!closed && !cfg->open_chain) {
+        /* Alternating pinned passes at rot_off=64 (never cuts t=0) and rot_off=0 (never cuts t=64);
+         * pick the strictly lowest Hessian-weighted closed ring. */
+        uint8_t best_sym[128];
+        float best_ring_cost = INFINITY;
+        uint32_t pin_candidates[2] = { best_end, s_at_0 };
+        uint32_t rot_candidates[2] = { 64u, 0u };
+        for (uint32_t p = 0u; p < 2u; p++) {
+            uint32_t pin_state = pin_candidates[p];
+            uint32_t rot_off = rot_candidates[p];
+            for (uint32_t s = 0u; s < n_states; s++) ws->cost0[s] = INFINITY;
+            ws->cost0[pin_state] = 0.0f;
+            c0 = ws->cost0;
+            c1 = ws->cost1;
+            for (uint32_t step = 0u; step < 128u; step++) {
+                uint32_t t = (rot_off + step) & 127u;
+                viterbi_step_weighted(c0, c1, ws->min_c, ws->bp + (size_t)step * bp_stride,
+                                      lut, wn[t], hw[t], n_states, pat[t & 3u]);
+                float *tmp = c0; c0 = c1; c1 = tmp;
+            }
+            float ring_cost = c0[pin_state];
+            uint32_t next_mid = 0u;
+            uint32_t start_s = backtrack_128_rot(ws->bp, bp_stride, pat, s_bits,
+                                                 rot_off, pin_state, sym, &next_mid);
+            if (start_s == pin_state && isfinite(ring_cost) && ring_cost < best_ring_cost) {
+                best_ring_cost = ring_cost;
+                memcpy(best_sym, sym, sizeof(best_sym));
+                init_state = (rot_off == 0u) ? pin_state : next_mid;
+                closed = true;
+            }
+        }
+        if (closed) {
+            memcpy(sym, best_sym, sizeof(sym));
+        } else {
+            memset(sym, 0, sizeof(sym));
+            init_state = 0u;
+            closed = true;
+        }
+    }
+
+    pack_symbols_128(sym, pat, nw, !cfg->open_chain, out_words);
+    if (out_init_state) *out_init_state = (uint16_t)init_state;
+    if (out_closed)     *out_closed = closed;
+    return SIOQ_OK;
+}
+
+sioq_status_t sioq_trellis_encode_matrix_curvetq(const float *W,
+                                                 const float *h_diag,
+                                                 uint32_t rows, uint32_t cols,
+                                                 const sioq_trellis_cfg_t *cfg,
+                                                 uint8_t *out_striped,
+                                                 uint16_t *out_tile_scales_f16,
+                                                 sioq_trellis_stats_t *out_stats) {
+    if (!W || !cfg || !out_striped || !out_tile_scales_f16) return SIOQ_ERR_INVALID_ARG;
+    if (rows == 0u || cols == 0u || (rows & 127u) != 0u || (cols & 127u) != 0u) return SIOQ_ERR_INVALID_ARG;
+    if (!trellis_rate_valid(cfg->rate_q4) || (cfg->state_bits != 12u && cfg->state_bits != 16u)) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (!sioq_codebook_is_trellis((uint32_t)cfg->codebook)) return SIOQ_ERR_UNSUPPORTED;
+    if (cfg->open_chain) return SIOQ_ERR_INVALID_ARG;
+
+    float *lut = alloc_codebook_lut(cfg);
+    if (!lut) return SIOQ_ERR_OOM;
+
+    /* Compute codebook RMS */
+    const uint32_t lut_n = 1u << (uint32_t)cfg->state_bits;
+    double cb_sq = 0.0;
+    uint32_t cb_cnt = 0u;
+    for (uint32_t i = 0u; i < lut_n; i += 16u) {
+        cb_sq += (double)lut[i] * (double)lut[i];
+        cb_cnt++;
+    }
+    const float cb_rms = (cb_cnt > 0u && cb_sq > 0.0) ? (float)sqrt(cb_sq / (double)cb_cnt) : 1.0f;
+
+    const uint32_t tr_count = rows >> 7u;
+    const uint32_t tc_count = cols >> 7u;
+    const uint32_t nw = (uint32_t)cfg->rate_q4;
+    const size_t sg_bytes = trellis_group_bytes(cfg->rate_q4);
+
+    uint32_t *best_tile_words = (uint32_t *)malloc((size_t)128u * nw * sizeof(uint32_t));
+    uint32_t *cand_tile_words = (uint32_t *)malloc((size_t)128u * nw * sizeof(uint32_t));
+    float *cand_unit = (float *)malloc((size_t)(128u * 128u) * sizeof(float));
+    if (!best_tile_words || !cand_tile_words || !cand_unit) {
+        free(lut); free(best_tile_words); free(cand_tile_words); free(cand_unit);
+        return SIOQ_ERR_OOM;
+    }
+
+    static const float k_cosvq_probes[3] = { 0.85f, 1.00f, 1.18f };
+    uint32_t striped_sg[32u * 20u];
+    double total_sig = 0.0, total_err = 0.0, sum_scales = 0.0;
+    uint32_t closed_rings = 0u, total_rings = 0u;
+    sioq_status_t st = SIOQ_OK;
+
+    for (uint32_t tr = 0u; tr < tr_count && st == SIOQ_OK; tr++) {
+        for (uint32_t tc = 0u; tc < tc_count && st == SIOQ_OK; tc++) {
+            const float *h128 = h_diag ? (h_diag + (size_t)tc * 128u) : NULL;
+
+            /* Weighted tile RMS -> base scale */
+            double ss = 0.0, wsum = 0.0;
+            for (uint32_t r = 0u; r < 128u; r++) {
+                const float *wrow = W + (size_t)(tr * 128u + r) * cols + (size_t)tc * 128u;
+                for (uint32_t c = 0u; c < 128u; c++) {
+                    double hw = h128 ? (double)h128[c] : 1.0;
+                    ss += hw * (double)wrow[c] * (double)wrow[c];
+                    wsum += hw;
+                }
+            }
+            const float base_sc = (cfg->scale_override > 0.0f)
+                ? cfg->scale_override
+                : ((wsum > 0.0 && ss > 0.0) ? ((float)sqrt(ss / wsum) / cb_rms) : 0.0f);
+
+            double best_tile_err = 1e300;
+            uint16_t best_scale_f16 = sioq_f32_to_f16(base_sc);
+            uint32_t best_closed = 0u;
+            const int n_probes = (cfg->scale_override > 0.0f || base_sc <= 0.0f) ? 1 : 3;
+
+            for (int p = 0; p < n_probes && st == SIOQ_OK; p++) {
+                const float sp = (n_probes == 1) ? base_sc : (base_sc * k_cosvq_probes[p]);
+                double cnum = 0.0, cden = 0.0;
+                uint32_t p_closed = 0u;
+                for (uint32_t r = 0u; r < 128u; r++) {
+                    const float *wrow = W + (size_t)(tr * 128u + r) * cols + (size_t)tc * 128u;
+                    uint32_t *dst_w = cand_tile_words + (size_t)r * nw;
+                    uint16_t init_st = 0u;
+                    bool closed = false;
+                    st = sioq_trellis_encode_128_weighted(wrow, h128, cfg, lut, sp, dst_w, &init_st, &closed);
+                    if (st != SIOQ_OK) break;
+                    if (closed) p_closed++;
+                    float *urow = cand_unit + (size_t)r * 128u;
+                    (void)sioq_trellis_decode_128(dst_w, init_st, cfg, lut, 1.0f, urow);
+                    for (uint32_t c = 0u; c < 128u; c++) {
+                        double hw = h128 ? (double)h128[c] : 1.0;
+                        cnum += hw * (double)wrow[c] * (double)urow[c];
+                        cden += hw * (double)urow[c] * (double)urow[c];
+                    }
+                }
+                if (st != SIOQ_OK) break;
+
+                /* Closed-form Hessian-weighted LS scale refit (CoS-VQ) */
+                const float s_opt_raw = (cden > 1e-20 && cnum > 0.0) ? (float)(cnum / cden) : sp;
+                const uint16_t s_f16 = sioq_f32_to_f16(s_opt_raw);
+                const float s_q = sioq_f16_to_f32(s_f16);
+                double terr = 0.0;
+                for (uint32_t r = 0u; r < 128u; r++) {
+                    const float *wrow = W + (size_t)(tr * 128u + r) * cols + (size_t)tc * 128u;
+                    const float *urow = cand_unit + (size_t)r * 128u;
+                    for (uint32_t c = 0u; c < 128u; c++) {
+                        double hw = h128 ? (double)h128[c] : 1.0;
+                        double d = (double)wrow[c] - (double)urow[c] * (double)s_q;
+                        terr += hw * d * d;
+                    }
+                }
+                if (terr < best_tile_err) {
+                    best_tile_err = terr;
+                    best_scale_f16 = s_f16;
+                    best_closed = p_closed;
+                    memcpy(best_tile_words, cand_tile_words, (size_t)128u * nw * sizeof(uint32_t));
+                }
+            }
+            if (st != SIOQ_OK) break;
+
+            out_tile_scales_f16[(size_t)tr * tc_count + tc] = best_scale_f16;
+            const float best_sc = sioq_f16_to_f32(best_scale_f16);
+            sum_scales += (double)best_sc;
+            closed_rings += best_closed;
+            total_rings += 128u;
+
+            for (uint32_t r_sub = 0u; r_sub < 4u; r_sub++) {
+                sioq_stripe_pack_32x128(best_tile_words + (size_t)(r_sub * 32u) * nw,
+                                         cfg->rate_q4, striped_sg);
+                size_t sg_idx = ((size_t)tr * 4u + r_sub) * tc_count + tc;
+                memcpy(out_striped + sg_idx * sg_bytes, striped_sg, sg_bytes);
+            }
+            if (out_stats) {
+                float dec_row[128];
+                for (uint32_t r = 0u; r < 128u; r++) {
+                    const float *wrow = W + (size_t)(tr * 128u + r) * cols + (size_t)tc * 128u;
+                    (void)sioq_trellis_decode_128(best_tile_words + (size_t)r * nw, 0u, cfg, lut, best_sc, dec_row);
+                    for (uint32_t c = 0u; c < 128u; c++) {
+                        double v = (double)wrow[c];
+                        double d = v - (double)dec_row[c];
+                        total_sig += v * v;
+                        total_err += d * d;
+                    }
+                }
+            }
+        }
+    }
+
+    if (st == SIOQ_OK && out_stats) {
+        double n_elems = (double)rows * (double)cols;
+        out_stats->mse = total_err / n_elems;
+        out_stats->snr_db = (total_sig <= 0.0) ? 0.0 : ((total_err <= 0.0) ? 100.0 : (10.0 * log10(total_sig / total_err)));
+        out_stats->scale = (float)(sum_scales / (double)((size_t)tr_count * tc_count));
+        out_stats->closed_rings = closed_rings;
+        out_stats->total_rings = total_rings;
+    }
+
+    free(lut); free(best_tile_words); free(cand_tile_words); free(cand_unit);
+    return st;
+}
+
+sioq_status_t sioq_trellis_decode_matrix_norot(const uint8_t *striped,
+                                               const uint16_t *tile_scales_f16,
+                                               uint32_t rows, uint32_t cols,
+                                               const sioq_trellis_cfg_t *cfg,
+                                               float *out_W) {
+    if (!striped || !tile_scales_f16 || !cfg || !out_W) return SIOQ_ERR_INVALID_ARG;
+    if (rows == 0u || cols == 0u || (rows & 127u) != 0u || (cols & 127u) != 0u) return SIOQ_ERR_INVALID_ARG;
+    if (!trellis_rate_valid(cfg->rate_q4) || (cfg->state_bits != 12u && cfg->state_bits != 16u)) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (!sioq_codebook_is_trellis((uint32_t)cfg->codebook)) return SIOQ_ERR_UNSUPPORTED;
+
+    float *lut = alloc_codebook_lut(cfg);
+    if (!lut) return SIOQ_ERR_OOM;
+
+    const uint32_t tr_count = rows >> 7u;
+    const uint32_t tc_count = cols >> 7u;
+    const uint32_t nw = (uint32_t)cfg->rate_q4;
+    const size_t sg_bytes = trellis_group_bytes(cfg->rate_q4);
+    uint32_t striped_sg[32u * 20u];
+    uint32_t lane_words[32u * 20u];
+    sioq_status_t st = SIOQ_OK;
+
+    for (uint32_t tr = 0u; tr < tr_count && st == SIOQ_OK; tr++) {
+        for (uint32_t tc = 0u; tc < tc_count && st == SIOQ_OK; tc++) {
+            const float scale = sioq_f16_to_f32(tile_scales_f16[(size_t)tr * tc_count + tc]);
+            for (uint32_t r_sub = 0u; r_sub < 4u && st == SIOQ_OK; r_sub++) {
+                size_t sg_idx = ((size_t)tr * 4u + r_sub) * tc_count + tc;
+                memcpy(striped_sg, striped + sg_idx * sg_bytes, sg_bytes);
+                sioq_stripe_unpack_32x128(striped_sg, cfg->rate_q4, lane_words);
+                for (uint32_t lane = 0u; lane < 32u; lane++) {
+                    const uint32_t global_r = tr * 128u + r_sub * 32u + lane;
+                    st = sioq_trellis_decode_128(lane_words + (size_t)lane * nw,
+                                                 0u, cfg, lut, scale,
+                                                 out_W + (size_t)global_r * cols + (size_t)tc * 128u);
+                    if (st != SIOQ_OK) break;
+                }
+            }
+        }
+    }
+
+    free(lut);
     return st;
 }

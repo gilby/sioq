@@ -53,8 +53,12 @@ CODEC_ORDER = (
     "HI6_G128",
     "Q4_g64",
     "NVFP4",
+    "HSQ4_GAUSS_G16",
+    "HSQ4_UNIF_G8",
     "HI4_G128_U4",
     "HI4_ROW_U4",
+    "CPT_I8_200",
+    "PRQ_I8_200",
 )
 
 
@@ -66,8 +70,12 @@ def codec_bpw(name: str, cols: int) -> float:
         "HI6_G128": 6.125,
         "Q4_g64": 4.500,
         "NVFP4": 4.500,
+        "HSQ4_GAUSS_G16": 4.250 + 16.0 / float(cols),
+        "HSQ4_UNIF_G8": 4.250 + 16.0 / float(cols),
         "HI4_G128_U4": 4.375,
         "HI4_ROW_U4": 4.250 + 16.0 / float(cols),
+        "CPT_I8_200": 2.001,
+        "PRQ_I8_200": 2.000 + 16.0 / float(cols),
     }[name]
 
 
@@ -299,6 +307,63 @@ def _eval_codec_roundtrip(
         if c_lib is not None:
             return _hi4_roundtrip_c(c_lib, w, rows, cols, True, rot_seed)
         return _hint4_roundtrip_py(w, rows, cols, False, rot_seed)
+    if codec in ("HSQ4_UNIF_G8", "HSQ4_GAUSS_G16") and c_lib is not None:
+        sm = conv.SIOQ_SCALE_HSQ4_ROW_U2_G8 if codec == "HSQ4_UNIF_G8" else conv.SIOQ_SCALE_HSQ4_ROW_U4_G16
+        codes_b, scales_b = pack_mod._pack_hsq4_via_c(c_lib, w, rows, cols, sm, conv.SIOQ_ROT_H128, rot_seed)
+        out_arr = (ctypes.c_float * (rows * cols))()
+        dec_fn = c_lib.sioq_hsq4_decode_packed
+        dec_fn.argtypes = [
+            ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
+            ctypes.c_uint64, ctypes.POINTER(ctypes.c_float),
+        ]
+        dec_fn.restype = ctypes.c_int
+        c_buf = ctypes.create_string_buffer(codes_b, len(codes_b))
+        s_buf = ctypes.create_string_buffer(scales_b, len(scales_b))
+        st = dec_fn(
+            ctypes.cast(c_buf, ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.cast(s_buf, ctypes.POINTER(ctypes.c_uint8)),
+            rows, cols, sm, conv.SIOQ_ROT_H128, rot_seed, out_arr,
+        )
+        if st != 0:
+            raise RuntimeError(f"sioq_hsq4_decode_packed({codec}) failed: {st}")
+        return list(out_arr)
+    if codec == "CPT_I8_200" and c_lib is not None:
+        striped_b, scales_b = pack_mod._pack_trellis_v093_via_c(
+            c_lib, conv, w, rows, cols, 8, conv.SIOQ_CB_CPT_I8, False, rot_seed ^ 0xA5A5A5A5, rot_seed, 12
+        )
+        out_arr = (ctypes.c_float * (rows * cols))()
+        cfg = conv.SioqTrellisCfg(rate_q4=8, state_bits=12, codebook=conv.SIOQ_CB_CPT_I8, open_chain=False, max_closures=3, scale_override=0.0)
+        sb = ctypes.create_string_buffer(striped_b, len(striped_b))
+        scb = ctypes.create_string_buffer(scales_b, len(scales_b))
+        st = c_lib.sioq_trellis_decode_matrix(
+            ctypes.cast(sb, ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.cast(scb, ctypes.POINTER(ctypes.c_uint16)),
+            None, rows, cols, ctypes.byref(cfg), rot_seed ^ 0xA5A5A5A5, rot_seed, out_arr,
+        )
+        if st != 0:
+            raise RuntimeError(f"sioq_trellis_decode_matrix(CPT_I8_200) failed: {st}")
+        return list(out_arr)
+    if codec == "PRQ_I8_200" and c_lib is not None:
+        seeds_b, scales_b = pack_mod._pack_prq_via_c(c_lib, w, rows, cols, False, conv.SIOQ_ROT_H128, rot_seed, 1024)
+        out_arr = (ctypes.c_float * (rows * cols))()
+        dec_fn = c_lib.sioq_prq_decode_i8
+        dec_fn.argtypes = [
+            ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_uint16),
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        dec_fn.restype = ctypes.c_int
+        sb = ctypes.create_string_buffer(seeds_b, len(seeds_b))
+        scb = ctypes.create_string_buffer(scales_b, len(scales_b))
+        st = dec_fn(
+            ctypes.cast(sb, ctypes.POINTER(ctypes.c_uint16)),
+            ctypes.cast(scb, ctypes.POINTER(ctypes.c_uint16)),
+            rows, cols, conv.SIOQ_ROT_H128, rot_seed, out_arr,
+        )
+        if st != 0:
+            raise RuntimeError(f"sioq_prq_decode_i8 failed: {st}")
+        return list(out_arr)
     raise ValueError(f"Unknown codec: {codec}")
 
 

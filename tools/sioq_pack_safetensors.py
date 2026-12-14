@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-SiOQ v0.8.0 Universal Multi-Shard Safetensors -> SIOQ0001 (.sioq) Packer.
+SiOQ v0.9.3 Universal Multi-Shard Safetensors -> SIOQ0001 (.sioq) Packer.
 
 Converts any Hugging Face / MLX / ModelOpt `.safetensors` checkpoint directory into
-100% spec-compliant `SIOQ0001` v0.8.0 page-aligned `.sioq` shards plus
+100% spec-compliant `SIOQ0001` v0.9.3 page-aligned `.sioq` shards plus
 `model.sioq.index.json`, matching `include/sioq_format.h` and `sioq_loader.zig`
 byte-for-byte.
 
@@ -45,13 +45,13 @@ except ImportError:
     _np = None
 
 # =============================================================================
-# SIOQ0001 v0.8.0 Binary Format Constants (matching include/sioq_format.h)
+# SIOQ0001 v0.9.3 Binary Format Constants (matching include/sioq_format.h)
 # =============================================================================
 
 SIOQ_MAGIC_V8 = 0x31303030514F4953  # b"SIOQ0001" little-endian
 SIOQ_VERSION_MAJOR = 9
-SIOQ_VERSION_MINOR = 0
-SIOQ_VERSION_STR = "0.9.0"
+SIOQ_VERSION_MINOR = 3
+SIOQ_VERSION_STR = "0.9.3"
 SIOQ_HEADER_BYTES = 256
 SIOQ_DESC_BYTES = 256
 SIOQ_MAX_NAME_LEN = 128
@@ -205,8 +205,10 @@ def _load_fast_crc32c() -> Callable[[bytes | bytearray | memoryview, int], int]:
     env_lib = os.environ.get("SIOQ_LIB")
     if env_lib:
         candidates.append(Path(env_lib))
-    repo_root = Path(__file__).resolve().parents[1]
+    script_dir = Path(__file__).resolve().parent
+    repo_root = script_dir.parent
     for name in ("libsioq.dylib", "libsioq.so"):
+        candidates.append(script_dir / name)
         candidates.append(repo_root / "build" / name)
         candidates.append(repo_root / name)
     for cand in candidates:
@@ -1474,7 +1476,7 @@ def run_self_test() -> int:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Universal multi-shard .safetensors -> SIOQ0001 (.sioq) packer (v0.8.0)."
+        description="Universal multi-shard .safetensors -> SIOQ0001 (.sioq) packer (v0.9.3)."
     )
     p.add_argument("--input", type=Path, help="Source .safetensors checkpoint directory")
     p.add_argument("--output", type=Path, help="Destination .sioq checkpoint directory")

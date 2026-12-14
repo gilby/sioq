@@ -62,9 +62,37 @@ static inline int8_t sioq_pop25_eval_i8(uint16_t state16) {
 #endif
 }
 
-/* Direct-INT8 codebook evaluator (POP25). */
+/* v0.9.3 SiOQ-CPT (Computed Permutation Trellis) 64-byte Gaussian-optimal LUTs:
+ *   idx = ((s * 0x9E3779B1u + 0x243F6A88u) >> 27) + ((s * 0x85EBCA77u + 0xB7E15162u) >> 27) in [0..62]
+ * Symmetric zero-mean Gaussian quantiles around idx=31 (value 0), range [-120..+120] (INT8) / E4M3 (FP8). */
+extern const int8_t  SIOQ_CPT_LUT_I8[64];
+extern const uint8_t SIOQ_CPT_LUT_FP8[64];
+
+static inline uint32_t sioq_cpt_state_idx(uint16_t state16) {
+    const uint32_t u1 = ((uint32_t)state16 * 0x9E3779B1u + 0x243F6A88u) >> 27u;
+    const uint32_t u2 = ((uint32_t)state16 * 0x85EBCA77u + 0xB7E15162u) >> 27u;
+    return u1 + u2; /* 0..62 */
+}
+
+static inline int8_t sioq_cpt_eval_i8(uint16_t state16) {
+    return SIOQ_CPT_LUT_I8[sioq_cpt_state_idx(state16)];
+}
+
+static inline uint8_t sioq_cpt_eval_fp8_bits(uint16_t state16) {
+    return SIOQ_CPT_LUT_FP8[sioq_cpt_state_idx(state16)];
+}
+
+float sioq_e4m3_to_f32(uint8_t bits);
+uint8_t sioq_f32_to_e4m3(float x);
+
+static inline float sioq_cpt_eval_fp8_f32(uint16_t state16) {
+    return sioq_e4m3_to_f32(sioq_cpt_eval_fp8_bits(state16));
+}
+
+/* Direct-INT8 codebook evaluator (POP25 or CPT_I8). */
 static inline int8_t sioq_cb_eval_i8(uint16_t state16, sioq_codebook_t cb) {
-    if (cb == SIOQ_CB_POP25) return sioq_pop25_eval_i8(state16);
+    if (cb == SIOQ_CB_POP25)  return sioq_pop25_eval_i8(state16);
+    if (cb == SIOQ_CB_CPT_I8) return sioq_cpt_eval_i8(state16);
     return 0;
 }
 
@@ -315,6 +343,144 @@ sioq_status_t sioq_ple_table_lookup_f32(const void *blob,
                                         size_t blob_bytes,
                                         uint64_t row_idx,
                                         float *out_f32);
+
+/* =========================================================================
+ * SIOQ v0.9.3: Speed / Quality / Both Codecs
+ * -------------------------------------------------------------------------
+ * 1. HSQ4 (SIOQ_TIER_HSQ4 = 18):
+ *      - Speed/Both (SIOQ_SCALE_HSQ4_ROW_U2_G8 = 14): 0-LUT, 0-shift exact INT8
+ *        w_i8 = (2*q - 15) * (2*(4 - cg)) in [-120..+120] (4.25 bpw).
+ *      - Quality    (SIOQ_SCALE_HSQ4_ROW_U4_G16 = 8): 16B Gaussian INT8 LUT +
+ *        per-16 linear U4 sub-scale m in [1..16] (4.25 bpw).
+ *      Packed scales layout: [rows FP16 super-scales | rows*(cols/32) sub-scale bytes].
+ * 2. PRQ  (SIOQ_TIER_PRQ_I8 = 7, SIOQ_TIER_PRQ_FP4 = 8):
+ *      Stateless 16-bit seed -> 8 int8 or 8 E2M1 FP4 weights (2.00 bpw).
+ * 3. RM(1,3) Half-Bit Refinement Plane (SIOQ_HI_KIND_RM13_HALFBIT = 3):
+ *      +0.50 bpw extended-Hamming [8,4] residual refinement (4 bits per 8 weights).
+ * 4. Lossless L0 BF16 Top-3 Exponent Packing (SIOQ_TIER_L0_BF16_TOP3 = 10):
+ *      Bit-exact 0-diff BF16 compression (~10.9-12.6 bpw).
+ * 5. DAMP Decay-Aware Recurrent-State Quantization (SIOQ_KV_PROFILE_FLAG_DAMP_STATE):
+ *      Per-head Q8/Q6/Q4 selector based on decay alpha.
+ * 6. Unified Speed / Quality / Both Packing Policy Selector.
+ * ========================================================================= */
+
+extern const int8_t SIOQ_HSQ4_LUT_GAUSS[16];
+
+static inline int8_t sioq_hsq4_unif_g8_to_i8(uint8_t q4, uint8_t cg2) {
+    const int u = 2 * (int)(q4 & 0x0Fu) - 15;       /* {-15,-13,..,-1,+1,..,+15} */
+    const int m2 = 2 * (4 - (int)(cg2 & 0x03u));    /* {8, 6, 4, 2} */
+    return (int8_t)(u * m2);                        /* [-120..+120], 0-LUT, 0-shift */
+}
+
+static inline int8_t sioq_hsq4_gauss_g16_to_i8(uint8_t q4, uint8_t mg4) {
+    const int p = (int)SIOQ_HSQ4_LUT_GAUSS[q4 & 0x0Fu] * ((int)(mg4 & 0x0Fu) + 1);
+    return (int8_t)((p >= 0) ? ((p + 8) >> 4) : -((-p + 8) >> 4));
+}
+
+static inline size_t sioq_hsq4_scales_bytes(uint32_t rows, uint32_t cols, sioq_scale_mode_t scale_mode) {
+    (void)scale_mode;
+    return (size_t)rows * sizeof(uint16_t) + (size_t)rows * (size_t)(cols >> 5u);
+}
+
+sioq_status_t sioq_hsq4_encode_packed(const float *W, uint32_t rows, uint32_t cols,
+                                      sioq_scale_mode_t scale_mode,
+                                      sioq_rotation_t rot_mode, uint64_t rot_seed,
+                                      uint8_t *out_codes, uint8_t *out_scales);
+
+sioq_status_t sioq_hsq4_unpack_i8(const uint8_t *codes, const uint8_t *scales,
+                                  uint32_t rows, uint32_t cols,
+                                  sioq_scale_mode_t scale_mode,
+                                  int8_t *out_w_i8);
+
+sioq_status_t sioq_hsq4_decode_packed(const uint8_t *codes, const uint8_t *scales,
+                                      uint32_t rows, uint32_t cols,
+                                      sioq_scale_mode_t scale_mode,
+                                      sioq_rotation_t rot_mode, uint64_t rot_seed,
+                                      float *out_W);
+
+sioq_status_t sioq_hsq4_gemm_i8_ref_packed(const int8_t *act_i8, const float *act_scale,
+                                           const uint8_t *codes, const uint8_t *scales,
+                                           sioq_scale_mode_t scale_mode,
+                                           uint32_t M, uint32_t N, uint32_t K,
+                                           float *out_C);
+
+/* PRQ stateless 16-bit seed -> 8 weights (2.00 bpw) */
+void sioq_prq_decode_8_i8(uint16_t seed, int8_t out8[8]);
+void sioq_prq_decode_8_fp4_f32(uint16_t seed, float out8[8]);
+
+sioq_status_t sioq_prq_encode_i8(const float *W, uint32_t rows, uint32_t cols,
+                                 sioq_rotation_t rot_mode, uint64_t rot_seed,
+                                 uint32_t search_seeds,
+                                 uint16_t *out_seeds, uint16_t *out_row_scales_f16);
+
+sioq_status_t sioq_prq_unpack_i8(const uint16_t *seeds, uint32_t rows, uint32_t cols,
+                                 int8_t *out_w_i8);
+
+sioq_status_t sioq_prq_decode_i8(const uint16_t *seeds, const uint16_t *row_scales_f16,
+                                 uint32_t rows, uint32_t cols,
+                                 sioq_rotation_t rot_mode, uint64_t rot_seed,
+                                 float *out_W);
+
+sioq_status_t sioq_prq_gemm_i8_ref(const int8_t *act_i8, const float *act_scale,
+                                   const uint16_t *seeds, const uint16_t *row_scales_f16,
+                                   uint32_t M, uint32_t N, uint32_t K,
+                                   float *out_C);
+
+sioq_status_t sioq_prq_encode_fp4(const float *W, uint32_t rows, uint32_t cols,
+                                  sioq_rotation_t rot_mode, uint64_t rot_seed,
+                                  uint32_t search_seeds,
+                                  uint16_t *out_seeds, uint16_t *out_row_scales_f16);
+
+sioq_status_t sioq_prq_decode_fp4(const uint16_t *seeds, const uint16_t *row_scales_f16,
+                                  uint32_t rows, uint32_t cols,
+                                  sioq_rotation_t rot_mode, uint64_t rot_seed,
+                                  float *out_W);
+
+/* Any-Rate RM(1,3) [8,4] +0.50 bpw extended-Hamming residual refinement plane */
+sioq_status_t sioq_rm13_encode_plane(const float *W_ref, const float *W_base,
+                                     uint32_t rows, uint32_t cols,
+                                     uint8_t *out_nibbles, uint16_t *out_row_delta_f16);
+
+sioq_status_t sioq_rm13_apply_plane_f32(const uint8_t *nibbles, const uint16_t *row_delta_f16,
+                                        uint32_t rows, uint32_t cols,
+                                        float *W_inout);
+
+sioq_status_t sioq_rm13_apply_plane_i8(const uint8_t *nibbles, const int8_t *row_delta_i8,
+                                       uint32_t rows, uint32_t cols,
+                                       int8_t *W_i8_inout);
+
+/* Lossless L0 BF16 Top-3 Exponent Packing (SIOQ_TIER_L0_BF16_TOP3 = 10, 0-bit exact) */
+size_t sioq_l0_bf16_top3_max_exp_bytes(size_t n_elems);
+
+sioq_status_t sioq_l0_bf16_top3_encode(const uint16_t *bf16_in, size_t n_elems,
+                                       uint8_t *out_raw_sm,
+                                       uint8_t *out_exp_stream, size_t exp_cap,
+                                       size_t *out_exp_bytes);
+
+sioq_status_t sioq_l0_bf16_top3_decode(const uint8_t *raw_sm,
+                                       const uint8_t *exp_stream, size_t exp_bytes,
+                                       size_t n_elems,
+                                       uint16_t *out_bf16);
+
+/* DAMP Decay-Aware Recurrent-State Quantization (Q8 / Q6 / Q4 by head decay alpha) */
+static inline uint8_t sioq_damp_select_bits(float alpha) {
+    if (alpha >= 0.985f) return 8u;
+    if (alpha >= 0.935f) return 6u;
+    return 4u;
+}
+
+sioq_status_t sioq_damp_quantize_head(const float *state_in, uint32_t n_elems,
+                                      float alpha,
+                                      uint8_t *out_bits, float *out_scale,
+                                      int8_t *out_q);
+
+sioq_status_t sioq_damp_dequantize_head(const int8_t *q_in, uint32_t n_elems,
+                                        float scale, float *out_state);
+
+/* Unified Speed / Quality / Both packing tier name selector */
+const char *sioq_select_packing_name(sioq_opt_goal_t goal,
+                                     uint32_t target_bpw_q4,
+                                     sioq_layout_abi_t abi);
 
 #ifdef __cplusplus
 }

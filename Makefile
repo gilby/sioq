@@ -30,6 +30,7 @@ BUILD    := build
 CORE_SRC := src/core/sioq_format.c \
             src/core/sioq_kv_cache.c \
             src/core/sioq_math.c \
+            src/core/sioq_v093_codecs.c \
             src/core/sioq_tp.c \
             src/encoder/sioq_trellis.c \
             src/encoder/sioq_hessian.c \
@@ -52,6 +53,7 @@ TESTS    := $(BUILD)/test_format_and_math \
             $(BUILD)/test_v08_and_kv \
             $(BUILD)/test_v09_unified \
             $(BUILD)/test_v092_dynamoe \
+            $(BUILD)/test_v093_codecs \
             $(BUILD)/test_trellis_and_hessian \
             $(BUILD)/test_packers \
             $(BUILD)/test_scheduler \
@@ -134,6 +136,7 @@ test: $(TESTS) $(LIBDYLIB)
 	$(BUILD)/test_v08_and_kv
 	$(BUILD)/test_v09_unified
 	$(BUILD)/test_v092_dynamoe
+	$(BUILD)/test_v093_codecs
 	$(BUILD)/test_trellis_and_hessian
 	$(BUILD)/test_packers
 	$(BUILD)/test_scheduler
