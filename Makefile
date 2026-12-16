@@ -145,6 +145,9 @@ test: $(TESTS) $(LIBDYLIB)
 	python3 tests/test_spec_sync.py
 	@echo "=== Running SIOQ Python Planner & Converter Test Suite ==="
 	python3 tests/test_planner_and_convert.py
+	@echo "=== Running SIOQ Bench Unit Tests & Self-Test ==="
+	python3 tests/test_sioq_bench.py
+	./bench/sioq-bench self-test
 	@echo "=== Running SIOQ Shared Zig Module Tests (if zig installed) ==="
 	@if command -v zig >/dev/null 2>&1; then \
 		zig test -lc zig/sioq_loader.zig && \
