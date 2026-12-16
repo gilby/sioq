@@ -145,6 +145,25 @@ int sioq_gpu_encode_experts_p1(
     uint16_t *out_open_seeds,
     float *out_snr_db);
 
+/* Encode a 2D row-major float32 matrix W [rows x cols] (rows % 128 == 0, cols % 128 == 0)
+ * using SiOQ v0.9.6 SIOQ_SCALE_TRELLIS_ROW_U4_G128 (per-row FP16 super + per-128 U4 micro-scale).
+ * out_row_u4_scales must have size: rows * 2 + rows * ((cols / 128 + 1) / 2) bytes. */
+int sioq_gpu_encode_matrix_p1_row_u4(
+    void *ctx,
+    const float *W_rowmajor,
+    uint32_t rows,
+    uint32_t cols,
+    uint16_t rate_q4,
+    uint32_t state_bits,
+    int open_chain,
+    uint32_t codebook,
+    uint64_t seed_left,
+    uint64_t seed_right,
+    uint8_t *out_packed_stripes,
+    uint8_t *out_row_u4_scales,
+    uint16_t *out_open_seeds,
+    float *out_snr_db);
+
 #ifdef __cplusplus
 }
 #endif

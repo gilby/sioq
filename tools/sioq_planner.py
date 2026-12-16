@@ -206,6 +206,41 @@ RATES: Dict[float, RateSpec] = {
     5.00: RateSpec(5.00, 20, (5, 5, 5, 5), 2560, 29.10, 28.40, 29.15, 1.0000),
 }
 
+# Measured v0.9.7 Probe 0.4 cold-DRAM M=1 CPT-I8 stripe32 decode latency (ns/stripe, DeepSeek-V4.1 w2 5120x2304).
+# Notice odd fractional rates (9, 11, 13) break 64B/128B coalesced vector loads on GB10:
+#   r=12 (3.00b, 8.3 ns) is 15.3% FASTER than r=11 (2.75b, 9.8 ns)!
+#   r=14 (3.50b, 9.5 ns) is  9.5% FASTER than r=13 (3.25b, 10.5 ns)!
+CPT_STRIPE32_NS_PER_STRIPE: Dict[str, Dict[int, float]] = {
+    "M5_ULTRA_512":   {8: 11.4, 10: 11.4, 12: 11.5, 14: 11.4, 16: 11.3},
+    "M5_ULTRA_256":   {8: 11.4, 10: 11.4, 12: 11.5, 14: 11.4, 16: 11.3},
+    "M5_MAX_128":     {8: 13.3, 10: 13.3, 12: 13.8, 14: 13.4, 16: 14.1},
+    "DGX_SPARK_GB10": {8: 6.9, 9: 7.7, 10: 7.9, 11: 9.8, 12: 8.3, 13: 10.5, 14: 9.5, 16: 10.1},
+}
+
+# Byte-aligned fast trellis rates supported natively by W3 Metal/CUDA/HIP fast kernels
+BYTE_ALIGNED_RATES_Q4: Tuple[int, ...] = (8, 10, 12, 14, 16)
+
+
+def snap_byte_aligned_rate_q4(rate_q4: int, sku_key: str = "DGX_SPARK_GB10", optimize: str = "both") -> int:
+    """Snap odd fractional trellis rate_q4 to its faster, higher-quality byte-aligned neighbor when net-positive.
+
+    Under `--optimize speed|both`, odd rates (9, 11, 13) incur unaligned scalar loads & bit-straddling
+    shifts that make them SLOWER than even neighbors (+15% slower at 11 vs 12 on GB10). Snapping up to
+    the next even rate (11->12, 13->14) wins BOTH speed and quality.
+    """
+    if optimize.lower() == "quality" or rate_q4 in BYTE_ALIGNED_RATES_Q4 or rate_q4 < 8 or rate_q4 > 16:
+        return rate_q4
+    table = CPT_STRIPE32_NS_PER_STRIPE.get(sku_key, CPT_STRIPE32_NS_PER_STRIPE["DGX_SPARK_GB10"])
+    cur_ns = table.get(rate_q4)
+    up = rate_q4 + 1
+    up_ns = table.get(up)
+    if cur_ns is not None and up_ns is not None and up_ns <= cur_ns * 1.03:
+        return up
+    if (rate_q4 & 1) == 1 and up in BYTE_ALIGNED_RATES_Q4:
+        return up
+    return rate_q4
+
+
 # L0 lossless MXFP4 effective bpw with Top-3 popcount UE8M0 scale packer:
 # 4.000 bpw codes + 0.072 bpw packed UE8M0 (4.67 GiB over 557.172B weights)
 L0_MXFP4_PACKED_BPW = 4.0720
@@ -1564,13 +1599,15 @@ def sage_allocate_tiers(
 # 7c. v0.9.3 RCO Global Constrained Lagrangian Bit Allocator + Speed/Quality/Both
 # =============================================================================
 
-# Empirically measured v0.9.3 (tier_name, effective_bpw, snr_db) ladders per optimization goal
+# Empirically measured v0.9.3..v0.9.7 (tier_name, effective_bpw, snr_db) ladders per optimization goal
 RCO_LADDERS: Dict[str, Tuple[Tuple[str, float, float], ...]] = {
     "both": (
         ("CPT_I8_150",     1.501,  9.35),
-        ("CURVETQ_200",    2.001, 14.66),
-        ("CURVETQ_250",    2.501, 17.50),
-        ("CURVETQ_300",    3.001, 19.65),
+        ("CURVETQ_200",    2.032, 14.66),
+        ("CURVETQ_250",    2.532, 17.50),
+        ("CURVETQ_300",    3.032, 19.65),
+        ("CURVETQ_350",    3.532, 22.10),
+        ("CURVETQ_400",    4.032, 24.65),
         ("HSQ4_UNIF_G8",   4.254, 22.20),
         ("HI6_ROW",        6.004, 31.83),
         ("HI8_ROW",        8.004, 44.03),
@@ -1580,6 +1617,7 @@ RCO_LADDERS: Dict[str, Tuple[Tuple[str, float, float], ...]] = {
         ("PRQ_I8",         2.004, 11.40),
         ("POP25_250",      2.501, 14.56),
         ("POP25_300",      3.001, 17.29),
+        ("CURVETQ_350",    3.532, 22.10),
         ("HSQ4_UNIF_G8",   4.254, 22.20),
         ("HI6_ROW",        6.004, 31.83),
         ("HI8_ROW",        8.004, 44.03),
@@ -1587,18 +1625,21 @@ RCO_LADDERS: Dict[str, Tuple[Tuple[str, float, float], ...]] = {
     ),
     "quality": (
         ("CPT_I8_150",     1.501,  9.35),
-        ("CURVETQ_200",    2.001, 14.66),
-        ("CURVETQ_250",    2.501, 17.50),
-        ("CURVETQ_300",    3.001, 19.65),
+        ("CURVETQ_200",    2.032, 14.66),
+        ("CURVETQ_250",    2.532, 17.50),
+        ("CURVETQ_300",    3.032, 19.65),
+        ("CURVETQ_350",    3.532, 22.10),
+        ("CURVETQ_400",    4.032, 24.65),
         ("HSQ4_GAUSS_G16", 4.254, 22.80),
         ("Q6_g64",         6.500, 33.40),
         ("HI8_ROW",        8.004, 44.03),
         ("L0_BF16_TOP3",  11.800, 96.00),
     ),
     "mxfp": (
-        ("CPT_FP8_200",    2.001, 12.60),
-        ("CPT_FP8_250",    2.501, 15.65),
-        ("CPT_FP8_300",    3.001, 18.60),
+        ("CPT_FP8_200",    2.032, 12.60),
+        ("CPT_FP8_250",    2.532, 15.65),
+        ("CPT_FP8_300",    3.032, 18.60),
+        ("CPT_FP8_350",    3.532, 21.10),
         ("NVFP4",          4.500, 23.10),
         ("FP6_E2M3",       6.250, 31.00),
         ("FP8_E4M3",       8.250, 31.80),

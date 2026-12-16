@@ -53,6 +53,7 @@ sioq_status_t sioq_vk_select_profile(
             return SIOQ_OK;
 
         case SIOQ_ABI_NV_SM8X:
+        case SIOQ_ABI_NV_SM89:
         case SIOQ_ABI_NV_SM90:
         case SIOQ_ABI_NV_SM100:
         case SIOQ_ABI_NV_SM12X:

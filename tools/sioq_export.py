@@ -129,9 +129,9 @@ EXPORT_TARGETS: Dict[str, Dict[str, object]] = {
         "tile_m": 128,
         "tile_n": 128,
         "tile_k": 128,
-        "allowed_tiers": BASE_FAMILY_H_ASIC | {conv.SIOQ_TIER_MXFP4, conv.SIOQ_TIER_FP6_E2M3},
+        "allowed_tiers": BASE_FAMILY_H_ASIC | {conv.SIOQ_TIER_MXFP4, conv.SIOQ_TIER_FP6_E2M3, conv.SIOQ_TIER_FP6_E3M2},
         "supports_mxfp4": True,
-        "notes": "Static Neuron systolic layout supporting HI8/HI4/FP8/MXFP4/FP6_E2M3.",
+        "notes": "Static Neuron systolic layout supporting HI8/HI4/FP8/MXFP4/FP6_E2M3/FP6_E3M2.",
     },
 }
 
@@ -145,6 +145,8 @@ TIER_NAMES: Dict[int, str] = {
     7: "PRQ_I8",
     8: "PRQ_FP4",
     10: "L0_BF16_TOP3",
+    11: "FP6_E3M2",
+    15: "AFFINE_Q8_G64",
     17: "HI8",
     18: "HSQ4",
     20: "FP6_E2M3",

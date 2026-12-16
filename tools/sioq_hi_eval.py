@@ -544,7 +544,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--self-test", action="store_true", help="Run 12-seed synthetic Gaussian & heavy-tailed gate")
     parser.add_argument("--safetensors", type=Path, help="Optional safetensors file to evaluate")
     parser.add_argument("--tensor", type=str, default=None, help="Specific tensor name inside --safetensors")
-    parser.add_argument("--rows", type=int, default=64, help="Rows to evaluate (default 64)")
+    parser.add_argument("--rows", type=int, default=128, help="Rows to evaluate (default 128, multiple of 128 for trellis)")
     parser.add_argument("--cols", type=int, default=512, help="Cols to evaluate, multiple of 128 (default 512)")
     parser.add_argument("--seeds", type=int, default=12, help="Number of seeds (default 12)")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON report path")

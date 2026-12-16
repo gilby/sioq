@@ -98,6 +98,13 @@ def pack_distributed_local(
     state_bits: int = 12,
     use_gpu: bool = False,
     hessian_diag_path: Optional[Union[str, Path]] = None,
+    hessian_full_path: Optional[Union[str, Path]] = None,
+    hessian_passes: Optional[int] = None,
+    trellis_scale: str = "tile128",
+    rate_plan_path: Optional[Union[str, Path]] = None,
+    optimize: Optional[str] = None,
+    role: str = "target",
+    target_sioq_path: Optional[Union[str, Path]] = None,
     heal_scales_out: Optional[Union[str, Path]] = None,
     shard_gib: float = 16.0,
     verify: bool = True,
@@ -139,6 +146,20 @@ def pack_distributed_local(
             cmd += ["--gpu"]
         if hessian_diag_path:
             cmd += ["--hessian-diag", str(hessian_diag_path)]
+        if hessian_full_path:
+            cmd += ["--hessian-full", str(hessian_full_path)]
+        if hessian_passes is not None:
+            cmd += ["--hessian-passes", str(hessian_passes)]
+        if trellis_scale and trellis_scale != "tile128":
+            cmd += ["--trellis-scale", str(trellis_scale)]
+        if rate_plan_path:
+            cmd += ["--rate-plan-json", str(rate_plan_path)]
+        if optimize:
+            cmd += ["--optimize", str(optimize)]
+        if role and role != "target":
+            cmd += ["--role", str(role)]
+        if target_sioq_path:
+            cmd += ["--target-sioq", str(target_sioq_path)]
         if lib_path:
             cmd += ["--lib", str(lib_path)]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -169,6 +190,13 @@ def pack_distributed_local(
         state_bits=state_bits,
         use_gpu=use_gpu,
         hessian_diag_path=hessian_diag_path,
+        hessian_full_path=hessian_full_path,
+        hessian_passes=hessian_passes,
+        trellis_scale=trellis_scale,
+        rate_plan_path=rate_plan_path,
+        optimize=optimize,
+        role=role,
+        target_sioq_path=target_sioq_path,
         heal_scales_out=heal_scales_out,
     )
     res["distributed_workers"] = n_w
@@ -188,6 +216,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--state-bits", type=int, choices=(12, 16), default=12)
     ap.add_argument("--gpu", action="store_true")
     ap.add_argument("--hessian-diag", default=None, help="Optional JSON mapping tensor names to per-channel diagonal Hessian E[x_j^2]")
+    ap.add_argument("--hessian-full", default=None, help="Optional .npz full Hessian archive (<name>.H + <name>.H_out)")
+    ap.add_argument("--hessian-passes", type=int, default=None, help="Number of monotone 2-sided LDLQ passes (default: 2 for quality/both)")
+    ap.add_argument("--trellis-scale", choices=list(pm.TRELLIS_SCALE_MODES), default="tile128", help="Trellis scale layout (tile128, row-u4-g128, g128-f16)")
+    ap.add_argument("--rate-plan-json", default=None, help="W2 per-projection MCKP rate plan JSON")
+    ap.add_argument("--optimize", choices=("both", "speed", "quality", "balanced"), default=None)
+    ap.add_argument("--role", choices=("target", "drafter"), default="target")
+    ap.add_argument("--target-sioq", default=None)
     ap.add_argument("--heal-scales", default=None, help="Optional output path for post-pack .sioq-scales calibration overlay")
     ap.add_argument("--local-workers", type=int, default=2, help="Number of local worker processes")
     ap.add_argument("--workers", default=None, help="Comma-separated remote node:weight list (requires --lock-owner)")
@@ -239,6 +274,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         state_bits=args.state_bits,
         use_gpu=args.gpu,
         hessian_diag_path=args.hessian_diag,
+        hessian_full_path=args.hessian_full,
+        hessian_passes=args.hessian_passes,
+        trellis_scale=args.trellis_scale,
+        rate_plan_path=args.rate_plan_json,
+        optimize=args.optimize,
+        role=args.role,
+        target_sioq_path=args.target_sioq,
         heal_scales_out=args.heal_scales,
         shard_gib=args.shard_gib,
         verify=args.verify,

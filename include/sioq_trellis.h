@@ -130,8 +130,12 @@ sioq_status_t sioq_trellis_decode_matrix_norot(const uint8_t *striped,
  * ========================================================================= */
 
 typedef struct {
-    float damp_ratio;      /* diagonal damping fraction of mean(diag(H)), default 0.01f */
-    bool  use_block_ldl;   /* true = LDL^T block feedback (QTIP/GPTQ style) */
+    float             damp_ratio;      /* diagonal damping fraction of mean(diag(H)), default 0.01f */
+    bool              use_block_ldl;   /* true = LDL^T block feedback (QTIP/GPTQ style) */
+    uint32_t          num_passes;      /* 0 or 1 = legacy 1-pass; >=2 = monotone Gauss-Seidel N-pass LDLQ */
+    sioq_scale_mode_t scale_mode;      /* 0 or TILE128_FP16 = legacy; TRELLIS_ROW_U4_G128 (17) or G128_F16 (18) */
+    bool              no_rotation;     /* false = ROT_H128 (default); true = ROT_NONE (CurveTQ) */
+    const double     *diag_h_out;      /* optional [rows] diagonal output-channel weights when H_out == NULL */
 } sioq_hessian_cfg_t;
 
 typedef struct {
@@ -160,6 +164,82 @@ sioq_status_t sioq_hessian_quantize_matrix(const float *W,
                                            uint16_t *out_tile_scales_f16,
                                            uint16_t *out_open_seeds,
                                            sioq_hessian_stats_t *out_stats);
+
+/* v0.9.5: Two-sided H_in [cols x cols] + optional shared residual-stream H_out [rows x rows]
+ * LDLQ trellis quantization with live-diagonal damping & dead-column zeroing (+0 B wire overhead).
+ * H_out_rows_x_rows may be NULL (falls back to single-sided H_in LDLQ). */
+sioq_status_t sioq_hessian_quantize_matrix_2sided(const float *W,
+                                                  const double *H_in_cols_x_cols,
+                                                  const double *H_out_rows_x_rows,
+                                                  uint32_t rows, uint32_t cols,
+                                                  const sioq_trellis_cfg_t *tcfg,
+                                                  const sioq_hessian_cfg_t *hcfg,
+                                                  uint64_t rot_seed_left,
+                                                  uint64_t rot_seed_right,
+                                                  uint8_t *out_striped,
+                                                  uint16_t *out_tile_scales_f16,
+                                                  uint16_t *out_open_seeds,
+                                                  sioq_hessian_stats_t *out_stats);
+
+/* v0.9.6+ W1: Unified N-pass monotone Gauss-Seidel two-sided H_in/H_out LDLQ trellis encoder
+ * supporting TILE128_FP16, TRELLIS_ROW_U4_G128 (17), and TRELLIS_G128_F16 (18), optional
+ * ROT_NONE (CurveTQ), and optional diag_h_out fallback when full H_out is NULL.
+ * out_scales byte capacity must match scale_mode:
+ *   TILE128_FP16:    (rows/128)*(cols/128)*2 B
+ *   ROW_U4_G128:     sioq_trellis_g128_scale_bytes(rows, cols, SIOQ_SCALE_TRELLIS_ROW_U4_G128)
+ *   G128_F16:        sioq_trellis_g128_scale_bytes(rows, cols, SIOQ_SCALE_TRELLIS_G128_F16) */
+sioq_status_t sioq_hessian_quantize_matrix_ex(const float *W,
+                                              const double *H_in_cols_x_cols,
+                                              const double *H_out_rows_x_rows,
+                                              uint32_t rows, uint32_t cols,
+                                              const sioq_trellis_cfg_t *tcfg,
+                                              const sioq_hessian_cfg_t *hcfg,
+                                              uint64_t rot_seed_left,
+                                              uint64_t rot_seed_right,
+                                              uint8_t *out_striped,
+                                              uint8_t *out_scales,
+                                              uint16_t *out_open_seeds,
+                                              sioq_hessian_stats_t *out_stats);
+
+/* v0.9.5: Full-matrix H_in [cols x cols] LDLQ error-feedback encoder for HSQ4 (Unif-G8 / Gauss-G16).
+ * Uses live-diagonal damping & dead-column zeroing; emits standard wire-compatible SIOQ_TIER_HSQ4. */
+sioq_status_t sioq_hsq4_hessian_encode_packed(const float *W,
+                                              const double *H_in_cols_x_cols,
+                                              uint32_t rows, uint32_t cols,
+                                              sioq_scale_mode_t scale_mode,
+                                              sioq_rotation_t rot_mode,
+                                              uint64_t rot_seed,
+                                              float damp_ratio,
+                                              uint8_t *out_codes,
+                                              uint8_t *out_scales);
+
+/* v0.9.5: Per-K=128 block-scaled trellis matrix encoder/decoder supporting both:
+ *   - SIOQ_SCALE_TRELLIS_G128_F16 (16):     [rows * (cols/128)] uint16_t FP16 scales (+0.125 bpw)
+ *   - SIOQ_SCALE_TRELLIS_ROW_U4_G128 (17):  [rows FP16 super | rows * ((cols/128 + 1)/2) packed U4] (+0.03125 bpw)
+ * Supports ROT_NONE (CurveTQ) and ROT_H128 (2-sided FWHT-128), plus optional h_diag[cols]. */
+size_t sioq_trellis_g128_scale_bytes(uint32_t rows, uint32_t cols, sioq_scale_mode_t scale_mode);
+
+sioq_status_t sioq_trellis_encode_matrix_g128(const float *W,
+                                              const float *h_diag,
+                                              uint32_t rows, uint32_t cols,
+                                              const sioq_trellis_cfg_t *cfg,
+                                              sioq_scale_mode_t scale_mode,
+                                              sioq_rotation_t rot_mode,
+                                              uint64_t rot_seed_left,
+                                              uint64_t rot_seed_right,
+                                              uint8_t *out_striped,
+                                              uint8_t *out_scales,
+                                              sioq_trellis_stats_t *out_stats);
+
+sioq_status_t sioq_trellis_decode_matrix_g128(const uint8_t *striped,
+                                              const uint8_t *scales,
+                                              uint32_t rows, uint32_t cols,
+                                              const sioq_trellis_cfg_t *cfg,
+                                              sioq_scale_mode_t scale_mode,
+                                              sioq_rotation_t rot_mode,
+                                              uint64_t rot_seed_left,
+                                              uint64_t rot_seed_right,
+                                              float *out_W);
 
 /* =========================================================================
  * SIOQ v0.9.3: Tier 0 Zero-Wire-Change Encoder Upgrades (0% Runtime Cost)

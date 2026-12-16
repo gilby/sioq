@@ -50,8 +50,8 @@ except ImportError:
 
 SIOQ_MAGIC_V8 = 0x31303030514F4953  # b"SIOQ0001" little-endian
 SIOQ_VERSION_MAJOR = 9
-SIOQ_VERSION_MINOR = 3
-SIOQ_VERSION_STR = "0.9.3"
+SIOQ_VERSION_MINOR = 6
+SIOQ_VERSION_STR = "0.9.6"
 SIOQ_HEADER_BYTES = 256
 SIOQ_DESC_BYTES = 256
 SIOQ_MAX_NAME_LEN = 128
@@ -62,11 +62,20 @@ SIOQ_PROFILE_L0_LOSSLESS = 0
 SIOQ_HDR_FLAG_WEIGHTS_SHA256 = 1 << 20
 SIOQ_HDR_FLAG_HAS_AUX_OPTIONAL = 1 << 23
 
+SIOQ_ABI_FLAG_CDNA3_FNUZ = 1 << 0
+SIOQ_ABI_FLAG_DISCRETE_STAGING = 1 << 1
+SIOQ_ABI_FLAG_FP6_SPLIT_4_2 = 1 << 2
+SIOQ_ABI_FLAGS_KNOWN_MASK = (
+    SIOQ_ABI_FLAG_CDNA3_FNUZ | SIOQ_ABI_FLAG_DISCRETE_STAGING | SIOQ_ABI_FLAG_FP6_SPLIT_4_2
+)
+
 SIOQ_TIER_NATIVE_BF16 = 0
 SIOQ_TIER_NATIVE_FP16 = 1
 SIOQ_TIER_NATIVE_FP32 = 2
 SIOQ_TIER_FP8_E4M3 = 3
 SIOQ_TIER_NVFP4 = 5
+SIOQ_TIER_FP6_E3M2 = 11
+SIOQ_TIER_AFFINE_Q8_G64 = 15
 SIOQ_TIER_FP6_E2M3 = 20
 SIOQ_TIER_AUX_BLOB = 25
 
@@ -88,6 +97,13 @@ ABI_SPECS: Dict[str, Tuple[int, int]] = {
     "sm8x": (5, 4096),
     "sm70": (6, 4096),
     "sm100": (7, 4096),
+    "sm90": (8, 4096),
+    "cdna3": (9, 4096),
+    "cdna4": (10, 4096),
+    "rdna4": (11, 4096),
+    "xe2": (12, 4096),
+    "sm89": (13, 4096),
+    "canonical": (16, 4096),
 }
 
 DTYPE_BYTES: Dict[str, int] = {
@@ -127,6 +143,8 @@ _COPY_CHUNK = 8 * 1024 * 1024  # 8 MiB streaming copy chunk
 # Metadata / config files copied to destination directory (never .safetensors/.cache/SHA256SUMS/README.md)
 _COPY_EXACT = {
     "config.json",
+    "configuration.json",
+    "hf_quant_config.json",
     "generation_config.json",
     "preprocessor_config.json",
     "video_preprocessor_config.json",
@@ -143,9 +161,10 @@ _COPY_EXACT = {
     "engram-token-map.bin",
     "engram-token-map.bin.json",
 }
+_COPY_DIRS = {"encoding", "tokenizer-compat", "tiktoken"}
 _COPY_PREFIXES = ("tokenizer", "chat_template", "LICENSE", "NOTICE")
 _COPY_SUFFIXES = (".jinja", ".tiktoken")
-_NEVER_COPY_EXACT = {"SHA256SUMS", "README.md", "model.safetensors.index.json"}
+_NEVER_COPY_EXACT = {"SHA256SUMS", "README.md", "model.safetensors.index.json", "model.sioq.index.json"}
 
 
 # =============================================================================
@@ -238,6 +257,101 @@ def _load_fast_crc32c() -> Callable[[bytes | bytearray | memoryview, int], int]:
 
 
 crc32c = _load_fast_crc32c()
+
+
+def pack_fp6_split_4_2(raw_3b: bytes, rows: int, cols: int) -> bytes:
+    """Bijective row-planar 4+2 split-plane FP6 transform (matches sioq_fp6_pack_split_4_2 bit-for-bit)."""
+    if (cols % 4) != 0:
+        raise ValueError(f"FP6 split-4-2 requires cols % 4 == 0, got {cols}")
+    row_bytes = (cols // 4) * 3
+    if len(raw_3b) != rows * row_bytes:
+        raise ValueError(f"FP6 split-4-2 length mismatch: {len(raw_3b)} != {rows * row_bytes}")
+    if _np is not None:
+        arr = _np.frombuffer(raw_3b, dtype=_np.uint8).reshape(rows, cols // 4, 3).astype(_np.uint32)
+        b24 = arr[:, :, 0] | (arr[:, :, 1] << 8) | (arr[:, :, 2] << 16)
+        c0 = b24 & 0x3F
+        c1 = (b24 >> 6) & 0x3F
+        c2 = (b24 >> 12) & 0x3F
+        c3 = (b24 >> 18) & 0x3F
+        lo = _np.empty((rows, cols // 4, 2), dtype=_np.uint8)
+        lo[:, :, 0] = (c0 & 0x0F) | ((c1 & 0x0F) << 4)
+        lo[:, :, 1] = (c2 & 0x0F) | ((c3 & 0x0F) << 4)
+        hi = (
+            ((c0 >> 4) & 3)
+            | (((c1 >> 4) & 3) << 2)
+            | (((c2 >> 4) & 3) << 4)
+            | (((c3 >> 4) & 3) << 6)
+        ).astype(_np.uint8)
+        out = _np.concatenate([lo.reshape(rows, cols // 2), hi], axis=1)
+        return out.tobytes()
+    out_b = bytearray(rows * row_bytes)
+    lo_bytes = cols // 2
+    n_grp4 = cols // 4
+    for r in range(rows):
+        base = r * row_bytes
+        lo_base = base
+        hi_base = base + lo_bytes
+        for g in range(n_grp4):
+            p = base + g * 3
+            b24 = raw_3b[p] | (raw_3b[p + 1] << 8) | (raw_3b[p + 2] << 16)
+            c0 = b24 & 0x3F
+            c1 = (b24 >> 6) & 0x3F
+            c2 = (b24 >> 12) & 0x3F
+            c3 = (b24 >> 18) & 0x3F
+            out_b[lo_base + g * 2 + 0] = (c0 & 0x0F) | ((c1 & 0x0F) << 4)
+            out_b[lo_base + g * 2 + 1] = (c2 & 0x0F) | ((c3 & 0x0F) << 4)
+            out_b[hi_base + g] = (
+                ((c0 >> 4) & 3)
+                | (((c1 >> 4) & 3) << 2)
+                | (((c2 >> 4) & 3) << 4)
+                | (((c3 >> 4) & 3) << 6)
+            )
+    return bytes(out_b)
+
+
+def unpack_fp6_split_4_2(raw_split: bytes, rows: int, cols: int) -> bytes:
+    """Inverse of pack_fp6_split_4_2 (matches sioq_fp6_unpack_split_4_2 bit-for-bit)."""
+    if (cols % 4) != 0:
+        raise ValueError(f"FP6 unpack-4-2 requires cols % 4 == 0, got {cols}")
+    row_bytes = (cols // 4) * 3
+    if len(raw_split) != rows * row_bytes:
+        raise ValueError(f"FP6 unpack-4-2 length mismatch: {len(raw_split)} != {rows * row_bytes}")
+    lo_bytes = cols // 2
+    if _np is not None:
+        arr = _np.frombuffer(raw_split, dtype=_np.uint8).reshape(rows, row_bytes)
+        lo = arr[:, :lo_bytes].reshape(rows, cols // 4, 2).astype(_np.uint32)
+        hi = arr[:, lo_bytes:].astype(_np.uint32)
+        l0, l1 = lo[:, :, 0], lo[:, :, 1]
+        c0 = (l0 & 0x0F) | (((hi >> 0) & 3) << 4)
+        c1 = (l0 >> 4) | (((hi >> 2) & 3) << 4)
+        c2 = (l1 & 0x0F) | (((hi >> 4) & 3) << 4)
+        c3 = (l1 >> 4) | (((hi >> 6) & 3) << 4)
+        b24 = c0 | (c1 << 6) | (c2 << 12) | (c3 << 18)
+        out = _np.empty((rows, cols // 4, 3), dtype=_np.uint8)
+        out[:, :, 0] = b24 & 0xFF
+        out[:, :, 1] = (b24 >> 8) & 0xFF
+        out[:, :, 2] = (b24 >> 16) & 0xFF
+        return out.tobytes()
+    out_b = bytearray(rows * row_bytes)
+    n_grp4 = cols // 4
+    for r in range(rows):
+        base = r * row_bytes
+        lo_base = base
+        hi_base = base + lo_bytes
+        for g in range(n_grp4):
+            l0 = raw_split[lo_base + g * 2 + 0]
+            l1 = raw_split[lo_base + g * 2 + 1]
+            h = raw_split[hi_base + g]
+            c0 = (l0 & 0x0F) | (((h >> 0) & 3) << 4)
+            c1 = (l0 >> 4) | (((h >> 2) & 3) << 4)
+            c2 = (l1 & 0x0F) | (((h >> 4) & 3) << 4)
+            c3 = (l1 >> 4) | (((h >> 6) & 3) << 4)
+            b24 = c0 | (c1 << 6) | (c2 << 12) | (c3 << 18)
+            p = base + g * 3
+            out_b[p + 0] = b24 & 0xFF
+            out_b[p + 1] = (b24 >> 8) & 0xFF
+            out_b[p + 2] = (b24 >> 16) & 0xFF
+    return bytes(out_b)
 
 
 # =============================================================================
@@ -457,6 +571,7 @@ def pack_header(
     weights_sha256: bytes,
     layout_abi: int,
     payload_align_bytes: int,
+    abi_flags: int = 0,
 ) -> bytes:
     raw_zero = _HDR_STRUCT.pack(
         SIOQ_MAGIC_V8,
@@ -481,7 +596,7 @@ def pack_header(
         0,
         0,
         0,
-        0,
+        abi_flags & 0xFFFF,
         b"\x00" * 72,
     )
     crc = crc32c(raw_zero, 0)
@@ -555,6 +670,7 @@ class SourceTensor:
         "src_path",
         "src_offset",
         "src_nbytes",
+        "src_fp6_split_4_2",
         "out_dtype",
         "out_shape",
         "out_nbytes",
@@ -573,6 +689,7 @@ class SourceTensor:
         src_path: Path,
         src_offset: int,
         src_nbytes: int,
+        src_fp6_split_4_2: bool = False,
     ) -> None:
         self.name = name
         self.dtype = dtype
@@ -580,6 +697,7 @@ class SourceTensor:
         self.src_path = src_path
         self.src_offset = src_offset
         self.src_nbytes = src_nbytes
+        self.src_fp6_split_4_2 = src_fp6_split_4_2
         self.out_dtype = dtype
         self.out_shape = list(shape)
         self.out_nbytes = src_nbytes
@@ -590,16 +708,42 @@ class SourceTensor:
         self.e2m3_weight_tensor: Optional["SourceTensor"] = None
 
 
-def _read_safetensors_header(sf_path: Path) -> Tuple[Dict[str, Any], int]:
+def _read_safetensors_header(sf_path: Path) -> Tuple[Dict[str, Any], int, int]:
+    """Read header from either a `.safetensors` shard or a `__sioq_tensor_meta__` `.sioq` shard.
+    Returns `(header_dict, data_base_offset, src_abi_flags)`."""
     file_size = sf_path.stat().st_size
     if file_size < 8:
-        raise ValueError(f"Truncated safetensors file: {sf_path}")
+        raise ValueError(f"Truncated shard file: {sf_path}")
     with open(sf_path, "rb") as f:
-        hdr_len = struct.unpack("<Q", f.read(8))[0]
+        prefix = f.read(8)
+        if struct.unpack("<Q", prefix)[0] == SIOQ_MAGIC_V8:
+            if file_size < SIOQ_HEADER_BYTES:
+                raise ValueError(f"Truncated SIOQ header: {sf_path}")
+            f.seek(0)
+            raw_hdr = f.read(SIOQ_HEADER_BYTES)
+            fields = _HDR_STRUCT.unpack(raw_hdr)
+            tensor_cnt = fields[7]
+            table_off = fields[9]
+            src_abi_flags = fields[22]
+            f.seek(table_off)
+            table = f.read(tensor_cnt * SIOQ_DESC_BYTES)
+            meta_off = meta_len = 0
+            for i in range(tensor_cnt):
+                d = _DESC_STRUCT.unpack(table[i * SIOQ_DESC_BYTES : (i + 1) * SIOQ_DESC_BYTES])
+                dname = d[0].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+                if d[2] == SIOQ_TIER_AUX_BLOB and dname == SIOQ_META_NAME:
+                    meta_off, meta_len = d[13], d[14]
+                    break
+            if meta_len == 0:
+                raise ValueError(f"Source .sioq shard missing __sioq_tensor_meta__: {sf_path}")
+            f.seek(meta_off)
+            hdr = json.loads(f.read(meta_len).decode("utf-8"))
+            return hdr, 0, src_abi_flags
+        hdr_len = struct.unpack("<Q", prefix)[0]
         if hdr_len > file_size - 8 or hdr_len > 100_000_000:
             raise ValueError(f"Invalid safetensors header length {hdr_len} in {sf_path}")
         hdr = json.loads(f.read(hdr_len).decode("utf-8"))
-    return hdr, 8 + hdr_len
+    return hdr, 8 + hdr_len, 0
 
 
 def _discover_source_shards(
@@ -607,34 +751,36 @@ def _discover_source_shards(
     exclude_files: Sequence[str],
 ) -> Tuple[List[Path], Optional[Dict[str, str]]]:
     excl = set(exclude_files)
-    idx_path = input_dir / "model.safetensors.index.json"
-    weight_map: Optional[Dict[str, str]] = None
-    if idx_path.is_file():
-        doc = json.loads(idx_path.read_text(encoding="utf-8"))
-        wm = doc.get("weight_map")
-        if isinstance(wm, dict) and wm:
-            weight_map = {str(k): str(v) for k, v in wm.items()}
-            seen: Set[str] = set()
-            shards: List[Path] = []
-            for rel in sorted(set(weight_map.values())):
-                if rel in excl or Path(rel).name in excl:
-                    continue
-                if rel not in seen:
-                    seen.add(rel)
-                    p = input_dir / rel
-                    if not p.is_file():
-                        raise FileNotFoundError(f"Indexed shard missing: {p}")
-                    shards.append(p)
-            return shards, weight_map
+    for idx_name in ("model.safetensors.index.json", "model.sioq.index.json"):
+        idx_path = input_dir / idx_name
+        if idx_path.is_file():
+            doc = json.loads(idx_path.read_text(encoding="utf-8"))
+            wm = doc.get("weight_map")
+            if isinstance(wm, dict) and wm:
+                weight_map = {str(k): str(v) for k, v in wm.items()}
+                seen: Set[str] = set()
+                shards: List[Path] = []
+                for rel in sorted(set(weight_map.values())):
+                    if rel in excl or Path(rel).name in excl:
+                        continue
+                    if rel not in seen:
+                        seen.add(rel)
+                        p = input_dir / rel
+                        if not p.is_file():
+                            raise FileNotFoundError(f"Indexed shard missing: {p}")
+                        shards.append(p)
+                if shards:
+                    return shards, weight_map
 
     shards = []
-    for p in sorted(input_dir.glob("*.safetensors")):
-        if p.name in excl:
-            continue
-        shards.append(p)
-    if not shards:
-        raise FileNotFoundError(f"No .safetensors files found in {input_dir}")
-    return shards, None
+    for pattern in ("*.safetensors", "*.sioq"):
+        for p in sorted(input_dir.glob(pattern)):
+            if p.name in excl:
+                continue
+            shards.append(p)
+        if shards:
+            return shards, None
+    raise FileNotFoundError(f"No .safetensors or .sioq files found in {input_dir}")
 
 
 def _scan_source_tensors(
@@ -651,7 +797,8 @@ def _scan_source_tensors(
 
     for sp in shard_paths:
         rel_str = sp.relative_to(input_dir).as_posix()
-        hdr, data_start = _read_safetensors_header(sp)
+        hdr, data_start, src_abi_flags = _read_safetensors_header(sp)
+        src_is_split = (src_abi_flags & SIOQ_ABI_FLAG_FP6_SPLIT_4_2) != 0
         if isinstance(hdr.get("__metadata__"), dict):
             for k, v in hdr["__metadata__"].items():
                 src_meta.setdefault(str(k), str(v))
@@ -680,9 +827,31 @@ def _scan_source_tensors(
                 src_path=sp,
                 src_offset=data_start + off0,
                 src_nbytes=off1 - off0,
+                src_fp6_split_4_2=src_is_split,
             )
             tensors.append(st_obj)
             by_name[name] = st_obj
+
+    # Detect existing pre-packed FP6 E2M3 tensors (e.g. when upgrading a v0.9.3 .sioq pack to v0.9.6 split 4+2)
+    existing_e2m3 = 0
+    for t in tensors:
+        if t.name.endswith(".weight") and t.dtype == "U8" and len(t.shape) == 2 and t.shape[0] > 0 and t.shape[1] > 0:
+            scale_name = t.name[: -len(".weight")] + ".weight_scale"
+            sc = by_name.get(scale_name)
+            if (
+                sc is not None
+                and sc.dtype in ("U8", "F8_E8M0")
+                and len(sc.shape) == 2
+                and sc.shape[0] == t.shape[0]
+                and sc.shape[1] > 0
+                and t.shape[1] == sc.shape[1] * 24
+            ):
+                t.tier = SIOQ_TIER_FP6_E2M3
+                t.scale_mode = SIOQ_SCALE_UE8M0_RAW
+                t.rate_q4 = 25
+                existing_e2m3 += 1
+    if existing_e2m3 > 0:
+        src_meta["sioq_e2m3_tensors"] = str(existing_e2m3)
 
     if prequant_e2m3:
         e2m3_count = 0
@@ -736,7 +905,7 @@ def copy_checkpoint_metadata(input_dir: Path, output_dir: Path) -> List[str]:
     if input_dir.resolve() == output_dir.resolve():
         return copied
     for item in sorted(input_dir.iterdir()):
-        if item.is_dir() and item.name == "encoding":
+        if item.is_dir() and item.name in _COPY_DIRS:
             dst_sub = output_dir / item.name
             if dst_sub.exists():
                 shutil.rmtree(dst_sub)
@@ -837,6 +1006,7 @@ def _write_one_shard(
     max_shard_bytes: int,
     source_sha256: bytes,
     shard_meta: Dict[str, str],
+    fp6_split_4_2: bool = False,
 ) -> Tuple[bytes, int]:
     """Stream-write one SIOQ0001 shard atomically; returns (weights_sha256_bytes, file_bytes)."""
     payload_offset, meta_json, offsets, total_size = _build_shard_layout(shard_tensors, align, shard_meta)
@@ -910,6 +1080,8 @@ def _write_one_shard(
                         raise IOError(f"Short read for {sc.name} in {sc.src_path}")
 
                     e2_codes, e2_scales = quantize_mxfp8_to_e2m3(raw_w, raw_s, t.shape[0], t.shape[1])
+                    if fp6_split_4_2:
+                        e2_codes = pack_fp6_split_4_2(e2_codes, t.shape[0], t.shape[1])
                     assert len(e2_codes) == t.out_nbytes and len(e2_scales) == sc.out_nbytes
                     e2m3_scale_cache[sc.name] = e2_scales
                     out_f.write(e2_codes)
@@ -917,6 +1089,28 @@ def _write_one_shard(
                     t_crc = crc32c(e2_codes, 0)
                     weights_hasher.update(e2_codes)
                     rows, cols = t.shape[0], t.shape[1]
+                elif t.tier == SIOQ_TIER_FP6_E2M3 and (fp6_split_4_2 != t.src_fp6_split_4_2):
+                    # Convert existing FP6_E2M3 payload between canonical 3B/4 and v0.9.6 split 4+2
+                    sf = open_srcs.get(t.src_path)
+                    if sf is None:
+                        sf = open(t.src_path, "rb")
+                        open_srcs[t.src_path] = sf
+                    sf.seek(t.src_offset)
+                    raw_fp6 = sf.read(t.src_nbytes)
+                    if len(raw_fp6) != t.src_nbytes:
+                        raise IOError(f"Short read for {t.name} in {t.src_path}")
+                    n_rows = t.out_shape[0]
+                    k_cols = (t.out_shape[1] // 3) * 4
+                    conv = (
+                        pack_fp6_split_4_2(raw_fp6, n_rows, k_cols)
+                        if fp6_split_4_2
+                        else unpack_fp6_split_4_2(raw_fp6, n_rows, k_cols)
+                    )
+                    out_f.write(conv)
+                    pos += len(conv)
+                    t_crc = crc32c(conv, 0)
+                    weights_hasher.update(conv)
+                    rows, cols = n_rows, k_cols
                 elif t.name in e2m3_scale_cache:
                     e2_scales = e2m3_scale_cache.pop(t.name)
                     out_f.write(e2_scales)
@@ -965,6 +1159,7 @@ def _write_one_shard(
             assert pos == total_size
 
             wt_sha = weights_hasher.digest()
+            hdr_abi_flags = SIOQ_ABI_FLAG_FP6_SPLIT_4_2 if fp6_split_4_2 else 0
             hdr = pack_header(
                 shard_index=shard_index,
                 shard_count=shard_count,
@@ -978,6 +1173,7 @@ def _write_one_shard(
                 weights_sha256=wt_sha,
                 layout_abi=abi_enum,
                 payload_align_bytes=align,
+                abi_flags=hdr_abi_flags,
             )
             out_f.seek(0)
             out_f.write(hdr)
@@ -1026,13 +1222,19 @@ def verify_sioq_shard(shard_path: Path, expected_align: Optional[int] = None) ->
             _draft_sha,
             layout_abi,
             align_bytes,
-            *_rest,
+            _tile_m,
+            _tile_n,
+            _tile_k,
+            abi_flags,
+            _reserved,
         ) = fields
 
         if magic != SIOQ_MAGIC_V8:
             raise ValueError(f"{shard_path}: bad magic 0x{magic:016x}")
         if ver_maj not in (8, 9) or ver_min != SIOQ_VERSION_MINOR:
             raise ValueError(f"{shard_path}: unexpected version {ver_maj}.{ver_min}")
+        if (abi_flags & ~SIOQ_ABI_FLAGS_KNOWN_MASK) != 0:
+            raise ValueError(f"{shard_path}: unknown abi_flags 0x{abi_flags:04x}")
         if hdr_bytes != SIOQ_HEADER_BYTES:
             raise ValueError(f"{shard_path}: unexpected header_bytes {hdr_bytes}")
         zeroed = raw_hdr[:68] + b"\x00\x00\x00\x00" + raw_hdr[72:]
@@ -1123,6 +1325,7 @@ def verify_sioq_shard(shard_path: Path, expected_align: Optional[int] = None) ->
         "shard_index": shard_idx,
         "shard_count": shard_cnt,
         "layout_abi": layout_abi,
+        "abi_flags": abi_flags,
         "payload_align_bytes": align_bytes,
         "tensor_count": len(ranges),
         "file_bytes": file_size,
@@ -1141,6 +1344,7 @@ def pack_checkpoint(
     skip_substrs: Sequence[str] = (),
     exclude_files: Sequence[str] = (),
     prequant_e2m3: bool = False,
+    fp6_split_4_2: bool = False,
     in_place_replace: bool = False,
     verify: bool = True,
     quiet: bool = False,
@@ -1202,6 +1406,7 @@ def pack_checkpoint(
                 "version": SIOQ_VERSION_STR,
                 "layout_abi": abi,
                 "payload_align_bytes": str(align),
+                "fp6_split_4_2": "true" if fp6_split_4_2 else "false",
             }
         )
         wt_sha, fbytes = _write_one_shard(
@@ -1214,6 +1419,7 @@ def pack_checkpoint(
             max_shard_bytes,
             source_sha256,
             shard_meta,
+            fp6_split_4_2=fp6_split_4_2,
         )
         global_weights_hasher.update(wt_sha)
         total_file_bytes += fbytes
@@ -1253,6 +1459,7 @@ def pack_checkpoint(
             "weights_sha256": global_wt_hex,
             "total_size": total_payload_bytes,
             "prequant_e2m3": prequant_e2m3,
+            "fp6_split_4_2": fp6_split_4_2,
         },
         "weight_map": weight_map,
     }
@@ -1426,6 +1633,38 @@ def run_self_test() -> int:
         sdtype, sshape, sraw, _ = _read_sioq_tensor_bytes(e2_shard, "model.layers.0.linear.weight_scale")
         assert sdtype == "U8" and sshape == [n_test, k_test // 32] and sraw == pure_s
 
+        # 4b. sm12x v0.9.6 --fp6-split-4-2 + .sioq -> .sioq round-trip (split <-> canonical)
+        out_split = root / "out_sm12x_split"
+        res_split = pack_checkpoint(
+            out_sm12x,
+            out_split,
+            abi="sm12x",
+            fp6_split_4_2=True,
+            verify=True,
+            quiet=True,
+        )
+        assert res_split["shards"][0]["abi_flags"] == SIOQ_ABI_FLAG_FP6_SPLIT_4_2
+        idx_sp = json.loads((out_split / "model.sioq.index.json").read_text(encoding="utf-8"))
+        sp_shard = out_split / idx_sp["weight_map"]["model.layers.0.linear.weight"]
+        _, _, sp_raw, _ = _read_sioq_tensor_bytes(sp_shard, "model.layers.0.linear.weight")
+        assert sp_raw == pack_fp6_split_4_2(pure_c, n_test, k_test)
+        assert unpack_fp6_split_4_2(sp_raw, n_test, k_test) == pure_c
+
+        out_back = root / "out_sm70_canonical"
+        res_back = pack_checkpoint(
+            out_split,
+            out_back,
+            abi="sm70",
+            fp6_split_4_2=False,
+            verify=True,
+            quiet=True,
+        )
+        assert res_back["shards"][0]["abi_flags"] == 0
+        idx_bk = json.loads((out_back / "model.sioq.index.json").read_text(encoding="utf-8"))
+        bk_shard = out_back / idx_bk["weight_map"]["model.layers.0.linear.weight"]
+        _, _, bk_raw, _ = _read_sioq_tensor_bytes(bk_shard, "model.layers.0.linear.weight")
+        assert bk_raw == pure_c
+
         # 5. Corruption detection (header CRC and payload CRC must fail closed)
         corrupt = out_sm12x / "corrupt.sioq"
         raw_bytes = bytearray(e2_shard.read_bytes())
@@ -1522,6 +1761,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Pre-quantize MXFP8 dense/HC/lm_head projections into SiOQ row-major OCP FP6 E2M3 (bit-exact to CUDA e2m3.zig)",
     )
     p.add_argument(
+        "--fp6-split-4-2",
+        action="store_true",
+        help="Emit v0.9.6 row-planar split 4+2 FP6 E2M3 payload and set SIOQ_ABI_FLAG_FP6_SPLIT_4_2 (for sm12x)",
+    )
+    p.add_argument(
         "--in-place-replace",
         action="store_true",
         help="Remove each converted source .safetensors shard immediately after its .sioq shard is CRC32C-verified",
@@ -1554,6 +1798,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         skip_substrs=args.skip_substr,
         exclude_files=args.exclude_file,
         prequant_e2m3=args.prequant_e2m3,
+        fp6_split_4_2=args.fp6_split_4_2,
         in_place_replace=args.in_place_replace,
         verify=args.verify,
         quiet=args.quiet,

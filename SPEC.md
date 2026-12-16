@@ -1,6 +1,6 @@
 # SiOQ Binary Format & Arithmetic Specification
 
-**Version:** `0.9.3` *(wire container ABI `0.9.3`: magic `"SIOQ0001"`, `version_major = 9`, `version_minor = 3`; reader backward-compatible with `v0.5` `"SIOQ0000"` and `v0.6..v0.9` `"SIOQ0001"` 256-byte headers/descriptors)*  
+**Version:** `0.9.6` *(wire container ABI `0.9.6`: magic `"SIOQ0001"`, `version_major = 9`, `version_minor = 6`; reader backward-compatible with `v0.5` `"SIOQ0000"` and `v0.6..v0.9` `"SIOQ0001"` 256-byte headers/descriptors)*  
 **Positioning:** SiOQ is a **zero-copy mmap weight format and mixed-precision packaging/kernel** specification designed to stay strictly hardware- and model-agnostic at the container layer while cleanly separating canonical quantization math (`Family H` & `Family T`), silicon ISA tile ABIs (`layout_abi`), offline static-graph export targets (`sioq_export_graph`), and companion sidecars (`.sioq-kv`, `.sioq-scales`, `.sioq-hi`).  
 **Normative Source of Truth:** [`include/sioq_format.h`](include/sioq_format.h) and [`include/sioq_kv_cache.h`](include/sioq_kv_cache.h) are normative for all binary constants, struct layouts, bitmasks, and enum IDs. [`tests/test_spec_sync.py`](tests/test_spec_sync.py) enforces 1:1 parity across `SPEC.md`, `include/sioq_format.h`, `tools/sioq_convert.py`, and `zig/sioq_loader.zig` in CI. Hardware and model serving receipts live separately in [`BENCHMARKS.md`](BENCHMARKS.md).
 
@@ -22,7 +22,7 @@ GPU drivers and operating systems enforce per-buffer mapping limits and distinct
 
 Every non-empty payload slice (`data`, `scales`, `aux`) begins at an offset aligned to `payload_align_bytes`, whose default is determined by `sioq_abi_default_align(layout_abi)`:
 - **`16,384 B`** (`16 KiB`) for `SIOQ_ABI_DEFAULT (0)`, `SIOQ_ABI_APPLE_NAX (1)`, and `SIOQ_ABI_APPLE_MSIMD (2)` (direct `MTLDevice.newBufferWithBytesNoCopy`).
-- **`4,096 B`** (`4 KiB`) for `SIOQ_ABI_NV_SM12X (3)` through `SIOQ_ABI_INTEL_XE2 (12)` and `SIOQ_ABI_CANONICAL (16)` (`mmap()` + `hipHostRegisterMapped`, chunked VRAM staging, or opt-in `cudaHostRegisterMapped`).
+- **`4,096 B`** (`4 KiB`) for `SIOQ_ABI_NV_SM12X (3)` through `SIOQ_ABI_NV_SM89 (13)` and `SIOQ_ABI_CANONICAL (16)` (`mmap()` + `hipHostRegisterMapped`, chunked VRAM staging, or opt-in `cudaHostRegisterMapped`).
 
 ### 1.1 File Header (`sioq_file_header_t`, 256 Bytes Packed, Little-Endian)
 
@@ -30,7 +30,7 @@ Every non-empty payload slice (`data`, `scales`, `aux`) begins at an offset alig
 | ---: | ---: | :--- | :--- |
 | `0` | `8` | `magic` | `0x31303030514F4953` (`"SIOQ0001"` LE, `v0.6..v0.9`; `v0.5` `"SIOQ0000"` accepted on read) |
 | `8` | `2` | `version_major` | `5`, `6`, `7`, `8`, or `9` (pre-1.0 semantic version `0.{major}.{minor}`) |
-| `10` | `2` | `version_minor` | `3` for `0.9.3` (`2` for `0.9.2`; `1` for `0.9.1`; `0` for `0.9.0`/`0.8.0`/`0.7.0`) |
+| `10` | `2` | `version_minor` | `6` for `0.9.6` (`5` for `0.9.5`; `4` for `0.9.4`; `3` for `0.9.3`; `2` for `0.9.2`; `1` for `0.9.1`; `0` for `0.9.0`/`0.8.0`/`0.7.0`) |
 | `12` | `4` | `header_bytes` | `256` |
 | `16` | `4` | `profile` | `0=L0_LOSSLESS`, `1=P1_TRELLIS`, `2=P2_FAST_PROMPT`, `3=P3_INT8_EXACT`, `4=P1_MIXED_V6` |
 | `20` | `4` | `shard_index` | `0 .. shard_count - 1` |
@@ -45,9 +45,9 @@ Every non-empty payload slice (`data`, `scales`, `aux`) begins at an offset alig
 | `72` | `32` | `source_sha256` | SHA-256 of upstream base checkpoint identity |
 | `104` | `32` | `weights_sha256` | Library-computed logical identity SHA-256 (`sioq_compute_weights_sha256`, invariant across `sioq_repack_abi`) |
 | `136` | `32` | `drafter_target_sha256` | Companion drafter binding (target `source_sha256` or pinned `weights_sha256`; zero if target checkpoint) |
-| `168` | `4` | `layout_abi` | Silicon ISA tile ABI (`0..12`, `16=CANONICAL`, see §1.5) |
+| `168` | `4` | `layout_abi` | Silicon ISA tile ABI (`0..13`, `16=CANONICAL`, see §1.5) |
 | `172` | `4` | `payload_align_bytes` | Payload alignment in bytes (`0` -> `sioq_abi_default_align(layout_abi)`; or explicit `16384`, `4096`, `64`) |
-| `176` | `8` | `tile_m, tile_n, tile_k, abi_flags` | Four `uint16_t` native tile geometry hints & ABI flags (`bit 0=CDNA3_FNUZ`, `bit 1=DISCRETE_STAGING`) |
+| `176` | `8` | `tile_m, tile_n, tile_k, abi_flags` | Four `uint16_t` native tile geometry hints & fail-closed ABI flags (`bit 0=CDNA3_FNUZ`, `bit 1=DISCRETE_STAGING`, `bit 2=FP6_SPLIT_4_2`; unknown bits rejected with `SIOQ_ERR_UNSUPPORTED`) |
 | `184` | `16` | `reserved[0..15]` | Embedded `sioq_kv_profile_t` (see §1.6) when `SIOQ_HDR_FLAG_HAS_KV_PROFILE` is set; zero-filled otherwise |
 | `200` | `56` | `reserved[16..71]` | Zero-filled and reserved for future versions |
 
@@ -87,7 +87,7 @@ Normative active bit assignments matching [`include/sioq_format.h`](include/sioq
 | `0` | `128` | `name` | NUL-terminated UTF-8 tensor key |
 | `128` | `4` | `shard_index` | Shard file index containing this tensor's `data`, `scales`, and `aux` |
 | `132` | `4` | `tier` | `sioq_tier_t` (see §2.1; unassigned/unknown IDs fail closed) |
-| `136` | `4` | `act_mode` | `0=SIOQ_ACT_FP16`, `1=SIOQ_ACT_BF16`, `2=SIOQ_ACT_I8_ROT` (fixed across all batch sizes `M` for `Class A` `HI*`) |
+| `136` | `4` | `act_mode` | `0=SIOQ_ACT_FP16`, `1=SIOQ_ACT_BF16`, `2=SIOQ_ACT_I8_ROT` (per-token), `3=SIOQ_ACT_I8_BLK128` (per-`K=128` block, TP-invariant; unknown `> 3` fail closed) |
 | `140` | `4` | `rotation` | `0=SIOQ_ROT_NONE`, `1=SIOQ_ROT_H128` (`H_128 D_L W D_R H_128`), `2=SIOQ_ROT_HWIDE` (`H_{rot_out} D_L W D_R H_{rot_in}`, `rot_in <= 4096`) |
 | `144` | `4` | `scale_mode` | `sioq_scale_mode_t` (see §2.2; unassigned/unknown IDs fail closed) |
 | `148` | `4` | `codebook` | `sioq_codebook_t` (see §2.3; unassigned/unknown IDs fail closed) |
@@ -133,7 +133,7 @@ When `desc.tier == SIOQ_TIER_MIXED_EXPERT_BANK (14)`, `aux` begins with `num_exp
 | `2` | `SIOQ_ABI_APPLE_MSIMD` | `16384` | Apple Metal 3.2 SIMD (`g13–g15`) | `mmap` -> `MTLDevice.newBufferWithBytesNoCopy` |
 | `3` | `SIOQ_ABI_NV_SM12X` | `4096` | NVIDIA Blackwell Workstation/Edge (`sm_120`, `sm_121a`) | Chunked `64 MiB` `cudaMalloc` + `MADV_DONTNEED` (or opt-in `cudaHostRegisterMapped`) |
 | `4` | `SIOQ_ABI_AMD_GFX115X` | `4096` | AMD RDNA 3.5 WMMA (`gfx1151`) | `mmap` -> `hipHostRegisterMapped` (zero-copy GTT) |
-| `5` | `SIOQ_ABI_NV_SM8X` | `4096` | NVIDIA Ampere / Ada (`sm_80`, `sm_86`, `sm_89`) | Chunked `64 MiB` `cudaMalloc` + `MADV_DONTNEED` |
+| `5` | `SIOQ_ABI_NV_SM8X` | `4096` | NVIDIA Ampere (`sm_80`, `sm_86`; INT8/BF16 Tensor Cores) | Chunked `64 MiB` `cudaMalloc` + `MADV_DONTNEED` |
 | `6` | `SIOQ_ABI_NV_SM70` | `4096` | NVIDIA Volta FP16 (`sm_70`) | Chunked `64 MiB` `cudaMalloc` + `MADV_DONTNEED` |
 | `7` | `SIOQ_ABI_NV_SM100` | `4096` | NVIDIA Datacenter Blackwell (`sm_100`) | Chunked `64 MiB` `cudaMalloc` + `MADV_DONTNEED` |
 | `8` | `SIOQ_ABI_NV_SM90` | `4096` | NVIDIA Hopper WGMMA (`sm_90a`) | Chunked `64 MiB` `cudaMalloc` + `MADV_DONTNEED` |
@@ -141,6 +141,7 @@ When `desc.tier == SIOQ_TIER_MIXED_EXPERT_BANK (14)`, `aux` begins with `num_exp
 | `10` | `SIOQ_ABI_AMD_CDNA4` | `4096` | AMD Instinct CDNA 4 MXFP MFMA (`gfx950`) | Chunked `64 MiB` discrete VRAM staging |
 | `11` | `SIOQ_ABI_AMD_RDNA4` | `4096` | AMD RDNA 4 Wave32 WMMA (`gfx120x`) | `mmap` -> `hipHostRegisterMapped` / discrete staging |
 | `12` | `SIOQ_ABI_INTEL_XE2` | `4096` | Intel Arc Battlemage / Xe2 (`SIMD16` DPAS) | Vulkan `VK_KHR_cooperative_matrix`, `64 MiB` discrete staging |
+| `13` | `SIOQ_ABI_NV_SM89` | `4096` | NVIDIA Ada Lovelace (`sm_89`, native FP8 Tensor Cores) | Chunked `64 MiB` `cudaMalloc` + `MADV_DONTNEED` |
 | `16` | `SIOQ_ABI_CANONICAL` | `4096` | Portable unswizzled canonical row-major ABI | Host `mmap` for `sioq_repack_abi` & `sioq_export_graph` |
 
 ### 1.6 Embedded KV Cache Profile (`sioq_kv_profile_t`, 16 Bytes Packed)
@@ -165,7 +166,7 @@ Active numeric wire IDs are frozen across `v0.6..v0.9`. Unassigned numeric slots
 
 ### 2.1 Tensor Tier Registry (`sioq_tier_t`)
 
-Unassigned slots: `11`, `15`, `19` (all fail closed).
+Unassigned slot: `19` (fails closed).
 
 | Tier ID | Constant | Family | Nominal bpw | Format & Arithmetic Definition |
 | ---: | :--- | :--- | ---: | :--- |
@@ -180,9 +181,11 @@ Unassigned slots: `11`, `15`, `19` (all fail closed).
 | `8` | `SIOQ_TIER_PRQ_FP4` | Family H | `2.000` | Stateless 16-bit seed -> 8 `E2M1` FP4 pseudo-random vector quantization + per-row `FP16` scale |
 | `9` | `SIOQ_TIER_ENGRAM_TANS_FP8` | Lossless | `~5–8` | `256 B` row-framed 12-bit `tANS` compressed FP8 lookup table + packed `UE8M0` scales |
 | `10` | `SIOQ_TIER_L0_BF16_TOP3` | Lossless | `~11–13` | Bit-exact 0-diff lossless BF16 packing: raw sign+mantissa byte + global Top-3 exponent 2-bit codes + escape stream |
+| `11` | `SIOQ_TIER_FP6_E3M2` | Family H | `6.250` | Native OCP MX v1.0 6-bit FP6 `E3M2` (`3 B` / 4 weights, `±28.0` wide dynamic range) + per-32 `UE8M0` L2-optimal scales |
 | `12` | `SIOQ_TIER_I8_HEAD` | Lossless/Head | `8.500` | Symmetric per-32 `int8` + `FP16` scale + Cauchy-Schwarz `err_l2` certified LM head |
 | `13` | `SIOQ_TIER_DRAFT_MXFP4` | Draft | `4.250` | `Class A` target-exact `MXFP4` speculative drafter weights |
 | `14` | `SIOQ_TIER_MIXED_EXPERT_BANK` | MoE Bank | Mixed | Heterogeneous per-expert MoE bank (`aux` = `sioq_expert_tier_entry_t[num_experts]`) |
+| `15` | `SIOQ_TIER_AFFINE_Q8_G64` | Family H | `8.500` | 8-bit unsigned affine `w = s * q + b` (`1 B/wt`) + per-64 `(scale, bias)` FP16/BF16 pairs |
 | `16` | `SIOQ_TIER_FP4_HEAD` | Head | `4.500` | Zero-copy `E2M1` + per-32 `FP16` scale + `err_l2` draft/certified LM head |
 | `17` | `SIOQ_TIER_HI8` | Family H | `8.00–8.125` | Hadamard (`ROT_H128` or `ROT_HWIDE`) + symmetric `int8 ∈ [-127..+127]` + `FP16` row or g128 scale |
 | `18` | `SIOQ_TIER_HSQ4` | Family H | `4.250` | Hierarchical sub-scale 4-bit direct-`INT8`: zero-LUT `HSQ4-Unif-G8` (`SIOQ_SCALE_HSQ4_ROW_U2_G8`) or 16B Gaussian LUT `HSQ4-Gauss-G16-U4` (`SIOQ_SCALE_HSQ4_ROW_U4_G16`) |
@@ -195,13 +198,13 @@ Unassigned slots: `11`, `15`, `19` (all fail closed).
 
 ### 2.2 Scale Mode Registry (`sioq_scale_mode_t`)
 
-Slots `0..15` are active; slots `>= 16` fail closed.
+Slots `0..17` are active; slots `>= 18` fail closed.
 
 | Scale ID | Constant | Layout |
 | ---: | :--- | :--- |
 | `0` | `SIOQ_SCALE_NONE` | Unscaled (`BF16`/`FP16`/`FP32`/`AUX_BLOB`) |
 | `1` | `SIOQ_SCALE_TILE128_FP16` | One `FP16` scale per `128 × 128` trellis tile |
-| `2` | `SIOQ_SCALE_UE8M0_RAW` | One `UE8M0` exponent byte per 32 weights (`MXFP4`, `FP6_E2M3`, `FP8_E4M3`) |
+| `2` | `SIOQ_SCALE_UE8M0_RAW` | One `UE8M0` exponent byte per 32 weights (`MXFP4`, `FP6_E2M3`, `FP6_E3M2`, `FP8_E4M3`) |
 | `3` | `SIOQ_SCALE_UE8M0_TOP3_PACK` | Top-3 `UE8M0` + `0b11` escape + popcount packed scales |
 | `4` | `SIOQ_SCALE_L0_TOP3_EXP` | Global Top-3 BF16 exponents + per-tile 2-bit exponent codes + escape stream (`L0_BF16_TOP3`) |
 | `5` | `SIOQ_SCALE_G32_FP16_I8HEAD` | Per-32 `FP16` scale + per-row `err_l2` (`I8_HEAD`) |
@@ -209,12 +212,14 @@ Slots `0..15` are active; slots `>= 16` fail closed.
 | `7` | `SIOQ_SCALE_G32_FP16_A8` | Per-32 `FP16` or per-row `FP32` scale (`HI8` prefill companion) |
 | `8` | `SIOQ_SCALE_HSQ4_ROW_U4_G16` | Per-row `FP16` super-scale + per-16 linear `U4` sub-scale (`m ∈ [1..16]`) + 16B Gaussian `INT8` LUT (`HSQ4` Quality mode) |
 | `9` | `SIOQ_SCALE_G16_E4M3_TENSOR` | Per-16 `E4M3FN` scale + global `FP32` tensor scale (`NVFP4`) |
-| `10` | `SIOQ_SCALE_G64_AFFINE_SB16` | Per-64 `(scale, bias)` `FP16`/`BF16` pairs (`AFFINE_Q4_G64`, `AFFINE_Q6_G64`) |
+| `10` | `SIOQ_SCALE_G64_AFFINE_SB16` | Per-64 `(scale, bias)` `FP16`/`BF16` pairs (`AFFINE_Q4_G64`, `AFFINE_Q6_G64`, `AFFINE_Q8_G64`) |
 | `11` | `SIOQ_SCALE_HI_ROW_F16` | Per-row `FP16` scale for uninterrupted one-GEMM `HI8`/`HI6` |
 | `12` | `SIOQ_SCALE_HI_G128_F16` | Per-128-element `FP16` block scale for `HI8`/`HI6` |
 | `13` | `SIOQ_SCALE_HI4_G128_U4` | Per-128 `FP16` super-scale + per-16 linear `U4` sub-scale (`scales = [super_f16 \| sub_u4]`, `aux_bytes = 0` in `v0.9`; legacy `v0.8` split `aux` accepted on read) |
 | `14` | `SIOQ_SCALE_HSQ4_ROW_U2_G8` | Zero-LUT per-row `FP16` super-scale + per-8 `U2` sub-scale (`m4 = 4 - cg ∈ {4,3,2,1}`, `w_i8 = (2*q - 15) * (2*m4)`, `HSQ4-Unif-G8` Speed/Both mode) |
 | `15` | `SIOQ_SCALE_HI4_ROW_U4` | Zero-drain per-row `FP16` super-scale + per-16 linear `U4` sub-scale (`scales = [super_f16 \| sub_u4]`, `aux_bytes = 0`) |
+| `16` | `SIOQ_SCALE_TRELLIS_G128_F16` | One `FP16` scale per `1 × 128` trellis K-block (`+0.125 bpw`, pairs with `SIOQ_ACT_I8_BLK128` at zero extra drains) |
+| `17` | `SIOQ_SCALE_TRELLIS_ROW_U4_G128` | Per-row `FP16` super-scale + per-128 `U4` micro-scale `m ∈ [1..16]` (`scales = [super_f16 \| sub_u4]`, `aux_bytes = 0`, `+0.03125 bpw`) |
 
 ### 2.3 Codebook Registry (`sioq_codebook_t`)
 
@@ -235,7 +240,7 @@ Unassigned slots: `3..7` and `>= 9` (all fail closed).
 1. **`Class A` (`0-ULP` Exact):** Identical greedy tokens and logits across solo, batched, resumed, and drafted runs (`c=1 == c=N`, `resumed == fresh`, `plain == drafted`).
    - Float matrix-unit accumulations use `K = 64` chunks with ascending-`K` `fp32` joins (`SIOQ_HDR_FLAG_ZERO_ULP | SIOQ_HDR_FLAG_K64_ASC`).
    - Direct-`INT8` (`int8 × int8 -> int32`) accumulation is order-free and shape-free for `K <= SIOQ_INT8_K_MAX = 131,008`.
-   - Every `Class A` `HI8`/`HI6`/`HI4` tensor MUST declare `act_mode = SIOQ_ACT_I8_ROT` and execute with that fixed activation quantization uniformly across all batch sizes `M`.
+   - Every `Class A` `HI8`/`HI6`/`HI4`/`HSQ4`/trellis tensor MUST declare its static `act_mode` (`SIOQ_ACT_I8_ROT = 2` or `SIOQ_ACT_I8_BLK128 = 3`) and execute with that fixed activation quantization uniformly across all batch sizes `M`. For `SIOQ_ACT_I8_BLK128`, each token row is rotated (`ROT_H128` or `ROT_HWIDE` with `rot_in | K`) and split into `K / 128` contiguous 128-element blocks with `act_scale[m, kb] = (amax > 1e-12f) ? amax / 127.0f : 0.0f` and fixed ascending-`kb` `fp32` block accumulation (`TP=1 == TP=2 == TP=4 == TP=8` on 128-aligned Row-TP cuts).
 2. **`Class B` (Bounded Reordered / Dual-Mode):** Exact weights with reordered reductions or opt-in `W4A16` decode / `W4A8` prefill switching (`SIOQ_TFLAG_CLASS_B_A16_DECODE`).
 3. **`Class C` (Opt-In Approximate / Compressed):** Strictly opt-in compressed or shadow-quantized modes gated on full-vocabulary FP64 KL divergence and long-context retrieval checks.
 
@@ -254,7 +259,8 @@ Unassigned slots: `3..7` and `>= 9` (all fail closed).
   - **2-Sided Sylvester FWHT:** Applies `W_rot = H_{rot_out} D_L W D_R H_{rot_in}` using either fixed `128 × 128` blocks (`SIOQ_ROT_H128 = 1`) or wide power-of-two blocks (`SIOQ_ROT_HWIDE = 2`, `rot_in ∈ [1..4096]`, `rot_out ∈ [1..128]`, stored in `reserved[1..2]` via `sioq_desc_set_rot_blocks()`). MoE banks may share one per-layer `±1` rotation seed (`SIOQ_TFLAG_SHARED_MOE_SEED`).
   - **MSE-Clipped Super-Scales (`SIOQ_TFLAG_MSE_CLIPPED`):** Minimizes quantization distortion on heavy-tailed projections.
   - **`HI4` Zero-Drain (`SIOQ_SCALE_HI4_ROW_U4 = 15`) & Block-128 (`SIOQ_SCALE_HI4_G128_U4 = 13`):** Packs `[hi_super_f16 | hi4_sub_u4]` contiguously in `scales` (`aux_bytes = 0`). Each 16-weight sub-group expands purely in integer arithmetic (`w_i8 = q_s4 * m_g ∈ [-112..+112]`, `m_g ∈ {1..16}`), enabling uninterrupted `int8 × int8 -> int32` tensor-core / NAX / WMMA / DPAS accumulation across `K`.
-- **Native OCP Microscaling & Affine Tiers:** `FP8_E4M3 (3)`, `MXFP4 (4)`, `NVFP4 (5)` (unrotated `SIOQ_ROT_NONE`), `FP6_E2M3 (20)`, `AFFINE_Q4_G64 (21)`, and `AFFINE_Q6_G64 (22)`.
+- **Native OCP Microscaling & Affine Tiers:** `FP8_E4M3 (3)`, `MXFP4 (4)`, `NVFP4 (5)` (unrotated `SIOQ_ROT_NONE`), `FP6_E3M2 (11)` (`±28.0` outlier-tolerant range), `FP6_E2M3 (20)`, `AFFINE_Q4_G64 (21)`, `AFFINE_Q6_G64 (22)`, and `AFFINE_Q8_G64 (15)`.
+- **Automatic `CurveTQ` vs `CPT` Kurtosis Gate (`sioq_cpt_auto_rotation`):** For `CPT_I8` and `CPT_FP8` trellis tiers, packers measure weight excess kurtosis and `max_row_rms / median_row_rms` per tensor: tensors with `excess_kurtosis > 8.0` or `row_rms_ratio > 64.0` engage 2-sided `SIOQ_ROT_H128`, while near-Gaussian tensors use rotation-free `CurveTQ` (`SIOQ_ROT_NONE` + `SIOQ_TFLAG_CURVETQ_NOROT`).
 
 ### 4.2 Family T (`0.75–5.00 bpw`): Closed `ring128` Trellis & `POP25`
 `SIOQ_TIER_TRELLIS_I8 (6)` stores coalesced `32 × 128` stripes (`128 B`-aligned) of closed circular 128-weight trellis rings (`0`-byte seed overhead), with optional **`pair_major`** tile ordering (`[IT][OT][n] <-> [OT/2][IT][2][n]`, `SIOQ_HDR_FLAG_PAIR_MAJOR`):

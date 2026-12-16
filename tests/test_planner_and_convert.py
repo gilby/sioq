@@ -817,14 +817,14 @@ class TestV09UnifiedPackerSageAndRepack(unittest.TestCase):
             tmap = {t["name"]: t for t in r_i8["tensors"]}
             self.assertEqual(tmap["layers.0.attn.o_proj.weight"]["tier"], "HI8")
             self.assertEqual(tmap["layers.0.attn.o_proj.weight"]["rotation"], conv.SIOQ_ROT_HWIDE)
-            self.assertEqual(tmap["layers.0.mlp.experts.0.w1.weight"]["tier"], "HI4_ROW_U4")
+            self.assertEqual(tmap["layers.0.mlp.experts.0.w1.weight"]["tier"], "HSQ4_UNIF_G8")
             self.assertEqual(tmap["layers.0.mlp.experts.0.w1.weight"]["aux_bytes"], 0)
             self.assertEqual(tmap["layers.0.mlp.router.weight"]["tier"], "BF16")
             self.assertEqual(tmap["lm_head.weight"]["tier"], "HI8")
             self.assertEqual(tmap["lm_head.weight"]["rotation"], conv.SIOQ_ROT_HWIDE)
 
-            # 2. Losslessly repack canonical-i8 -> apple_nax, sm12x, gfx115x, xe2, cdna3
-            for target_abi in ("nax", "sm12x", "gfx115x", "xe2", "cdna3"):
+            # 2. Losslessly repack canonical-i8 -> apple_nax, sm12x, sm89, gfx115x, xe2, cdna3
+            for target_abi in ("nax", "sm12x", "sm89", "gfx115x", "xe2", "cdna3"):
                 out_d = Path(td) / f"repack_{target_abi}"
                 rep = repack_mod.repack_sioq_dir(d_i8, out_d, abi=target_abi, verify=True)
                 self.assertTrue(rep["verified"])
@@ -901,6 +901,19 @@ class TestV09UnifiedPackerSageAndRepack(unittest.TestCase):
                             ctypes.cast(p_s, ctypes.POINTER(ctypes.c_uint8)),
                             d.rows, d.cols, d.scale_mode, d.rotation, d.rot_seed_right, out,
                         )
+                    elif d.tier == conv.SIOQ_TIER_HSQ4:
+                        fn_hsq = lib.sioq_hsq4_decode_packed
+                        fn_hsq.argtypes = [
+                            ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
+                            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
+                            ctypes.c_uint64, ctypes.POINTER(ctypes.c_float),
+                        ]
+                        fn_hsq.restype = ctypes.c_int
+                        rc = fn_hsq(
+                            ctypes.cast(p_d, ctypes.POINTER(ctypes.c_uint8)),
+                            ctypes.cast(p_s, ctypes.POINTER(ctypes.c_uint8)),
+                            d.rows, d.cols, d.scale_mode, d.rotation, d.rot_seed_right, out,
+                        )
                     else:
                         rc = lib.sioq_hi8_decode(
                             ctypes.cast(p_d, ctypes.POINTER(ctypes.c_int8)),
@@ -915,8 +928,8 @@ class TestV09UnifiedPackerSageAndRepack(unittest.TestCase):
             ref_hi8 = decode_hi4_raw_f32(d_canon, "layers.0.attn.o_proj.weight")
             ref_hi4 = decode_hi4_raw_f32(d_canon, "layers.0.mlp.experts.0.w1.weight")
 
-            # 2. Gate A5 repack across ALL 8 runtime ABIs + round-trip back to canonical
-            for abi_slug in ("nax", "sm12x", "gfx115x", "xe2", "sm90", "cdna3", "cdna4", "rdna4"):
+            # 2. Gate A5 repack across ALL 9 runtime ABIs (incl. sm89 Ada) + round-trip back to canonical
+            for abi_slug in ("nax", "sm12x", "gfx115x", "xe2", "sm89", "sm90", "cdna3", "cdna4", "rdna4"):
                 d_abi = td_p / f"a5_{abi_slug}"
                 rep = repack_mod.repack_sioq_dir(d_canon, d_abi, abi=abi_slug, verify=True)
                 self.assertTrue(rep["verified"])
@@ -1196,13 +1209,26 @@ class TestV09UnifiedPackerSageAndRepack(unittest.TestCase):
         import sioq_pack_model as pack_mod
         import sioq_planner as pl
 
-        # 1. Verify Speed / Quality / Both tier selector across bit budgets & ABIs
+        # 1. Verify v0.9.4 hardware-exact Speed / Quality / Both tier selector across bit budgets & ABIs
         self.assertEqual(pack_mod.select_packing_tiers("speed", "nax", 4.0)[1], "HSQ4_UNIF_G8")
         self.assertEqual(pack_mod.select_packing_tiers("quality", "nax", 4.0)[1], "HSQ4_GAUSS_G16")
         self.assertEqual(pack_mod.select_packing_tiers("both", "nax", 4.0)[1], "HSQ4_UNIF_G8")
         self.assertEqual(pack_mod.select_packing_tiers("speed", "nax", 2.0)[1], "PRQ_I8")
-        self.assertEqual(pack_mod.select_packing_tiers("both", "nax", 2.0)[1], "CURVETQ_200")
+        self.assertEqual(pack_mod.select_packing_tiers("both", "nax", 2.0)[1], "CPT_I8_200")
         self.assertEqual(pack_mod.select_packing_tiers("both", "sm12x", 4.0)[1], "NVFP4")
+        self.assertEqual(pack_mod.select_packing_tiers("both", "cdna4", 4.0)[1], "MXFP4")
+        self.assertEqual(pack_mod.select_packing_tiers("both", "sm89", 8.0), ("MXFP8", "MXFP8"))
+        self.assertEqual(pack_mod.select_packing_tiers("both", "sm89", 2.0)[1], "CPT_FP8_200")
+        self.assertEqual(pack_mod.select_packing_tiers("both", "sm90", 2.0)[1], "CPT_FP8_200")
+        self.assertEqual(pack_mod.select_packing_tiers("both", "cdna3", 8.0), ("MXFP8", "MXFP8"))
+        self.assertEqual(pack_mod.select_packing_tiers("both", "rdna4", 2.0)[1], "CPT_FP8_200")
+        self.assertEqual(pack_mod.select_packing_tiers("both", "sm70", 8.0), ("Q8_g64", "Q8_g64"))
+        self.assertEqual(pack_mod.select_packing_tiers("both", "sm70", 6.0), ("Q6_g64", "Q6_g64"))
+        self.assertEqual(pack_mod.select_packing_tiers("both", "sm70", 4.0), ("Q6_g64", "Q4_g64"))
+        self.assertEqual(pack_mod.select_packing_tiers("speed", "msimd", 8.0), ("Q8_g64", "Q8_g64"))
+        self.assertEqual(pack_mod.select_packing_tiers("quality", "msimd", 8.0), ("Q8_g64", "Q8_g64"))
+        self.assertEqual(pack_mod.select_packing_tiers("speed", "msimd", 4.0)[1], "Q4_g64")
+        self.assertEqual(pack_mod.select_packing_tiers("quality", "msimd", 4.0)[1], "Q4_g64")
         self.assertEqual(pack_mod.select_packing_tiers("both", "nax", 16.0), ("L0_BF16_TOP3", "L0_BF16_TOP3"))
         self.assertEqual(pack_mod.select_packing_tiers("speed", "nax", 16.0), ("BF16", "BF16"))
 
@@ -1265,19 +1291,44 @@ class TestV09UnifiedPackerSageAndRepack(unittest.TestCase):
             man_prq = exp_mod.sioq_export_graph(td_p / "pack_spd_2b", td_p / "exp_prq", target="tpu-pallas")
             self.assertEqual(man_prq["tensor_count"], 2)
 
-            # 3c. --optimize both @ 2.0 bpw -> CURVETQ_200 (rotation=0, healable, MUST fail closed on static export!)
+            # 3c. --optimize both @ 2.0 bpw -> CPT_I8_200 + automatic Kurtosis Gate (ROT_NONE on Gaussian, ROT_H128 on outlier!)
+            raw_e_outlier = list(struct.unpack(f"<{rows * cols}f", raw_e))
+            for r in range(rows):
+                raw_e_outlier[r * cols] = 15.0 if (r & 1) else -15.0
+            sf_kurt = td_p / "v094_kurt.safetensors"
+            conv.write_mock_safetensors(
+                sf_kurt,
+                {
+                    "layers.0.attn.o_proj.weight": ("F32", [rows, cols], raw_d),
+                    "layers.0.mlp.experts.0.w1.weight": ("F32", [rows, cols], raw_e),
+                    "layers.0.mlp.experts.1.w1.weight": ("F32", [rows, cols], struct.pack(f"<{rows * cols}f", *raw_e_outlier)),
+                },
+            )
             ov_ctq = td_p / "ctq.sioq-scales"
             r_ctq = pack_mod.pack_safetensors_model_to_sioq(
-                sf, td_p / "pack_ctq_2b", abi="canonical", optimize="both", target_bpw=2.0,
-                heal_scales_out=ov_ctq, verify=True, quiet=True,
+                sf_kurt, td_p / "pack_ctq_2b", abi="canonical", optimize="both", target_bpw=2.0,
+                cpt_rotation="auto", heal_scales_out=ov_ctq, verify=True, quiet=True,
             )
             self.assertTrue(r_ctq["verified"])
-            self.assertEqual(r_ctq["expert_tier"], "CURVETQ_200")
+            self.assertEqual(r_ctq["expert_tier"], "CPT_I8_200")
             self.assertTrue(ov_ctq.is_file())
             by_nm = {t["name"]: t for t in r_ctq["tensors"]}
             self.assertEqual(by_nm["layers.0.mlp.experts.0.w1.weight"]["rotation"], 0)
+            self.assertEqual(by_nm["layers.0.mlp.experts.1.w1.weight"]["rotation"], 1)
             with self.assertRaises(ValueError):
                 exp_mod.sioq_export_graph(td_p / "pack_ctq_2b", td_p / "exp_ctq_fail", target="ane-coreml")
+
+            # 3f. v0.9.4 FP6_E3M2 + AFFINE_Q8_G64 + sm89 Ada ABI end-to-end pack & verify
+            r_v094 = pack_mod.pack_safetensors_model_to_sioq(
+                sf, td_p / "pack_sm89_e3m2_q8", abi="sm89", dense_tier="Q8_g64", expert_tier="E3M2",
+                verify=True, quiet=True,
+            )
+            self.assertTrue(r_v094["verified"])
+            self.assertEqual(r_v094["layout_abi"], conv.SIOQ_ABI_NV_SM89)
+            self.assertEqual(r_v094["payload_align_bytes"], 4096)
+            by_nm94 = {t["name"]: t for t in r_v094["tensors"]}
+            self.assertEqual(by_nm94["layers.0.attn.o_proj.weight"]["tier"], "Q8_g64")
+            self.assertEqual(by_nm94["layers.0.mlp.experts.0.w1.weight"]["tier"], "E3M2")
 
             # 3d. --optimize both @ 16.0 bpw -> L0_BF16_TOP3 (lossless, verified!)
             r_l0 = pack_mod.pack_safetensors_model_to_sioq(
@@ -1296,6 +1347,169 @@ class TestV09UnifiedPackerSageAndRepack(unittest.TestCase):
             self.assertTrue(r_nv["verified"])
             self.assertEqual(r_nv["expert_tier"], "NVFP4")
             self.assertTrue(ov_nv.is_file())
+
+    def test_v095_ws1_ws2_ws3_ws4_pipeline(self) -> None:
+        if not conv.default_dylib_path().exists():
+            self.skipTest("libsioq shared library not built")
+        import ctypes
+        import random
+        import struct
+        import sioq_pack_model as pack_mod
+        import sioq_heal_scales as heal_mod
+        import sioq_sensitivity as sens_mod
+        import eval_suite_kl as kl_mod
+
+        # WS4: Multi-domain KL harness self-test
+        self.assertEqual(kl_mod.main(["--self-test"]), 0)
+
+        # WS2: Sensitivity SIQSENS1 C validation + quarter-step allocator self-test
+        self.assertEqual(sens_mod.main(["--self-test"]), 0)
+
+        # WS1 + WS2 + WS3: End-to-end pack with act_mode=i8-blk128, trellis_scale=row-u4-g128 & g128-f16,
+        # plus KL-guided .sioq-scales healing
+        rng = random.Random(2026095)
+        rows, cols = 128, 256
+        w_d = [rng.gauss(0.0, 0.05) for _ in range(rows * cols)]
+        w_e = [rng.gauss(0.0, 0.04) * (3.5 if r < 16 else 0.4) * (2.5 if c < 128 else 0.5)
+               for r in range(rows) for c in range(cols)]
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            sf = td_p / "v095.safetensors"
+            conv.write_mock_safetensors(
+                sf,
+                {
+                    "layers.0.attn.o_proj.weight": ("F32", [rows, cols], struct.pack(f"<{rows * cols}f", *w_d)),
+                    "layers.0.mlp.experts.0.w1.weight": ("F32", [rows, cols], struct.pack(f"<{rows * cols}f", *w_e)),
+                },
+            )
+            # Pack with ROW_U4_G128 (auto-selects SIOQ_ACT_I8_BLK128!)
+            d_u4 = td_p / "pack_u4_g128"
+            r_u4 = pack_mod.pack_safetensors_model_to_sioq(
+                sf, d_u4, abi="canonical", optimize="both", target_bpw=2.0,
+                act_mode="auto", trellis_scale="row-u4-g128", cpt_rotation="none",
+                verify=True, quiet=True,
+            )
+            self.assertTrue(r_u4["verified"])
+
+            lib = conv.load_libsioq()
+            rdr = ctypes.c_void_p()
+            self.assertEqual(lib.sioq_reader_open(str(d_u4).encode(), ctypes.byref(rdr)), 0)
+            try:
+                dp = lib.sioq_reader_find_tensor(rdr, b"layers.0.mlp.experts.0.w1.weight")
+                self.assertTrue(bool(dp))
+                self.assertEqual(int(dp.contents.act_mode), pack_mod.SIOQ_ACT_I8_BLK128)
+                self.assertEqual(int(dp.contents.scale_mode), pack_mod.SIOQ_SCALE_TRELLIS_ROW_U4_G128)
+            finally:
+                lib.sioq_reader_close(rdr)
+
+            # Heal ROW_U4_G128 + HI6 with --mode kl
+            calib_x = [[rng.gauss(0.0, 1.0) for _ in range(cols)] for _ in range(6)]
+            ov_kl = td_p / "v095_kl.sioq-scales"
+            hres = heal_mod.heal_sioq_scales(
+                d_u4, sf, ov_kl, quiet=True, mode="kl",
+                calib_x_by_tensor={
+                    "layers.0.attn.o_proj.weight": calib_x,
+                    "layers.0.mlp.experts.0.w1.weight": calib_x,
+                },
+            )
+            self.assertTrue(hres["verified"])
+            self.assertEqual(hres["patched_tensors"], 2)
+            for rep in hres["tensors"]:
+                self.assertIn("kl_before", rep)
+                self.assertIn("kl_after", rep)
+                self.assertLessEqual(rep["kl_after"], rep["kl_before"] + 1e-9)
+
+            # Pack with G128_F16 + explicit --act-mode i8-blk128
+            d_f16 = td_p / "pack_f16_g128"
+            r_f16 = pack_mod.pack_safetensors_model_to_sioq(
+                sf, d_f16, abi="canonical", optimize="both", target_bpw=2.0,
+                act_mode="i8-blk128", trellis_scale="g128-f16", cpt_rotation="h128",
+                heal_scales_out=td_p / "f16.sioq-scales", verify=True, quiet=True,
+            )
+            self.assertTrue(r_f16["verified"])
+            self.assertTrue((td_p / "f16.sioq-scales").is_file())
+
+    def test_v096_w3_packer_policy_and_canon(self) -> None:
+        import ctypes
+        import struct
+        import sioq_convert as conv
+        import sioq_pack_model as pack_mod
+
+        # 1. Pack-time -0.0 -> +0.0 canonicalization (zero 0x8 in E2M1, zero 0x20 in E2M3)
+        neg_zero_vals = [-0.0, -1e-9, -1e-12, 0.0, 0.5, -0.5] + [-0.0] * 26
+        c_nv, s_nv, a_nv = pack_mod.pack_nvfp4(neg_zero_vals, 1, 32)
+        self.assertEqual(len(a_nv), 0)  # v0.9.6: aux_bytes == 0, 4B f32 tensor_scale in scales header
+        self.assertEqual(len(s_nv), 4 + 2)
+        for by in c_nv:
+            self.assertNotEqual(by & 0x0F, 0x08)
+            self.assertNotEqual(by >> 4, 0x08)
+        dec_nv = pack_mod.dequant_nvfp4(c_nv, s_nv, a_nv, 1, 32)
+        self.assertAlmostEqual(dec_nv[4], 0.5, places=1)
+        self.assertAlmostEqual(dec_nv[5], -0.5, places=1)
+
+        c_fp6, _ = pack_mod.pack_fp6_e2m3(neg_zero_vals, 1, 32)
+        for g in range(8):
+            bits24 = c_fp6[3 * g] | (c_fp6[3 * g + 1] << 8) | (c_fp6[3 * g + 2] << 16)
+            for j in range(4):
+                self.assertNotEqual((bits24 >> (6 * j)) & 0x3F, 0x20)
+
+        # 2. HI6 default HI_G128_F16 + Col-TP/Row-TP --act-mode auto + shared rot_seed_right per input site
+        rng = random.Random(20260906)
+        rows, cols = 128, 256
+        raw = lambda: struct.pack(f"<{rows * cols}f", *[rng.gauss(0.0, 0.05) for _ in range(rows * cols)])
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            sf = td_p / "w3.safetensors"
+            conv.write_mock_safetensors(
+                sf,
+                {
+                    "model.layers.0.self_attn.q_proj.weight": ("F32", [rows, cols], raw()),
+                    "model.layers.0.self_attn.k_proj.weight": ("F32", [rows, cols], raw()),
+                    "model.layers.0.self_attn.v_proj.weight": ("F32", [rows, cols], raw()),
+                    "model.layers.0.self_attn.o_proj.weight": ("F32", [rows, cols], raw()),
+                    "model.layers.0.mlp.gate_proj.weight": ("F32", [rows, cols], raw()),
+                    "model.layers.0.mlp.up_proj.weight": ("F32", [rows, cols], raw()),
+                    "model.layers.0.mlp.down_proj.weight": ("F32", [rows, cols], raw()),
+                },
+            )
+            out_dir = td_p / "w3_hi6"
+            res = pack_mod.pack_safetensors_model_to_sioq(
+                sf, out_dir, abi="canonical", dense_tier="HI6", expert_tier="HSQ4_UNIF_G8",
+                act_mode="auto", verify=True, quiet=True,
+            )
+            self.assertTrue(res["verified"])
+            lib = conv.load_libsioq()
+            rdr = ctypes.c_void_p()
+            self.assertEqual(lib.sioq_reader_open(str(out_dir).encode(), ctypes.byref(rdr)), 0)
+            try:
+                def _get(nm: str):
+                    p = lib.sioq_reader_find_tensor(rdr, nm.encode())
+                    self.assertTrue(bool(p), f"missing {nm}")
+                    return p.contents
+
+                dq = _get("model.layers.0.self_attn.q_proj.weight")
+                dk = _get("model.layers.0.self_attn.k_proj.weight")
+                dv = _get("model.layers.0.self_attn.v_proj.weight")
+                do = _get("model.layers.0.self_attn.o_proj.weight")
+                dg = _get("model.layers.0.mlp.gate_proj.weight")
+                du = _get("model.layers.0.mlp.up_proj.weight")
+                dd = _get("model.layers.0.mlp.down_proj.weight")
+
+                # HI6 default scale is HI_G128_F16 (6.125 bpw)
+                self.assertEqual(int(dq.scale_mode), pack_mod.SIOQ_SCALE_HI_G128_F16)
+                self.assertEqual(int(do.scale_mode), pack_mod.SIOQ_SCALE_HI_G128_F16)
+                # Shared rot_seed_right across q/k/v and across gate/up (distinct from each other)
+                self.assertEqual(int(dq.rot_seed_right), int(dk.rot_seed_right))
+                self.assertEqual(int(dq.rot_seed_right), int(dv.rot_seed_right))
+                self.assertEqual(int(dg.rot_seed_right), int(du.rot_seed_right))
+                self.assertNotEqual(int(dq.rot_seed_right), int(dg.rot_seed_right))
+                # Col-TP (q/k/v/gate/up) -> I8_ROT; Row-TP (o_proj/down_proj) -> I8_BLK128
+                self.assertEqual(int(dq.act_mode), pack_mod.SIOQ_ACT_I8_ROT)
+                self.assertEqual(int(dg.act_mode), pack_mod.SIOQ_ACT_I8_ROT)
+                self.assertEqual(int(do.act_mode), pack_mod.SIOQ_ACT_I8_BLK128)
+                self.assertEqual(int(dd.act_mode), pack_mod.SIOQ_ACT_I8_BLK128)
+            finally:
+                lib.sioq_reader_close(rdr)
 
 
 if __name__ == "__main__":

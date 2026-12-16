@@ -149,8 +149,8 @@ class TestSpecSync(unittest.TestCase):
         spec_abis = parse_spec_abis(self.spec_text)
         zig_abis = parse_zig_enum(self.zig_text, "LayoutAbi")
 
-        expected_ids = set(range(13)) | {16}
-        self.assertEqual(set(hdr_abis.keys()), expected_ids, "Expected layout_abi 0..12 and 16 in header")
+        expected_ids = set(range(14)) | {16}
+        self.assertEqual(set(hdr_abis.keys()), expected_ids, "Expected layout_abi 0..13 and 16 in header")
         self.assertEqual(
             hdr_abis,
             {k: v[0] for k, v in spec_abis.items()},
@@ -170,9 +170,23 @@ class TestSpecSync(unittest.TestCase):
         hdr_scales = parse_c_enum(self.hdr_text, "sioq_scale_mode_t")
         hdr_cbs = parse_c_enum(self.hdr_text, "sioq_codebook_t")
 
-        self.assertEqual(set(hdr_tiers.keys()), set(range(26)) - {11, 15, 19})
-        self.assertEqual(set(hdr_scales.keys()), set(range(16)))
+        self.assertEqual(set(hdr_tiers.keys()), set(range(26)) - {19})
+        self.assertEqual(set(hdr_scales.keys()), set(range(18)))
         self.assertEqual(set(hdr_cbs.keys()), {0, 1, 2, 8})
+        hdr_acts = parse_c_enum(self.hdr_text, "sioq_act_mode_t")
+        self.assertEqual(set(hdr_acts.keys()), set(range(4)))
+        zig_acts = parse_zig_enum(self.zig_text, "ActMode")
+        self.assertEqual(
+            {k: v.removeprefix("SIOQ_ACT_").lower() for k, v in hdr_acts.items()},
+            zig_acts,
+            "zig/sioq_loader.zig ActMode enum != sioq_format.h",
+        )
+        for aid, aname in hdr_acts.items():
+            self.assertRegex(
+                self.conv_text,
+                re.compile(rf"^{re.escape(aname)}\s*=\s*{aid}\b", re.M),
+                f"tools/sioq_convert.py missing or mismatched act_mode {aname} = {aid}",
+            )
 
         # 1. SPEC.md §2.1 / §2.2 / §2.3 exact 1:1 registry parity
         spec_tiers = parse_spec_table_id_const(self.spec_text, "### 2.1 Tensor Tier Registry", "SIOQ_TIER_")

@@ -148,43 +148,344 @@ int main(void) {
            pm, pM * pN, dm, pN, (pm == 0 && dm == 0) ? "PASS" : "FAIL");
     if (pm != 0 || dm != 0) return 5;
 
-    // Benchmark M=512, 4096x4096
+    // HI8 decode parity
+    sioq_hi8_gemm_i8_ref(hA, hAS, hi8_c, hi8_s, SIOQ_SCALE_HI_ROW_F16, pM, pN, pK, hC_ref);
+    HIP_OK(sioq_gfx115x_hi8_decode(dA, dAS, dW8, dS8, dY1, pN, pK, 0));
+    HIP_OK(hipMemcpy(hY1, dY1, (size_t)pN * sizeof(float), hipMemcpyDeviceToHost));
+    dm = 0;
+    for (uint32_t n = 0u; n < pN; ++n) if (memcmp(&hY1[n], &hC_ref[n], 4) != 0) dm++;
+    printf("[PARITY] k_sioq_hi8_decode: %d/%u (0-ULP=%s)\n", dm, pN, dm == 0 ? "PASS" : "FAIL");
+    if (dm != 0) return 6;
+
+    // HSQ4-Unif-G8 prefill + decode parity
+    size_t hsq_sb = sioq_hsq4_scales_bytes(pN, pK, SIOQ_SCALE_HSQ4_ROW_U2_G8);
+    uint8_t *hsq_c = (uint8_t *)malloc((size_t)pN * (pK >> 1u));
+    uint8_t *hsq_s = (uint8_t *)malloc(hsq_sb);
+    sioq_hsq4_encode_packed(hW, pN, pK, SIOQ_SCALE_HSQ4_ROW_U2_G8, SIOQ_ROT_HWIDE, 0x51090009ULL, hsq_c, hsq_s);
+    sioq_hsq4_gemm_i8_ref_packed(hA, hAS, hsq_c, hsq_s, SIOQ_SCALE_HSQ4_ROW_U2_G8, pM, pN, pK, hC_ref);
+    HIP_OK(hipMemcpy(dW4, hsq_c, (size_t)pN * (pK >> 1u), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dS4, hsq_s, hsq_sb, hipMemcpyHostToDevice));
+    HIP_OK(sioq_gfx115x_hsq4_unif_g8_prefill(dA, dAS, dW4, dS4, dC, pM, pN, pK, 0));
+    HIP_OK(hipMemcpy(hC_gpu, dC, (size_t)pM * pN * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_OK(sioq_gfx115x_hsq4_unif_g8_decode(dA, dAS, dW4, dS4, dY1, pN, pK, 0));
+    HIP_OK(hipMemcpy(hY1, dY1, (size_t)pN * sizeof(float), hipMemcpyDeviceToHost));
+    pm = dm = 0;
+    for (size_t i = 0; i < (size_t)pM * pN; ++i) if (memcmp(&hC_gpu[i], &hC_ref[i], 4) != 0) pm++;
+    for (uint32_t n = 0u; n < pN; ++n) if (memcmp(&hY1[n], &hC_ref[n], 4) != 0) dm++;
+    printf("[PARITY] k_sioq_hsq4_unif_g8: prefill=%d/%u decode=%d/%u (0-ULP=%s)\n", pm, pM * pN, dm, pN, (!pm && !dm) ? "PASS" : "FAIL");
+    if (pm || dm) return 7;
+
+    // HSQ4-Gauss-G16 prefill parity
+    sioq_hsq4_encode_packed(hW, pN, pK, SIOQ_SCALE_HSQ4_ROW_U4_G16, SIOQ_ROT_HWIDE, 0x51090009ULL, hsq_c, hsq_s);
+    sioq_hsq4_gemm_i8_ref_packed(hA, hAS, hsq_c, hsq_s, SIOQ_SCALE_HSQ4_ROW_U4_G16, pM, pN, pK, hC_ref);
+    HIP_OK(hipMemcpy(dW4, hsq_c, (size_t)pN * (pK >> 1u), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dS4, hsq_s, hsq_sb, hipMemcpyHostToDevice));
+    HIP_OK(sioq_gfx115x_hsq4_g16_prefill(dA, dAS, dW4, dS4, dC, pM, pN, pK, 0));
+    HIP_OK(hipMemcpy(hC_gpu, dC, (size_t)pM * pN * sizeof(float), hipMemcpyDeviceToHost));
+    pm = 0;
+    for (size_t i = 0; i < (size_t)pM * pN; ++i) if (memcmp(&hC_gpu[i], &hC_ref[i], 4) != 0) pm++;
+    printf("[PARITY] k_sioq_hsq4_g16_prefill (256B LUT): %d/%u (0-ULP=%s)\n", pm, pM * pN, !pm ? "PASS" : "FAIL");
+    if (pm) return 8;
+
+    // HI6 ROW & G128 prefill + decode parity
+    const size_t hi6_cb = (size_t)pN * ((size_t)pK * 3u / 4u);
+    uint8_t *hi6_c = (uint8_t *)malloc(hi6_cb);
+    uint16_t *hi6_s = (uint16_t *)malloc((size_t)pN * nb * sizeof(uint16_t));
+    uint8_t *dW6; uint16_t *dS6;
+    HIP_OK(hipMalloc(&dW6, hi6_cb));
+    HIP_OK(hipMalloc(&dS6, (size_t)pN * nb * sizeof(uint16_t)));
+    for (int mode = 0; mode < 2; ++mode) {
+        sioq_scale_mode_t sm = mode ? SIOQ_SCALE_HI_G128_F16 : SIOQ_SCALE_HI_ROW_F16;
+        sioq_hi6_encode(hW, pN, pK, sm, SIOQ_ROT_HWIDE, 0x51090009ULL, hi6_c, hi6_s);
+        sioq_hi6_gemm_i8_ref(hA, hAS, hi6_c, hi6_s, sm, pM, pN, pK, hC_ref);
+        HIP_OK(hipMemcpy(dW6, hi6_c, hi6_cb, hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(dS6, hi6_s, (size_t)pN * (mode ? nb : 1u) * sizeof(uint16_t), hipMemcpyHostToDevice));
+        HIP_OK(sioq_gfx115x_hi6_prefill(dA, dAS, dW6, dS6, mode != 0, dC, pM, pN, pK, 0));
+        HIP_OK(hipMemcpy(hC_gpu, dC, (size_t)pM * pN * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_OK(sioq_gfx115x_hi6_decode(dA, dAS, dW6, dS6, mode != 0, dY1, pN, pK, 0));
+        HIP_OK(hipMemcpy(hY1, dY1, (size_t)pN * sizeof(float), hipMemcpyDeviceToHost));
+        pm = dm = 0;
+        for (size_t i = 0; i < (size_t)pM * pN; ++i) if (memcmp(&hC_gpu[i], &hC_ref[i], 4) != 0) pm++;
+        for (uint32_t n = 0u; n < pN; ++n) if (memcmp(&hY1[n], &hC_ref[n], 4) != 0) dm++;
+        printf("[PARITY] k_sioq_hi6 (%s): prefill=%d/%u decode=%d/%u (0-ULP=%s)\n",
+               mode ? "G128" : "ROW ", pm, pM * pN, dm, pN, (!pm && !dm) ? "PASS" : "FAIL");
+        if (pm || dm) return 9 + mode;
+    }
+
+    // Benchmark M=512, 4096x4096 prefill + M=1 decode
     const uint32_t bM = 512u, bN = 4096u, bK = 4096u;
     const double ops = 2.0 * (double)bM * (double)bN * (double)bK;
-    int8_t *bA, *bW8; float *bAS, *bC; uint16_t *bS8; uint8_t *bW4, *bS4; uint32_t *bPW;
+    int8_t *bA, *bW8; float *bAS, *bAS_blk, *bC, *bY1; uint16_t *bS8, *bS8_g128; uint8_t *bW4, *bS4, *bW6; uint32_t *bPW;
     HIP_OK(hipMalloc(&bA, (size_t)bM * bK));
     HIP_OK(hipMalloc(&bAS, (size_t)bM * sizeof(float)));
+    HIP_OK(hipMalloc(&bAS_blk, (size_t)bM * (bK >> 7u) * sizeof(float)));
     HIP_OK(hipMalloc(&bW8, (size_t)bN * bK));
     HIP_OK(hipMalloc(&bS8, (size_t)bN * sizeof(uint16_t)));
+    HIP_OK(hipMalloc(&bS8_g128, (size_t)bN * (bK >> 7u) * sizeof(uint16_t)));
     HIP_OK(hipMalloc(&bW4, (size_t)bN * (bK >> 1u)));
     HIP_OK(hipMalloc(&bS4, sioq_hi4_scales_bytes(bN, bK, SIOQ_SCALE_HI4_ROW_U4)));
+    HIP_OK(hipMalloc(&bW6, (size_t)bN * ((size_t)bK * 3u / 4u)));
     HIP_OK(hipMalloc(&bPW, (size_t)bN * (bK >> 7u) * 8u * sizeof(uint32_t)));
     HIP_OK(hipMalloc(&bC, (size_t)bM * bN * sizeof(float)));
+    HIP_OK(hipMalloc(&bY1, (size_t)bN * sizeof(float)));
 
     hipEvent_t ev0, ev1;
     HIP_OK(hipEventCreate(&ev0)); HIP_OK(hipEventCreate(&ev1));
     const int iters = 15;
-    for (int mode = 0; mode < 3; ++mode) {
-        for (int w = 0; w < 3; ++w) {
-            if (mode == 0) HIP_OK(sioq_gfx115x_hi8_prefill_row(bA, bAS, bW8, bS8, bC, bM, bN, bK, 0));
-            else if (mode == 1) HIP_OK(sioq_gfx115x_hi4_prefill_row(bA, bAS, bW4, bS4, bC, bM, bN, bK, 0));
-            else HIP_OK(sioq_gfx115x_pop25_prefill(bA, bAS, bPW, bS8, bC, bM, bN, bK, 0));
-        }
+    const char *nm[8] = {
+        "k_sioq_hi8_prefill_row",
+        "k_sioq_hi8_prefill_blk128",
+        "k_sioq_hi4_prefill_row",
+        "k_sioq_hsq4_unif_g8",
+        "k_sioq_hsq4_g16",
+        "k_sioq_hi6_prefill_row",
+        "k_sioq_hi6_prefill_g128",
+        "k_sioq_pop25_prefill"
+    };
+    for (int mode = 0; mode < 8; ++mode) {
+        auto run_one = [&]() -> hipError_t {
+            if (mode == 0) return sioq_gfx115x_hi8_prefill_row(bA, bAS, bW8, bS8, bC, bM, bN, bK, 0);
+            else if (mode == 1) return sioq_gfx115x_hi8_prefill_blk128(bA, bAS_blk, bW8, bS8, false, bC, bM, bN, bK, 0);
+            else if (mode == 2) return sioq_gfx115x_hi4_prefill_row(bA, bAS, bW4, bS4, bC, bM, bN, bK, 0);
+            else if (mode == 3) return sioq_gfx115x_hsq4_unif_g8_prefill(bA, bAS, bW4, bS4, bC, bM, bN, bK, 0);
+            else if (mode == 4) return sioq_gfx115x_hsq4_g16_prefill(bA, bAS, bW4, bS4, bC, bM, bN, bK, 0);
+            else if (mode == 5) return sioq_gfx115x_hi6_prefill(bA, bAS, bW6, bS8, false, bC, bM, bN, bK, 0);
+            else if (mode == 6) return sioq_gfx115x_hi6_prefill(bA, bAS, bW6, bS8_g128, true, bC, bM, bN, bK, 0);
+            else return sioq_gfx115x_pop25_prefill(bA, bAS, bPW, bS8, bC, bM, bN, bK, 0);
+        };
+        for (int w = 0; w < 3; ++w) HIP_OK(run_one());
         HIP_OK(hipDeviceSynchronize());
         HIP_OK(hipEventRecord(ev0));
-        for (int it = 0; it < iters; ++it) {
-            if (mode == 0) HIP_OK(sioq_gfx115x_hi8_prefill_row(bA, bAS, bW8, bS8, bC, bM, bN, bK, 0));
-            else if (mode == 1) HIP_OK(sioq_gfx115x_hi4_prefill_row(bA, bAS, bW4, bS4, bC, bM, bN, bK, 0));
-            else HIP_OK(sioq_gfx115x_pop25_prefill(bA, bAS, bPW, bS8, bC, bM, bN, bK, 0));
-        }
+        for (int it = 0; it < iters; ++it) HIP_OK(run_one());
         HIP_OK(hipEventRecord(ev1));
         HIP_OK(hipEventSynchronize(ev1));
         float ms = 0.0f;
         HIP_OK(hipEventElapsedTime(&ms, ev0, ev1));
-        const char *nm[3] = {"k_sioq_hi8_prefill_row", "k_sioq_hi4_prefill_row", "k_sioq_pop25_prefill"};
         double avg_s = (ms / (double)iters) * 1e-3;
-        printf("[BENCH M=512 4096x4096] %-24s : %.3f ms (%.2f TOPS)\n", nm[mode], avg_s * 1e3, (ops / avg_s) / 1e12);
+        printf("[BENCH M=512 4096x4096] %-26s : %.3f ms (%.2f TOPS)\n", nm[mode], avg_s * 1e3, (ops / avg_s) / 1e12);
     }
-    printf("=== ALL HIP v0.9 KERNELS VERIFIED (0-ULP) ===\n");
+
+    // Cold-DRAM rotating-bank M=1 decode (> 256 MiB > 32 MiB MALL, zero-copy mapped GTT matching .sioq mmap!)
+    const uint32_t n_banks = 32u;
+    const size_t w8_b = (size_t)bN * bK, w4_b = (size_t)bN * (bK >> 1u), w6_b = (size_t)bN * ((size_t)bK * 3u / 4u);
+    const size_t s4_b = sioq_hi4_scales_bytes(bN, bK, SIOQ_SCALE_HI4_ROW_U4);
+    int8_t *ring_w8; uint8_t *ring_w4, *ring_s4, *ring_w6;
+    HIP_OK(hipHostMalloc(&ring_w8, n_banks * w8_b, hipHostMallocMapped));
+    HIP_OK(hipHostMalloc(&ring_w4, n_banks * w4_b, hipHostMallocMapped));
+    HIP_OK(hipHostMalloc(&ring_s4, n_banks * s4_b, hipHostMallocMapped));
+    HIP_OK(hipHostMalloc(&ring_w6, n_banks * w6_b, hipHostMallocMapped));
+    memset(ring_w8, 0x11, n_banks * w8_b);
+    memset(ring_w4, 0x22, n_banks * w4_b);
+    memset(ring_s4, 0x33, n_banks * s4_b);
+    memset(ring_w6, 0x44, n_banks * w6_b);
+    const char *dnm[4] = {"k_sioq_hi8_decode (8.0b)", "k_sioq_hsq4_unif_g8_decode (4.25b)", "k_sioq_hi6_decode ROW (6.0b)", "k_sioq_hi6_decode G128 (6.125b)"};
+    const double dbytes[4] = {(double)w8_b, (double)(w4_b + s4_b), (double)w6_b, (double)(w6_b + (size_t)bN * (bK >> 7u) * 2u)};
+    for (int dm_i = 0; dm_i < 4; ++dm_i) {
+        auto run_dec = [&](uint32_t bi) -> hipError_t {
+            if (dm_i == 0) return sioq_gfx115x_hi8_decode(bA, bAS, ring_w8 + bi * w8_b, bS8, bY1, bN, bK, 0);
+            else if (dm_i == 1) return sioq_gfx115x_hsq4_unif_g8_decode(bA, bAS, ring_w4 + bi * w4_b, ring_s4 + bi * s4_b, bY1, bN, bK, 0);
+            else if (dm_i == 2) return sioq_gfx115x_hi6_decode(bA, bAS, ring_w6 + bi * w6_b, bS8, false, bY1, bN, bK, 0);
+            else return sioq_gfx115x_hi6_decode(bA, bAS, ring_w6 + bi * w6_b, bS8_g128, true, bY1, bN, bK, 0);
+        };
+        for (uint32_t bi = 0u; bi < n_banks; ++bi) HIP_OK(run_dec(bi));
+        HIP_OK(hipDeviceSynchronize());
+        HIP_OK(hipEventRecord(ev0));
+        for (uint32_t bi = 0u; bi < n_banks; ++bi) HIP_OK(run_dec(bi));
+        HIP_OK(hipEventRecord(ev1));
+        HIP_OK(hipEventSynchronize(ev1));
+        float ms = 0.0f;
+        HIP_OK(hipEventElapsedTime(&ms, ev0, ev1));
+        double per_s = (ms / (double)n_banks) * 1e-3;
+        printf("[BENCH M=1 COLD-GTT 4096^2] %-34s : %.1f us (%.1f GB/s)\n", dnm[dm_i], per_s * 1e6, (dbytes[dm_i] / per_s) / 1e9);
+    }
+
+    // W6: Sub-4-Bit Capacity-Tier Coalesced Decode (POP25 stripe32, CPT-I8 stripe32, TRELLIS_ROW_U4_G128, PRQ-I8)
+    {
+        const uint32_t nb_p = pK >> 7u;
+        const size_t n_words = (size_t)pN * nb_p * 8u;
+        uint32_t *h_row_w = (uint32_t *)malloc(n_words * sizeof(uint32_t));
+        uint32_t *h_str_w = (uint32_t *)malloc(n_words * sizeof(uint32_t));
+        uint16_t *h_sup = (uint16_t *)malloc((size_t)pN * sizeof(uint16_t));
+        const size_t sub_rb = (size_t)((nb_p + 1u) >> 1u);
+        uint8_t *h_u4 = (uint8_t *)malloc((size_t)pN * sub_rb);
+        for (size_t i = 0; i < n_words; ++i) h_row_w[i] = (uint32_t)next_u64();
+        for (uint32_t n = 0u; n < pN; ++n) {
+            h_sup[n] = sioq_f32_to_f16(0.01f + 0.0005f * (float)(n & 15u));
+            for (size_t j = 0; j < sub_rb; ++j) h_u4[(size_t)n * sub_rb + j] = (uint8_t)next_u64();
+        }
+        for (uint32_t sg = 0u; sg < (pN >> 5u); ++sg) {
+            for (uint32_t b = 0u; b < nb_p; ++b) {
+                uint32_t lane_w[32u * 8u];
+                for (uint32_t l = 0u; l < 32u; ++l) {
+                    memcpy(lane_w + l * 8u, h_row_w + ((size_t)(sg * 32u + l) * nb_p + b) * 8u, 32u);
+                }
+                sioq_stripe_pack_32x128(lane_w, SIOQ_RATE_200, h_str_w + ((size_t)sg * nb_p + b) * 256u);
+            }
+        }
+        uint32_t *d_str_w; uint16_t *d_sup; uint8_t *d_u4;
+        HIP_OK(hipMalloc(&d_str_w, n_words * sizeof(uint32_t)));
+        HIP_OK(hipMalloc(&d_sup, (size_t)pN * sizeof(uint16_t)));
+        HIP_OK(hipMalloc(&d_u4, (size_t)pN * sub_rb));
+        HIP_OK(hipMemcpy(d_str_w, h_str_w, n_words * sizeof(uint32_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_sup, h_sup, (size_t)pN * sizeof(uint16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_u4, h_u4, (size_t)pN * sub_rb, hipMemcpyHostToDevice));
+
+        float *h_yref = (float *)malloc((size_t)pN * sizeof(float));
+        for (int is_cpt = 0; is_cpt < 2; ++is_cpt) {
+            for (int has_u4 = 0; has_u4 < 2; ++has_u4) {
+                for (uint32_t n = 0u; n < pN; ++n) {
+                    int64_t sum64 = 0;
+                    int32_t sum32 = 0;
+                    for (uint32_t b = 0u; b < nb_p; ++b) {
+                        const uint32_t *wd = h_row_w + ((size_t)n * nb_p + b) * 8u;
+                        int32_t blk = 0;
+                        for (uint32_t ts = 0u; ts < 128u; ++ts) {
+                            uint32_t bp = 256u - ((ts + 1u) * 2u);
+                            uint32_t wi = bp >> 5u, bo = bp & 31u;
+                            uint32_t val = wd[wi] >> bo;
+                            if (bo + 16u > 32u) val |= wd[(wi + 1u) & 7u] << (32u - bo);
+                            int8_t w = is_cpt ? sioq_cpt_eval_i8((uint16_t)(val & 0xFFFFu))
+                                              : sioq_pop25_eval_i8((uint16_t)(val & 0xFFFFu));
+                            blk += (int32_t)hA[b * 128u + ts] * (int32_t)w;
+                        }
+                        if (has_u4) {
+                            uint8_t by = h_u4[(size_t)n * sub_rb + (b >> 1u)];
+                            uint32_t nib = (b & 1u) ? (by >> 4u) : (by & 0x0Fu);
+                            sum64 += (int64_t)blk * (int64_t)(nib + 1u);
+                        } else {
+                            sum32 += blk;
+                        }
+                    }
+                    if (has_u4) h_yref[n] = ((float)sum64 * hAS[0]) * (sioq_f16_to_f32(h_sup[n]) * 0.0625f);
+                    else        h_yref[n] = ((float)sum32 * hAS[0]) * sioq_f16_to_f32(h_sup[n]);
+                }
+                if (is_cpt) HIP_OK(sioq_gfx115x_cpt_i8_decode_2b_stripe32(dA, dAS, d_str_w, d_sup, has_u4 ? d_u4 : NULL, dY1, pN, pK, 0));
+                else        HIP_OK(sioq_gfx115x_pop25_decode_stripe32(dA, dAS, d_str_w, d_sup, has_u4 ? d_u4 : NULL, dY1, pN, pK, 0));
+                HIP_OK(hipMemcpy(hY1, dY1, (size_t)pN * sizeof(float), hipMemcpyDeviceToHost));
+                int dm6 = 0;
+                for (uint32_t n = 0u; n < pN; ++n) if (memcmp(&hY1[n], &h_yref[n], 4) != 0) dm6++;
+                printf("[PARITY W6] %s stripe32 (%s): %d/%u (0-ULP=%s)\n",
+                       is_cpt ? "CPT-I8" : "POP25 ", has_u4 ? "U4_G128" : "ROW    ", dm6, pN, !dm6 ? "PASS" : "FAIL");
+                if (dm6) return 14;
+            }
+        }
+
+        const size_t n_prq = (size_t)pN * (pK >> 3u);
+        uint16_t *h_prq = (uint16_t *)malloc(n_prq * sizeof(uint16_t));
+        for (size_t i = 0; i < n_prq; ++i) h_prq[i] = (uint16_t)next_u64();
+        sioq_prq_gemm_i8_ref(hA, hAS, h_prq, h_sup, 1u, pN, pK, h_yref);
+        uint16_t *d_prq;
+        HIP_OK(hipMalloc(&d_prq, n_prq * sizeof(uint16_t)));
+        HIP_OK(hipMemcpy(d_prq, h_prq, n_prq * sizeof(uint16_t), hipMemcpyHostToDevice));
+        HIP_OK(sioq_gfx115x_prq_i8_decode(dA, dAS, d_prq, d_sup, dY1, pN, pK, 0));
+        HIP_OK(hipMemcpy(hY1, dY1, (size_t)pN * sizeof(float), hipMemcpyDeviceToHost));
+        int dm_prq = 0;
+        for (uint32_t n = 0u; n < pN; ++n) if (memcmp(&hY1[n], &h_yref[n], 4) != 0) dm_prq++;
+        printf("[PARITY W6] PRQ-I8 decode (2.00 bpw): %d/%u (0-ULP=%s)\n", dm_prq, pN, !dm_prq ? "PASS" : "FAIL");
+        if (dm_prq) return 15;
+
+        // Cold-GTT rotating-bank M=1 decode @ 4096x4096 (32 banks x 4 MiB = 128 MiB > 32 MiB MALL)
+        const uint32_t nb_b = 32u;
+        const size_t w2_b = (size_t)bN * (bK >> 2u);
+        const size_t u4_b = (size_t)bN * ((bK >> 7u) >> 1u);
+        uint32_t *ring_w2; uint8_t *ring_u4;
+        HIP_OK(hipHostMalloc(&ring_w2, nb_b * w2_b, hipHostMallocMapped));
+        HIP_OK(hipHostMalloc(&ring_u4, nb_b * u4_b, hipHostMallocMapped));
+        memset(ring_w2, 0x5A, nb_b * w2_b);
+        memset(ring_u4, 0x77, nb_b * u4_b);
+        const char *w6nm[5] = {
+            "POP25 row-major (old baseline)",
+            "POP25 stripe32 (ROW)",
+            "CPT-I8 stripe32 (ROW)",
+            "CPT-I8 stripe32 (U4_G128)",
+            "PRQ-I8 decode (register-only)"
+        };
+        const double w6bytes[5] = { (double)w2_b, (double)w2_b, (double)w2_b, (double)(w2_b + u4_b), (double)w2_b };
+        for (int m6 = 0; m6 < 5; ++m6) {
+            auto run6 = [&](uint32_t bi) -> hipError_t {
+                const uint32_t *wp = ring_w2 + (size_t)bi * (w2_b / 4u);
+                const uint8_t *up = ring_u4 + (size_t)bi * u4_b;
+                if (m6 == 0) return sioq_gfx115x_pop25_decode(bA, bAS, wp, bS8, bY1, bN, bK, 0);
+                else if (m6 == 1) return sioq_gfx115x_pop25_decode_stripe32(bA, bAS, wp, bS8, NULL, bY1, bN, bK, 0);
+                else if (m6 == 2) return sioq_gfx115x_cpt_i8_decode_2b_stripe32(bA, bAS, wp, bS8, NULL, bY1, bN, bK, 0);
+                else if (m6 == 3) return sioq_gfx115x_cpt_i8_decode_2b_stripe32(bA, bAS, wp, bS8, up, bY1, bN, bK, 0);
+                else return sioq_gfx115x_prq_i8_decode(bA, bAS, (const uint16_t *)wp, bS8, bY1, bN, bK, 0);
+            };
+            for (uint32_t bi = 0u; bi < nb_b; ++bi) HIP_OK(run6(bi));
+            HIP_OK(hipDeviceSynchronize());
+            HIP_OK(hipEventRecord(ev0));
+            for (uint32_t bi = 0u; bi < nb_b; ++bi) HIP_OK(run6(bi));
+            HIP_OK(hipEventRecord(ev1));
+            HIP_OK(hipEventSynchronize(ev1));
+            float ms = 0.0f;
+            HIP_OK(hipEventElapsedTime(&ms, ev0, ev1));
+            double per_s = (ms / (double)nb_b) * 1e-3;
+            printf("[BENCH W6 M=1 COLD-GTT 4096^2] %-30s : %.1f us (%.1f GB/s)\n", w6nm[m6], per_s * 1e6, (w6bytes[m6] / per_s) / 1e9);
+        }
+    }
+
+    // W7.1: Wave32 Warp-Indexed Lossless L0_BF16_TOP3 GEMV Parity + lm_head (150144 x 2048) Cold-GTT Benchmark
+    {
+        const size_t p_el = (size_t)pN * pK;
+        uint16_t *w_bf = (uint16_t *)malloc(p_el * sizeof(uint16_t));
+        for (size_t i = 0; i < p_el; ++i) {
+            float v = hW[i]; uint32_t u; memcpy(&u, &v, 4); w_bf[i] = (uint16_t)(u >> 16u);
+        }
+        uint8_t *raw_sm = (uint8_t *)malloc(p_el);
+        size_t cap = sioq_l0_bf16_top3_max_exp_bytes(p_el);
+        uint8_t *exp_st = (uint8_t *)malloc(cap);
+        size_t exp_b = 0;
+        sioq_l0_bf16_top3_encode(w_bf, p_el, raw_sm, exp_st, cap, &exp_b);
+        float *y_ref = (float *)malloc((size_t)pN * sizeof(float));
+        sioq_l0_bf16_top3_gemv_ref(hX, raw_sm, exp_st, exp_b, pN, pK, y_ref);
+        uint8_t *d_sm, *d_exp;
+        HIP_OK(hipMalloc(&d_sm, p_el));
+        HIP_OK(hipMalloc(&d_exp, exp_b));
+        HIP_OK(hipMemcpy(d_sm, raw_sm, p_el, hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_exp, exp_st, exp_b, hipMemcpyHostToDevice));
+        HIP_OK(sioq_gfx115x_l0_bf16_top3_gemv(dX, d_sm, d_exp, dY1, pN, pK, 0));
+        HIP_OK(hipMemcpy(hY1, dY1, (size_t)pN * sizeof(float), hipMemcpyDeviceToHost));
+        float max_e = 0.0f;
+        for (uint32_t n = 0; n < pN; ++n) max_e = fmaxf(max_e, fabsf(hY1[n] - y_ref[n]));
+        printf("[PARITY W7.1] k_sioq_l0_bf16_top3_gemv: max_abs_err=%.3e (%s)\n", max_e, max_e < 1e-4f ? "PASS" : "FAIL");
+        if (max_e >= 1e-4f) return 16;
+        HIP_OK(hipFree(d_sm)); HIP_OK(hipFree(d_exp)); free(w_bf); free(raw_sm); free(exp_st); free(y_ref);
+
+        const uint32_t lmN = 150144u, lmK = 2048u;
+        const size_t lm_el = (size_t)lmN * lmK;
+        uint16_t *lm_bf = (uint16_t *)malloc(lm_el * sizeof(uint16_t));
+        for (size_t i = 0; i < lm_el; ++i) {
+            uint64_t r = next_u64();
+            uint32_t p = (uint32_t)((r >> 8u) & 255u);
+            uint16_t exp = (p < 110u) ? 121u : ((p < 185u) ? 120u : ((p < 225u) ? 119u : (uint16_t)(115u + (p & 7u))));
+            lm_bf[i] = (uint16_t)((((r >> 7u) & 1u) << 15u) | (exp << 7u) | (r & 0x7Fu));
+        }
+        uint8_t *lm_sm = (uint8_t *)malloc(lm_el);
+        size_t lm_cap = sioq_l0_bf16_top3_max_exp_bytes(lm_el);
+        uint8_t *lm_exp = (uint8_t *)malloc(lm_cap);
+        size_t lm_exp_b = 0;
+        sioq_l0_bf16_top3_encode(lm_bf, lm_el, lm_sm, lm_exp, lm_cap, &lm_exp_b);
+        float *d_lmx, *d_lmy; uint8_t *d_lmsm, *d_lmexp;
+        HIP_OK(hipMalloc(&d_lmx, (size_t)lmK * sizeof(float)));
+        HIP_OK(hipMalloc(&d_lmy, (size_t)lmN * sizeof(float)));
+        HIP_OK(hipHostMalloc(&d_lmsm, lm_el, hipHostMallocMapped));
+        HIP_OK(hipHostMalloc(&d_lmexp, lm_exp_b, hipHostMallocMapped));
+        HIP_OK(hipMemset(d_lmx, 0, (size_t)lmK * sizeof(float)));
+        memcpy(d_lmsm, lm_sm, lm_el);
+        memcpy(d_lmexp, lm_exp, lm_exp_b);
+        for (int w = 0; w < 3; ++w) HIP_OK(sioq_gfx115x_l0_bf16_top3_gemv(d_lmx, d_lmsm, d_lmexp, d_lmy, lmN, lmK, 0));
+        HIP_OK(hipDeviceSynchronize());
+        HIP_OK(hipEventRecord(ev0));
+        for (int it = 0; it < 10; ++it) HIP_OK(sioq_gfx115x_l0_bf16_top3_gemv(d_lmx, d_lmsm, d_lmexp, d_lmy, lmN, lmK, 0));
+        HIP_OK(hipEventRecord(ev1));
+        HIP_OK(hipEventSynchronize(ev1));
+        float ms7 = 0.0f; HIP_OK(hipEventElapsedTime(&ms7, ev0, ev1));
+        double per_s = (ms7 / 10.0) * 1e-3;
+        printf("[BENCH W7.1 lm_head 150144x2048] L0_BF16_TOP3 (%.2f bpw, 0-ULP): %.3f ms (%.1f GB/s)\n",
+               (double)(lm_el + lm_exp_b) * 8.0 / (double)lm_el, per_s * 1e3, ((double)(lm_el + lm_exp_b) / per_s) / 1e9);
+        HIP_OK(hipFree(d_lmx)); HIP_OK(hipFree(d_lmy)); HIP_OK(hipHostFree(d_lmsm)); HIP_OK(hipHostFree(d_lmexp));
+        free(lm_bf); free(lm_sm); free(lm_exp);
+    }
+    printf("=== ALL HIP v0.9.6 KERNELS VERIFIED (0-ULP + W6 + W7.1) ===\n");
     return 0;
 }

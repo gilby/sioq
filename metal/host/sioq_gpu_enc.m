@@ -81,6 +81,13 @@ typedef struct {
     uint32_t is_init;
 } HostHessianProxParams;
 
+typedef struct {
+    uint32_t rows;
+    uint32_t tc_count;
+    float    scale_mult;
+    uint32_t pad0;
+} HostRowU4G128Params;
+
 // ============================================================================
 // Encoder Context (Reusable Buffers & Pipelines)
 // ============================================================================
@@ -108,6 +115,7 @@ typedef struct {
     __strong id<MTLComputePipelineState> psoLsRefit;
     __strong id<MTLComputePipelineState> psoPack;
     __strong id<MTLComputePipelineState> psoHessianProx;
+    __strong id<MTLComputePipelineState> psoRowU4Scales;
 
     // Reusable double-buffered host-shared I/O slots
     uint32_t cap_vecs;
@@ -124,6 +132,8 @@ typedef struct {
     __strong id<MTLBuffer> bufSnrOut[SIOQ_GPU_NUM_SLOTS];
     __strong id<MTLBuffer> bufHDiag[SIOQ_GPU_NUM_SLOTS];
     __strong id<MTLBuffer> bufHSnrOut[SIOQ_GPU_NUM_SLOTS];
+    __strong id<MTLBuffer> bufRowSupF16[SIOQ_GPU_NUM_SLOTS];
+    __strong id<MTLBuffer> bufRowU4[SIOQ_GPU_NUM_SLOTS];
 
     // Reusable private GPU intermediates (serial queue => 1 shared set across slots)
     __strong id<MTLBuffer> bufWRotVecs;
@@ -154,7 +164,7 @@ typedef struct {
 } SioqGpuEncCtx;
 
 static bool valid_gpu_codebook(uint32_t codebook) {
-    return codebook == (uint32_t)SIOQ_CB_POP25;
+    return codebook == (uint32_t)SIOQ_CB_POP25 || codebook == (uint32_t)SIOQ_CB_CPT_I8;
 }
 
 // ============================================================================
@@ -321,8 +331,11 @@ static bool ensure_chunk_buffers(SioqGpuEncCtx *c, uint32_t need_vecs, size_t ne
             c->bufSeedsOut[s]      = [c->device newBufferWithLength:seeds_bytes   options:MTLResourceStorageModeShared];
             c->bufSnrOut[s]        = [c->device newBufferWithLength:snr_bytes     options:MTLResourceStorageModeShared];
             c->bufHSnrOut[s]       = [c->device newBufferWithLength:(size_t)new_vecs * sizeof(HostFloat2) options:MTLResourceStorageModeShared];
+            c->bufRowSupF16[s]     = [c->device newBufferWithLength:(size_t)new_vecs * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+            c->bufRowU4[s]         = [c->device newBufferWithLength:(size_t)new_vecs options:MTLResourceStorageModeShared];
             if (!c->bufWIn[s] || !c->bufStriped[s] || !c->bufTileScalesF16[s] ||
-                !c->bufSeedsOut[s] || !c->bufSnrOut[s] || !c->bufHSnrOut[s]) {
+                !c->bufSeedsOut[s] || !c->bufSnrOut[s] || !c->bufHSnrOut[s] ||
+                !c->bufRowSupF16[s] || !c->bufRowU4[s]) {
                 return false;
             }
         }
@@ -409,7 +422,8 @@ void *sioq_gpu_enc_create(const char *metal_dir) {
         id<MTLComputePipelineState> psoLsRefit     = build_pso(dev, lib, @"sioq_tile_ls_refit_gpu");
         id<MTLComputePipelineState> psoPack        = build_pso(dev, lib, @"sioq_pack_stripes_gpu");
         id<MTLComputePipelineState> psoHessianProx = build_pso(dev, lib, @"sioq_hessian_prox_step_gpu");
-        if (!psoFwht || !psoViterbi || !psoViterbi16 || !psoLsRefit || !psoPack || !psoHessianProx) {
+        id<MTLComputePipelineState> psoRowU4Scales = build_pso(dev, lib, @"sioq_row_u4_g128_scales_gpu");
+        if (!psoFwht || !psoViterbi || !psoViterbi16 || !psoLsRefit || !psoPack || !psoHessianProx || !psoRowU4Scales) {
             return NULL;
         }
 
@@ -426,6 +440,7 @@ void *sioq_gpu_enc_create(const char *metal_dir) {
         c->psoLsRefit     = psoLsRefit;
         c->psoPack        = psoPack;
         c->psoHessianProx = psoHessianProx;
+        c->psoRowU4Scales = psoRowU4Scales;
 
         // Precompute exact 12-bit codebook RMS for POP25 (SIOQ_CB_POP25 = 8)
         float lut[4096];
@@ -436,6 +451,13 @@ void *sioq_gpu_enc_create(const char *metal_dir) {
             ss += v * v;
         }
         c->cb_rms[SIOQ_CB_POP25] = (float)sqrt(ss / 4096.0);
+        sioq_codebook_fill_lut12(SIOQ_CB_CPT_I8, lut);
+        double ss_cpt = 0.0;
+        for (int i = 0; i < 4096; ++i) {
+            double v = (double)lut[i];
+            ss_cpt += v * v;
+        }
+        c->cb_rms[SIOQ_CB_CPT_I8] = (float)sqrt(ss_cpt / 4096.0);
 
         // Choose chunk target based on GPU working set (16,384 vecs saturates 80c M5 Ultra!)
         const uint64_t ws = dev.recommendedMaxWorkingSetSize;
@@ -1206,6 +1228,253 @@ int sioq_gpu_encode_matrix_p1_hessian_slice(
             } else {
                 *out_snr_db = 0.0f;
             }
+        }
+        return SIOQ_OK;
+    }
+}
+
+static int drain_row_u4_slot(SioqGpuEncCtx *c,
+                             SioqChunkJob *job,
+                             int slot,
+                             uint32_t total_rows,
+                             uint32_t tc_count,
+                             size_t group_bytes,
+                             int open_chain,
+                             bool want_snr,
+                             uint8_t *out_packed_stripes,
+                             uint8_t *out_row_u4_scales,
+                             uint16_t *out_open_seeds,
+                             double *acc_sig,
+                             double *acc_err) {
+    if (!job->active) return SIOQ_OK;
+    [job->cb waitUntilCompleted];
+    NSError *err = job->cb.error;
+    job->cb = nil;
+    job->active = false;
+    if (err) {
+        fprintf(stderr, "[sioq_gpu_enc] Metal command buffer error (row_u4): %s\n",
+                err.localizedDescription.UTF8String);
+        return SIOQ_ERR_IO;
+    }
+
+    const size_t sg_off = (size_t)(job->row_start >> 5u) * (size_t)tc_count;
+    memcpy(out_packed_stripes + sg_off * group_bytes,
+           c->bufStriped[slot].contents,
+           job->striped_bytes);
+
+    const size_t sub_rb = (size_t)((tc_count + 1u) >> 1u);
+    uint8_t *dst_sup = out_row_u4_scales + (size_t)job->row_start * sizeof(uint16_t);
+    uint8_t *dst_u4  = out_row_u4_scales + (size_t)total_rows * sizeof(uint16_t) + (size_t)job->row_start * sub_rb;
+    memcpy(dst_sup, c->bufRowSupF16[slot].contents, (size_t)job->chunk_rows * sizeof(uint16_t));
+    memcpy(dst_u4,  c->bufRowU4[slot].contents,     (size_t)job->chunk_rows * sub_rb);
+
+    if (open_chain && out_open_seeds) {
+        const size_t seed_off = (size_t)job->row_start * (size_t)tc_count;
+        memcpy(out_open_seeds + seed_off,
+               c->bufSeedsOut[slot].contents,
+               job->seeds_count * sizeof(uint16_t));
+    }
+    if (want_snr) {
+        const HostFloat2 *snr = (const HostFloat2 *)c->bufSnrOut[slot].contents;
+        for (uint32_t g = 0; g < job->num_groups; ++g) {
+            *acc_sig += (double)snr[g].sig;
+            *acc_err += (double)snr[g].err;
+        }
+    }
+    return SIOQ_OK;
+}
+
+int sioq_gpu_encode_matrix_p1_row_u4(
+    void *ctx,
+    const float *W_rowmajor,
+    uint32_t rows,
+    uint32_t cols,
+    uint16_t rate_q4,
+    uint32_t state_bits,
+    int open_chain,
+    uint32_t codebook,
+    uint64_t seed_left,
+    uint64_t seed_right,
+    uint8_t *out_packed_stripes,
+    uint8_t *out_row_u4_scales,
+    uint16_t *out_open_seeds,
+    float *out_snr_db)
+{
+    if (!ctx || !W_rowmajor || !out_packed_stripes || !out_row_u4_scales) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (rows == 0u || cols == 0u || (rows & 127u) != 0u || (cols & 127u) != 0u || (cols >> 7u) > 256u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (state_bits != 12u && state_bits != 16u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (!valid_rate_q4(rate_q4) || !valid_gpu_codebook(codebook)) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (open_chain && !out_open_seeds) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+
+    @autoreleasepool {
+        SioqGpuEncCtx *c = (SioqGpuEncCtx *)ctx;
+        const uint32_t tc_count    = cols >> 7u;
+        const size_t   group_bytes = (size_t)rate_q4 * 128u;
+        const uint32_t bp_stride   = (state_bits == 16u)
+            ? ((rate_q4 == 16u) ? 2048u : ((rate_q4 >= 12u) ? 4096u : 8192u))
+            : ((rate_q4 == 16u) ? 128u  : ((rate_q4 >= 12u) ? 256u  : 512u));
+
+        const uint32_t chunk_vec_cap = (state_bits == 16u)
+            ? ((c->target_chunk_vecs >= 16384u) ? 1024u : 512u)
+            : c->target_chunk_vecs;
+        uint32_t max_tr_chunk = chunk_vec_cap / cols;
+        if (max_tr_chunk == 0u) max_tr_chunk = 1u;
+        const uint32_t total_tr = rows >> 7u;
+        if (max_tr_chunk > total_tr) max_tr_chunk = total_tr;
+
+        const uint32_t max_chunk_vecs = max_tr_chunk * cols;
+        const size_t   need_bp_bytes  = (size_t)max_chunk_vecs * 128u * (size_t)bp_stride;
+        if (!ensure_chunk_buffers(c, max_chunk_vecs, need_bp_bytes)) return SIOQ_ERR_OOM;
+        if (state_bits == 16u) {
+            const size_t need_cost16 = (size_t)max_chunk_vecs * 2u * 65536u * sizeof(uint16_t);
+            if (!ensure_cost16_buffer(c, need_cost16)) return SIOQ_ERR_OOM;
+        }
+        if (!ensure_signs(c, seed_left, rows, seed_right, cols)) return SIOQ_ERR_OOM;
+
+        const bool  want_snr   = (out_snr_db != NULL);
+        const float scale_mult = optimal_scale_mult(c, codebook, rate_q4, state_bits);
+
+        SioqChunkJob jobs[SIOQ_GPU_NUM_SLOTS];
+        memset(jobs, 0, sizeof(jobs));
+        double acc_sig = 0.0, acc_err = 0.0;
+        int slot = 0;
+
+        for (uint32_t tr0 = 0u; tr0 < total_tr; tr0 += max_tr_chunk) {
+            uint32_t chunk_tr = total_tr - tr0;
+            if (chunk_tr > max_tr_chunk) chunk_tr = max_tr_chunk;
+            const uint32_t row0       = tr0 << 7u;
+            const uint32_t chunk_rows = chunk_tr << 7u;
+            const uint32_t chunk_vecs = chunk_tr * cols;
+            const uint32_t num_tiles  = chunk_tr * tc_count;
+            const uint32_t num_groups = (chunk_rows >> 5u) * tc_count;
+
+            int rc = drain_row_u4_slot(c, &jobs[slot], slot, rows, tc_count, group_bytes,
+                                       open_chain, want_snr,
+                                       out_packed_stripes, out_row_u4_scales, out_open_seeds,
+                                       &acc_sig, &acc_err);
+            if (rc != SIOQ_OK) {
+                int other = slot ^ 1;
+                if (jobs[other].active) {
+                    [jobs[other].cb waitUntilCompleted];
+                    jobs[other].cb = nil;
+                    jobs[other].active = false;
+                }
+                return rc;
+            }
+
+            memcpy(c->bufWIn[slot].contents,
+                   W_rowmajor + (size_t)row0 * (size_t)cols,
+                   (size_t)chunk_rows * (size_t)cols * sizeof(float));
+
+            id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+            // Pass 1: 2D FWHT-128 -> bufWRotVecs
+            HostFwht2dParams fp = { .rows = chunk_rows, .cols = cols, .row_offset = row0, .scale_mult = scale_mult };
+            [enc setComputePipelineState:c->psoFwht];
+            [enc setBuffer:c->bufWIn[slot]           offset:0 atIndex:0];
+            [enc setBuffer:c->bufSignsL              offset:0 atIndex:1];
+            [enc setBuffer:c->bufSignsR              offset:0 atIndex:2];
+            [enc setBuffer:c->bufWRotVecs            offset:0 atIndex:3];
+            [enc setBuffer:c->bufTileScalesF16[slot] offset:0 atIndex:4];
+            [enc setBuffer:c->bufVecScalesF32        offset:0 atIndex:5];
+            [enc setBytes:&fp length:sizeof(fp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(tc_count, chunk_tr, 1u)
+                threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+            // Pass 1.5: Per-(row, tc) ROW_U4_G128 scales -> bufRowSupF16, bufRowU4, bufVecScalesF32
+            HostRowU4G128Params rp = { .rows = chunk_rows, .tc_count = tc_count, .scale_mult = scale_mult, .pad0 = 0u };
+            [enc setComputePipelineState:c->psoRowU4Scales];
+            [enc setBuffer:c->bufWRotVecs         offset:0 atIndex:0];
+            [enc setBuffer:c->bufRowSupF16[slot]  offset:0 atIndex:1];
+            [enc setBuffer:c->bufRowU4[slot]      offset:0 atIndex:2];
+            [enc setBuffer:c->bufVecScalesF32     offset:0 atIndex:3];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(chunk_rows, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+
+            // Pass 2: Viterbi Trellis Encoder (reads per-vector bufVecScalesF32!)
+            HostViterbiEncParams vp = {
+                .num_vecs = chunk_vecs, .rate_q4 = (uint32_t)rate_q4,
+                .open_chain = open_chain ? 1u : 0u, .codebook = codebook
+            };
+            if (state_bits == 16u) {
+                [enc setComputePipelineState:c->psoViterbi16];
+                [enc setBuffer:c->bufWRotVecs      offset:0 atIndex:0];
+                [enc setBuffer:c->bufVecScalesF32  offset:0 atIndex:1];
+                [enc setBuffer:c->bufWordsOut      offset:0 atIndex:2];
+                [enc setBuffer:c->bufSeedsRaw      offset:0 atIndex:3];
+                [enc setBuffer:c->bufBpScratch     offset:0 atIndex:4];
+                [enc setBuffer:c->bufCost16Scratch offset:0 atIndex:5];
+                [enc setBytes:&vp length:sizeof(vp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(chunk_vecs, 1u, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            } else {
+                [enc setComputePipelineState:c->psoViterbi];
+                [enc setBuffer:c->bufWRotVecs     offset:0 atIndex:0];
+                [enc setBuffer:c->bufVecScalesF32 offset:0 atIndex:1];
+                [enc setBuffer:c->bufWordsOut     offset:0 atIndex:2];
+                [enc setBuffer:c->bufSeedsRaw     offset:0 atIndex:3];
+                [enc setBuffer:c->bufBpScratch    offset:0 atIndex:4];
+                [enc setBytes:&vp length:sizeof(vp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(chunk_vecs, 1u, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            }
+
+            // Pass 3: Coalesced 32-Lane Stripe Packer + GPU SNR against per-vector bufVecScalesF32
+            HostPackStripesParams pp = {
+                .num_groups = num_groups, .rate_q4 = (uint32_t)rate_q4, .tc_count = tc_count,
+                .open_chain = open_chain ? 1u : 0u, .codebook = codebook,
+                .compute_snr = want_snr ? 1u : 0u, .state_bits = state_bits, .pad1 = 0u
+            };
+            [enc setComputePipelineState:c->psoPack];
+            [enc setBuffer:c->bufWordsOut       offset:0 atIndex:0];
+            [enc setBuffer:c->bufSeedsRaw       offset:0 atIndex:1];
+            [enc setBuffer:c->bufStriped[slot]  offset:0 atIndex:2];
+            [enc setBuffer:c->bufSeedsOut[slot] offset:0 atIndex:3];
+            [enc setBuffer:c->bufWRotVecs       offset:0 atIndex:4];
+            [enc setBuffer:c->bufVecScalesF32   offset:0 atIndex:5];
+            [enc setBuffer:c->bufSnrOut[slot]   offset:0 atIndex:6];
+            [enc setBytes:&pp length:sizeof(pp) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake((num_groups + 3u) / 4u, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+            [enc endEncoding];
+            [cb commit];
+
+            jobs[slot].cb            = cb;
+            jobs[slot].row_start     = row0;
+            jobs[slot].chunk_rows    = chunk_rows;
+            jobs[slot].num_tiles     = num_tiles;
+            jobs[slot].num_groups    = num_groups;
+            jobs[slot].striped_bytes = (size_t)num_groups * group_bytes;
+            jobs[slot].seeds_count   = (size_t)chunk_rows * (size_t)tc_count;
+            jobs[slot].active        = true;
+
+            slot ^= 1;
+        }
+
+        for (int i = 0; i < SIOQ_GPU_NUM_SLOTS; ++i) {
+            int s = (slot + i) % SIOQ_GPU_NUM_SLOTS;
+            int rc = drain_row_u4_slot(c, &jobs[s], s, rows, tc_count, group_bytes,
+                                       open_chain, want_snr,
+                                       out_packed_stripes, out_row_u4_scales, out_open_seeds,
+                                       &acc_sig, &acc_err);
+            if (rc != SIOQ_OK) return rc;
+        }
+
+        if (out_snr_db) {
+            *out_snr_db = (acc_sig > 0.0 && acc_err > 0.0) ? (float)(10.0 * log10(acc_sig / acc_err)) : 0.0f;
         }
         return SIOQ_OK;
     }

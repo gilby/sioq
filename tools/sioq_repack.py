@@ -37,6 +37,8 @@ ABI_MAP: Dict[str, int] = {
     "amd_gfx115x": conv.SIOQ_ABI_AMD_GFX115X,
     "sm8x": conv.SIOQ_ABI_NV_SM8X,
     "nv_sm8x": conv.SIOQ_ABI_NV_SM8X,
+    "sm89": conv.SIOQ_ABI_NV_SM89,
+    "nv_sm89": conv.SIOQ_ABI_NV_SM89,
     "sm70": conv.SIOQ_ABI_NV_SM70,
     "nv_sm70": conv.SIOQ_ABI_NV_SM70,
     "sm100": conv.SIOQ_ABI_NV_SM100,

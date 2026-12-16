@@ -477,10 +477,107 @@ sioq_status_t sioq_damp_quantize_head(const float *state_in, uint32_t n_elems,
 sioq_status_t sioq_damp_dequantize_head(const int8_t *q_in, uint32_t n_elems,
                                         float scale, float *out_state);
 
-/* Unified Speed / Quality / Both packing tier name selector */
+/* Unified Speed / Quality / Both packing tier name selector (v0.9.4 hardware-exact presets) */
 const char *sioq_select_packing_name(sioq_opt_goal_t goal,
                                      uint32_t target_bpw_q4,
                                      sioq_layout_abi_t abi);
+
+/* v0.9.4: OCP MX v1.0 FP6 E3M2 (SIOQ_TIER_FP6_E3M2 = 11, 6.25 bpw, +/-28 range, L2-optimal UE8M0) */
+sioq_status_t sioq_fp6_e3m2_encode(const float *W, uint32_t rows, uint32_t cols,
+                                   uint8_t *out_codes, uint8_t *out_ue8m0);
+
+sioq_status_t sioq_fp6_e3m2_decode(const uint8_t *codes, const uint8_t *ue8m0,
+                                   uint32_t rows, uint32_t cols, float *out_W);
+
+/* v0.9.4: 8-bit Affine group-64 (SIOQ_TIER_AFFINE_Q8_G64 = 15, 8.50 bpw: uint8 q + packed fp16 (scale, bias)) */
+sioq_status_t sioq_affine_q8_g64_encode(const float *W, uint32_t rows, uint32_t cols,
+                                        uint8_t *out_codes, uint32_t *out_sb_f16x2);
+
+sioq_status_t sioq_affine_q8_g64_decode(const uint8_t *codes, const uint32_t *sb_f16x2,
+                                        uint32_t rows, uint32_t cols, float *out_W);
+
+/* v0.9.4: Automatic CurveTQ (ROT_NONE) vs CPT (ROT_H128) Kurtosis + Row-RMS-Ratio Gate.
+ * Selects SIOQ_ROT_H128 whenever excess_kurtosis > kurtosis_thr (default 8.0) OR
+ * max_row_rms / median_row_rms > row_ratio_thr (default 64.0); otherwise SIOQ_ROT_NONE. */
+#define SIOQ_CPT_KURTOSIS_THR_DEFAULT   8.0f
+#define SIOQ_CPT_ROW_RATIO_THR_DEFAULT 64.0f
+
+sioq_rotation_t sioq_cpt_auto_rotation(const float *W, uint32_t rows, uint32_t cols,
+                                       float kurtosis_thr, float row_ratio_thr,
+                                       float *out_excess_kurtosis,
+                                       float *out_row_rms_ratio);
+
+/* v0.9.5: Block-128 A8 Activation Quantization (SIOQ_ACT_I8_BLK128 = 3, TP-invariant, 0-ULP).
+ * Applies input Hadamard rotation (ROT_NONE, ROT_H128, or ROT_HWIDE), then computes one FP32
+ * scale per 128-element K-block: act_scale[m * (K/128) + kb] = (amax > 1e-12f) ? amax / 127.0f : 0.0f. */
+sioq_status_t sioq_act_quant_rot_i8_blk128(const float *X, uint32_t M, uint32_t K,
+                                           sioq_rotation_t rot_mode, uint64_t rot_seed,
+                                           int8_t *out_act_i8, float *out_act_scales_blk128);
+
+/* v0.9.5: Class A 0-ULP reference GEMM with ascending-kb FP32 accumulation for SIOQ_ACT_I8_BLK128.
+ * If w_per_blk128 is true, w_scales has [N, K/128] FP32 block scales; else [N] FP32 row scales. */
+sioq_status_t sioq_gemm_i8_blk128_ref(const int8_t *act_i8, const float *act_scales_blk128,
+                                      const int8_t *w_i8, const float *w_scales,
+                                      bool w_per_blk128,
+                                      uint32_t M, uint32_t N, uint32_t K,
+                                      float *out_C);
+
+/* =========================================================================
+ * SIOQ v0.9.6 (W7): Gated Breakthrough Primitives
+ *   - W7.1: Warp-Indexed Lossless L0_BF16_TOP3 GEMV reference (0-bit exact BF16)
+ *   - W7.2: FP8 E4M3FN Exponent-Folded MXFP4 Pre-Shift (spread <= 11, 4-op SWAR, 0-ULP)
+ *   - W7.3: ROT_H128 + MXFP4 + RM(1,3) (4.78 bpw) Encoder / Decoder for Dual-QMMA.SF
+ * ========================================================================= */
+
+/* W7.1: Exact tile-indexed L0_BF16_TOP3 M=1 GEMV CPU reference (K % 128 == 0). */
+sioq_status_t sioq_l0_bf16_top3_gemv_ref(const float   *x_f32,
+                                         const uint8_t *raw_sm,
+                                         const uint8_t *exp_stream,
+                                         size_t         exp_bytes,
+                                         uint32_t       N,
+                                         uint32_t       K,
+                                         float         *out_y);
+
+/* W7.2: 4-op SWAR E2M1x4 -> E4M3FNx4 with folded sub-block UE8M0 shift (shift <= 11, 0-ULP).
+ *       u4_in_bytes: 4 E2M1 nibbles placed in the low 4 bits of each byte. */
+static inline uint32_t sioq_e2m1x4_to_e4m3x4_shifted(uint32_t u4_in_bytes, uint32_t shift_sb) {
+    const uint32_t sign   = (u4_in_bytes & 0x08080808u) << 4u;
+    const uint32_t mag    = (u4_in_bytes & 0x07070707u);
+    const uint32_t is_sub = (mag & ~((mag >> 1u) | (mag >> 2u))) & 0x01010101u;
+    const uint32_t nz     = (mag | (mag >> 1u) | (mag >> 2u)) & 0x01010101u;
+    const uint32_t base   = 0x60u - (shift_sb << 3u);
+    return sign | ((nz * base) + (mag << 2u) - (is_sub << 2u));
+}
+
+/* Fold a 128-weight MXFP4 block (64B nibbles + 4 UE8M0 scales) into 128 E4M3FN bytes
+ * sharing ONE super-block scale 2^(e_max - 127 - 6). Returns SIOQ_ERR_OVERFLOW if spread > 11. */
+sioq_status_t sioq_mxfp4_preshift_fp8_e4m3_block128(const uint8_t *w_e2m1_64b,
+                                                    const uint8_t  ue8m0_4[4],
+                                                    uint8_t        out_e4m3_128[128],
+                                                    uint8_t       *out_super_ue8m0,
+                                                    float         *out_super_scale);
+
+/* W7.3: ROT_H128 + MXFP4 (4.25 bpw) + RM(1,3) (+0.50 bpw) -> 4.78 bpw Encoder / Decoder.
+ *       Dual-QMMA.SF compatible: W_rot ~= W_mxfp4 + row_delta_f16[r] * H_rm13. */
+sioq_status_t sioq_mxfp4_rm13_encode(const float     *W,
+                                     uint32_t         rows,
+                                     uint32_t         cols,
+                                     sioq_rotation_t  rot_mode,
+                                     uint64_t         rot_seed,
+                                     uint8_t         *out_e2m1,
+                                     uint8_t         *out_ue8m0,
+                                     uint8_t         *out_rm13_nibbles,
+                                     uint16_t        *out_row_delta_f16);
+
+sioq_status_t sioq_mxfp4_rm13_decode(const uint8_t   *w_e2m1,
+                                     const uint8_t   *w_ue8m0,
+                                     const uint8_t   *rm13_nibbles,
+                                     const uint16_t  *row_delta_f16,
+                                     uint32_t         rows,
+                                     uint32_t         cols,
+                                     sioq_rotation_t  rot_mode,
+                                     uint64_t         rot_seed,
+                                     float           *out_W);
 
 #ifdef __cplusplus
 }

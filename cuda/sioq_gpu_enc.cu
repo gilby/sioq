@@ -44,6 +44,29 @@ __device__ __forceinline__ int8_t sioq_pop25_eval_i8_dev(uint16_t state16) {
     return int8_t(__popc(m) - 12);
 }
 
+__constant__ int8_t c_sioq_cpt_lut_i8[64] = {
+    -120, -105, -95, -88, -82, -77, -72, -68,
+     -64,  -60, -57, -54, -51, -48, -45, -42,
+     -39,  -36, -34, -31, -29, -26, -24, -21,
+     -19,  -16, -13, -11,  -8,  -6,  -3,   0,
+       3,    6,   8,  11,  13,  16,  19,  21,
+      24,   26,  29,  31,  34,  36,  39,  42,
+      45,   48,  51,  54,  57,  60,  64,  68,
+      72,   77,  82,  88,  95, 105, 120,   0
+};
+
+__device__ __forceinline__ int8_t sioq_cpt_eval_i8_dev(uint16_t state16) {
+    const uint32_t u1 = (uint32_t(state16) * 0x9E3779B1u + 0x243F6A88u) >> 27u;
+    const uint32_t u2 = (uint32_t(state16) * 0x85EBCA77u + 0xB7E15162u) >> 27u;
+    return c_sioq_cpt_lut_i8[u1 + u2];
+}
+
+__device__ __forceinline__ int8_t sioq_cb_eval_i8_dev(uint16_t state16, uint32_t codebook) {
+    return (codebook == uint32_t(SIOQ_CB_CPT_I8))
+        ? sioq_cpt_eval_i8_dev(state16)
+        : sioq_pop25_eval_i8_dev(state16);
+}
+
 __device__ __forceinline__ float sioq_eval_codebook_f32_dev(uint32_t st, uint32_t state_bits) {
     uint16_t s16 = (state_bits == 16u) ? uint16_t(st) : uint16_t(st << 4u);
     return float(sioq_pop25_eval_i8_dev(s16));
@@ -1610,6 +1633,198 @@ int sioq_gpu_encode_matrix_p1_hessian_slice(
             *out_snr_db = 0.0f;
         }
     }
+    return SIOQ_OK;
+}
+
+/* v0.9.5: Direct-device 12-bit closed ring-128 Viterbi batch encoder for POP25 & CPT-I8
+ * across all quarter-step rates rate_q4 in {8,9,10,11,12,13,14,16} (2.00..4.00 bpw).
+ * Accepts CUDA device pointers directly from PyTorch / native callers; emits exact
+ * ring-128 bit-packed words AND exact decoded INT8 weights (0-ULP identical to CPU). */
+__global__ void sioq_viterbi_encode_12b_cb_cuda(
+    const float *__restrict__ W_in,
+    const float *__restrict__ scales,
+    uint32_t    *__restrict__ words_out,
+    int8_t      *__restrict__ deq_i8_out,
+    uint8_t     *__restrict__ bp_scratch,
+    uint32_t num_vecs,
+    uint32_t rate_q4,
+    uint32_t codebook)
+{
+    const uint32_t tgid = blockIdx.x;
+    if (tgid >= num_vecs) return;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t sgi  = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+
+    __shared__ __half   tg_lut[4096];
+    __shared__ __half   tg_cost[2][4096];
+    __shared__ float    tg_w[128];
+    __shared__ float    tg_min_val[128];
+    __shared__ uint32_t tg_min_idx[128];
+    __shared__ float    tg_sg_min[2][4];
+    __shared__ uint32_t tg_pinned_state;
+    __shared__ uint32_t tg_words[16];
+
+    for (uint32_t s = tid; s < 4096u; s += 128u) {
+        tg_lut[s] = __float2half_rn(float(sioq_cb_eval_i8_dev(uint16_t(s << 4u), codebook)));
+    }
+
+    const float sc = scales[tgid];
+    const float inv_sc = (sc > 1e-30f) ? (1.0f / sc) : 0.0f;
+    tg_w[tid] = W_in[size_t(tgid) * 128u + size_t(tid)] * inv_sc;
+    __syncthreads();
+
+    uint32_t pat[4];
+    sioq_rate_pat_dev(rate_q4, pat);
+    const uint32_t nw = rate_q4;
+    const uint32_t bp_stride = (nw == 16u) ? 128u : ((nw >= 12u) ? 256u : 512u);
+    const size_t bp_vec_base = size_t(tgid) * (128u * size_t(bp_stride));
+
+    uint32_t pinned_state = 0u;
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        for (uint32_t s = tid; s < 4096u; s += 128u) {
+            tg_cost[0][s] = (pass == 0u || s == pinned_state)
+                ? __float2half_rn(0.0f) : __float2half_rn(60000.0f);
+        }
+        if (tid < 4u) {
+            tg_sg_min[0][tid] = 0.0f;
+            tg_sg_min[1][tid] = 0.0f;
+        }
+        __syncthreads();
+
+        uint32_t cur = 0u;
+        const bool ring_p0 = (pass == 0u);
+        for (uint32_t step = 0u; step < 128u; ++step) {
+            const uint32_t t_eff = ring_p0 ? ((step + 64u) & 127u) : step;
+            const uint32_t k = pat[t_eff & 3u];
+            const float wn = tg_w[t_eff];
+            const uint32_t nxt = 1u - cur;
+            const bool write_bp = (pass == 1u) || (ring_p0 && step >= 64u);
+            const float step_shift = fminf(fminf(tg_sg_min[cur][0], tg_sg_min[cur][1]),
+                                           fminf(tg_sg_min[cur][2], tg_sg_min[cur][3]));
+            uint8_t *bp_row = bp_scratch + bp_vec_base + size_t(t_eff) * size_t(bp_stride);
+
+            float my_min;
+            if (k == 3u) {
+                my_min = sioq_viterbi_step_12b_cuda<3u>(tg_cost[cur], tg_cost[nxt], tg_lut, bp_row, wn, step_shift, write_bp, tid);
+            } else if (k == 4u) {
+                my_min = sioq_viterbi_step_12b_cuda<4u>(tg_cost[cur], tg_cost[nxt], tg_lut, bp_row, wn, step_shift, write_bp, tid);
+            } else {
+                my_min = sioq_viterbi_step_12b_cuda<2u>(tg_cost[cur], tg_cost[nxt], tg_lut, bp_row, wn, step_shift, write_bp, tid);
+            }
+            const float sg_m = warp_min(my_min);
+            if (lane == 0u) tg_sg_min[nxt][sgi] = sg_m;
+            cur = nxt;
+            __syncthreads();
+        }
+
+        if (pass == 0u) {
+            float lmin = 1e30f;
+            uint32_t lidx = 0u;
+            for (uint32_t s = tid; s < 4096u; s += 128u) {
+                const float v = __half2float(tg_cost[cur][s]);
+                if (v < lmin) { lmin = v; lidx = s; }
+            }
+            tg_min_val[tid] = lmin;
+            tg_min_idx[tid] = lidx;
+            __syncthreads();
+            for (uint32_t stride = 64u; stride > 0u; stride >>= 1u) {
+                if (tid < stride && tg_min_val[tid + stride] < tg_min_val[tid]) {
+                    tg_min_val[tid] = tg_min_val[tid + stride];
+                    tg_min_idx[tid] = tg_min_idx[tid + stride];
+                }
+                __syncthreads();
+            }
+            if (tid == 0u) {
+                uint32_t s = tg_min_idx[0];
+                for (int t = 63; t >= 0; --t) {
+                    const uint32_t k = pat[uint32_t(t) & 3u];
+                    const uint32_t base = s >> k;
+                    const uint8_t bpb = bp_scratch[bp_vec_base + size_t(t) * size_t(bp_stride) + size_t(base >> 1u)];
+                    const uint32_t hi = ((base & 1u) != 0u) ? uint32_t(bpb >> 4u) : uint32_t(bpb & 0x0Fu);
+                    s = base | (hi << (12u - k));
+                }
+                tg_pinned_state = s & 0x0FFFu;
+            }
+            __syncthreads();
+            pinned_state = tg_pinned_state;
+        }
+    }
+
+    if (tid == 0u) {
+        uint8_t sym[128];
+        uint32_t s = pinned_state;
+        for (int t = 127; t >= 0; --t) {
+            const uint32_t k = pat[uint32_t(t) & 3u];
+            sym[t] = uint8_t(s & ((1u << k) - 1u));
+            const uint32_t base = s >> k;
+            const uint8_t bpb = bp_scratch[bp_vec_base + size_t(t) * size_t(bp_stride) + size_t(base >> 1u)];
+            const uint32_t hi = ((base & 1u) != 0u) ? uint32_t(bpb >> 4u) : uint32_t(bpb & 0x0Fu);
+            s = base | (hi << (12u - k));
+        }
+        uint32_t out_w[16] = {0};
+        const uint32_t total_bits = nw * 32u;
+        uint32_t end_bit = 0u;
+        for (uint32_t t = 0u; t < 128u; ++t) {
+            const uint32_t k = pat[t & 3u];
+            const uint32_t u = uint32_t(sym[t]) & ((1u << k) - 1u);
+            const uint32_t bit_pos = total_bits - (end_bit + k);
+            const uint32_t widx = bit_pos >> 5u;
+            const uint32_t boff = bit_pos & 31u;
+            out_w[widx] |= (u << boff);
+            if (boff + k > 32u) out_w[widx + 1u] |= (u >> (32u - boff));
+            end_bit += k;
+        }
+        for (uint32_t w = 0u; w < nw; ++w) tg_words[w] = out_w[w];
+        if (words_out) {
+            uint32_t *dst = words_out + size_t(tgid) * size_t(nw);
+            for (uint32_t w = 0u; w < nw; ++w) dst[w] = out_w[w];
+        }
+    }
+    __syncthreads();
+
+    if (deq_i8_out) {
+        /* Exact ring-128 decode for element tid (0..127) matching CPU sioq_trellis_decode */
+        const uint32_t total_bits = nw * 32u;
+        uint32_t end_bit = (tid >> 2u) * rate_q4;
+        for (uint32_t j = 0u; j <= (tid & 3u); ++j) end_bit += pat[j];
+        const uint32_t bit_pos = total_bits - end_bit;
+        const uint32_t st12 = sioq_read_window_ring_dev(tg_words, nw, bit_pos, 12u);
+        deq_i8_out[size_t(tgid) * 128u + size_t(tid)] = sioq_cb_eval_i8_dev(uint16_t(st12 << 4u), codebook);
+    }
+}
+
+int sioq_gpu_viterbi_12b_dev_batch(
+    const float *d_W_vecs,
+    const float *d_scales,
+    uint32_t num_vecs,
+    uint32_t rate_q4,
+    uint32_t codebook,
+    uint32_t *d_words_out,
+    int8_t   *d_deq_i8_out)
+{
+    if (!d_W_vecs || !d_scales || num_vecs == 0u || !valid_rate_q4(rate_q4)) return SIOQ_ERR_INVALID_ARG;
+    if (codebook != uint32_t(SIOQ_CB_POP25) && codebook != uint32_t(SIOQ_CB_CPT_I8)) return SIOQ_ERR_INVALID_ARG;
+
+    const uint32_t bp_stride = (rate_q4 == 16u) ? 128u : ((rate_q4 >= 12u) ? 256u : 512u);
+    const uint32_t chunk_cap = 16384u; /* <= 1 GiB scratch even at bp_stride=512 */
+    const uint32_t alloc_vecs = (num_vecs < chunk_cap) ? num_vecs : chunk_cap;
+    uint8_t *d_bp = nullptr;
+    SIOQ_CUDA_CHECK(cudaMalloc(&d_bp, size_t(alloc_vecs) * 128u * size_t(bp_stride)));
+
+    for (uint32_t off = 0u; off < num_vecs; off += alloc_vecs) {
+        const uint32_t cur_n = (off + alloc_vecs <= num_vecs) ? alloc_vecs : (num_vecs - off);
+        sioq_viterbi_encode_12b_cb_cuda<<<cur_n, 128u>>>(
+            d_W_vecs + size_t(off) * 128u,
+            d_scales + size_t(off),
+            d_words_out ? (d_words_out + size_t(off) * size_t(rate_q4)) : nullptr,
+            d_deq_i8_out ? (d_deq_i8_out + size_t(off) * 128u) : nullptr,
+            d_bp, cur_n, rate_q4, codebook);
+        SIOQ_CUDA_CHECK(cudaGetLastError());
+    }
+    SIOQ_CUDA_CHECK(cudaDeviceSynchronize());
+    cudaFree(d_bp);
     return SIOQ_OK;
 }
 

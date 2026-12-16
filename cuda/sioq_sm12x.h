@@ -153,6 +153,200 @@ cudaError_t sioq_sm12x_pop25_decode(
     uint32_t        K,
     cudaStream_t    stream);
 
+/* 10. v0.9.5: Block-128 A8 Activation Quantizer (SIOQ_ACT_I8_BLK128 = 3, TP-invariant, 0-ULP) */
+cudaError_t sioq_sm12x_act_rot_i8_blk128(
+    const float  *X_f32,
+    const float  *rot_signs,
+    int8_t       *act_i8,
+    float        *act_scales_blk128,
+    uint32_t      M,
+    uint32_t      K,
+    uint32_t      rot_width,
+    cudaStream_t  stream);
+
+/* 11. v0.9.5: HI8 Tensor Core Prefill with SIOQ_ACT_I8_BLK128 (ascending-kb fp32 drain, 0-ULP) */
+cudaError_t sioq_sm12x_hi8_prefill_blk128(
+    const int8_t   *act_i8,
+    const float    *act_scales_blk128,
+    const int8_t   *hi_codes,
+    const uint16_t *w_scales_f16,
+    bool            w_per_blk128,
+    float          *out_C,
+    uint32_t        M,
+    uint32_t        N,
+    uint32_t        K,
+    cudaStream_t    stream);
+
+/* 12. v0.9.6: HSQ4-Unif-G8, HSQ4-Gauss-G16 (256B constant LUT), and HI6 (ROW/G128) Tensor Core Prefill (0-ULP) */
+cudaError_t sioq_sm12x_hsq4_unif_g8_prefill(
+    const int8_t  *act_i8,
+    const float   *act_scale,
+    const uint8_t *hsq_codes,
+    const uint8_t *hsq_scales,
+    float         *out_C,
+    uint32_t       M,
+    uint32_t       N,
+    uint32_t       K,
+    cudaStream_t   stream);
+
+cudaError_t sioq_sm12x_hsq4_g16_prefill(
+    const int8_t  *act_i8,
+    const float   *act_scale,
+    const uint8_t *hsq_codes,
+    const uint8_t *hsq_scales,
+    float         *out_C,
+    uint32_t       M,
+    uint32_t       N,
+    uint32_t       K,
+    cudaStream_t   stream);
+
+cudaError_t sioq_sm12x_hi6_prefill(
+    const int8_t   *act_i8,
+    const float    *act_scale,
+    const uint8_t  *hi6_codes,
+    const uint16_t *w_scales_f16,
+    bool            w_per_blk128,
+    float          *out_C,
+    uint32_t        M,
+    uint32_t        N,
+    uint32_t        K,
+    cudaStream_t    stream);
+
+/* 19. v0.9.6 (W4): Ephemeral load-time Blackwell 32x4x4 scale-factor atom swizzle / unswizzle.
+ *     Keeps .sioq and .sioq-scales 100% canonical on disk; swizzles [N, K_blk] uint8 (UE8M0/E4M3FN)
+ *     into padded [ceil(N/128), ceil(K_blk/4), 32, 4, 4] atom buffer in VRAM on model load. */
+static inline size_t sioq_sm12x_sf_atom_bytes(uint32_t N, uint32_t K_blk) {
+    const size_t n_tiles = ((size_t)N + 127u) / 128u;
+    const size_t k_tiles = ((size_t)K_blk + 3u) / 4u;
+    return n_tiles * k_tiles * 512u;
+}
+
+cudaError_t sioq_sm12x_swizzle_scales_32x4x4(
+    const uint8_t *scales_canon,
+    uint8_t       *scales_swizzled,
+    uint32_t       N,
+    uint32_t       K_blk,
+    cudaStream_t   stream);
+
+cudaError_t sioq_sm12x_unswizzle_scales_32x4x4(
+    const uint8_t *scales_swizzled,
+    uint8_t       *scales_canon,
+    uint32_t       N,
+    uint32_t       K_blk,
+    cudaStream_t   stream);
+
+/* 20. v0.9.6 (W5): Blackwell sm_121a Native Block-Scaled Tensor Core MMA Prefill Kernels:
+ *     - sioq_sm12x_mxfp4_w4a8_prefill:    QMMA.SF.16832.F32.E4M3.E2M1.E8 (Class A, 32x4x4 UE8M0 scales)
+ *     - sioq_sm12x_fp6_e2m3_w6a8_prefill: QMMA.SF.16832.F32.E4M3.E2M3.E8 (Class A, FP6_SPLIT_4_2 + 0x00410410 SWAR)
+ *     - sioq_sm12x_nvfp4_w4a4_prefill:    OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X (opt-in Class B W4A4) */
+cudaError_t sioq_sm12x_mxfp4_w4a8_prefill(
+    const uint8_t *act_e4m3,
+    const uint8_t *act_ue8m0_32x4x4,
+    const uint8_t *w_e2m1_packed,
+    const uint8_t *w_ue8m0_32x4x4,
+    float         *out_C,
+    uint32_t       M,
+    uint32_t       N,
+    uint32_t       K,
+    cudaStream_t   stream);
+
+cudaError_t sioq_sm12x_fp6_e2m3_w6a8_prefill(
+    const uint8_t *act_e4m3,
+    const uint8_t *act_ue8m0_32x4x4,
+    const uint8_t *w_fp6_split42,
+    const uint8_t *w_ue8m0_32x4x4,
+    float         *out_C,
+    uint32_t       M,
+    uint32_t       N,
+    uint32_t       K,
+    cudaStream_t   stream);
+
+cudaError_t sioq_sm12x_nvfp4_w4a4_prefill(
+    const uint8_t *act_e2m1_packed,
+    const uint8_t *act_e4m3_32x4x4,
+    const uint8_t *w_e2m1_packed,
+    const uint8_t *w_e4m3_32x4x4,
+    float          global_scale,
+    float         *out_C,
+    uint32_t       M,
+    uint32_t       N,
+    uint32_t       K,
+    cudaStream_t   stream);
+
+/* 21. v0.9.6 (W6): Sub-4-Bit Capacity-Tier Coalesced Decode (0-ULP):
+ *     - stripe32 POP25 & CPT-I8 (native sioq_stripe_pack_32x128 rate_q4=8, 8-warp K-split)
+ *       sub_u4_g128 == NULL: row-only HI_ROW_F16; non-NULL: SIOQ_SCALE_TRELLIS_ROW_U4_G128.
+ *     - PRQ-I8 (SIOQ_TIER_PRQ_I8=7, 2.00 bpw stateless 16-bit seed -> 8 int8, register-only). */
+cudaError_t sioq_sm12x_pop25_decode_stripe32(
+    const int8_t   *act_i8,
+    const float    *act_scale,
+    const uint32_t *w_striped,
+    const uint16_t *hi_super_f16,
+    const uint8_t  *sub_u4_g128,
+    float          *out_y,
+    uint32_t        N,
+    uint32_t        K,
+    cudaStream_t    stream);
+
+cudaError_t sioq_sm12x_cpt_i8_decode_2b_stripe32(
+    const int8_t   *act_i8,
+    const float    *act_scale,
+    const uint32_t *w_striped,
+    const uint16_t *hi_super_f16,
+    const uint8_t  *sub_u4_g128,
+    float          *out_y,
+    uint32_t        N,
+    uint32_t        K,
+    cudaStream_t    stream);
+
+cudaError_t sioq_sm12x_prq_i8_decode(
+    const int8_t   *act_i8,
+    const float    *act_scale,
+    const uint16_t *w_seeds,
+    const uint16_t *row_scales_f16,
+    float          *out_y,
+    uint32_t        N,
+    uint32_t        K,
+    cudaStream_t    stream);
+
+/* 22. v0.9.6 (W7.1): Warp-Indexed Lossless L0_BF16_TOP3 GEMV (0-bit exact BF16 lm_head!) */
+cudaError_t sioq_sm12x_l0_bf16_top3_gemv(
+    const float   *x_f32,
+    const uint8_t *raw_sm,
+    const uint8_t *exp_stream,
+    float         *out_y,
+    uint32_t       N,
+    uint32_t       K,
+    cudaStream_t   stream);
+
+/* 23. v0.9.6 (W7.3): Blackwell Dual-QMMA.SF ROT_H128 + MXFP4 + RM(1,3) (4.78 bpw, Class A) */
+cudaError_t sioq_sm12x_mxfp4_rm13_w4a8_prefill(
+    const uint8_t  *act_e4m3,
+    const uint8_t  *act_ue8m0_32x4x4,
+    const uint8_t  *w_e2m1_packed,
+    const uint8_t  *w_ue8m0_32x4x4,
+    const uint8_t  *rm13_nibbles,
+    const uint16_t *rm13_row_delta_f16,
+    float          *out_C,
+    uint32_t        M,
+    uint32_t        N,
+    uint32_t        K,
+    cudaStream_t    stream);
+
+/* 24. v0.9.7 (W3): Multi-Rate Byte-Aligned CPT-I8 Stripe32 Decode (rate_q4 in {8,9,10,11,12,13,14,16})
+ *     scale_mode: 1=TILE128_FP16, 11=HI_ROW_F16, 16=TRELLIS_G128_F16, 17=TRELLIS_ROW_U4_G128 */
+cudaError_t sioq_sm12x_cpt_i8_decode_stripe32_rate(
+    const int8_t   *act_i8,
+    const float    *act_scale,
+    const uint32_t *w_striped,
+    const uint8_t  *w_scales_raw,
+    float          *out_y,
+    uint32_t        N,
+    uint32_t        K,
+    uint32_t        rate_q4,
+    uint32_t        scale_mode,
+    cudaStream_t    stream);
+
 #ifdef __cplusplus
 }
 #endif

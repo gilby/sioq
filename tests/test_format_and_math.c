@@ -839,18 +839,18 @@ static void test_wide_fwht_weights_sha_and_unassigned_ids(void) {
         td.codebook = SIOQ_CB_NONE;
         td.rate_q4 = 32u;
         td.rows = 32u;
-        td.cols = 64u;
+        td.cols = 128u;
         td.num_experts = 1u;
         sioq_desc_set_rot_blocks(&td, 6u, 5u);
-        int8_t mat_w[32u * 64u] = {0};
+        int8_t mat_w[32u * 128u] = {0};
         uint16_t mat_s[32u];
         for (uint32_t i = 0u; i < 32u; ++i) mat_s[i] = 0x3C00u;
         CHECK(sioq_writer_add_tensor(wt, &td, mat_w, sizeof(mat_w), mat_s, sizeof(mat_s), NULL, 0u) == SIOQ_OK,
               "wide add HI8");
 
-        /* 3. Verify unassigned / freed wire IDs fail closed on writer and validation helpers */
-        const uint32_t freed_tiers[3] = { 11u, 15u, 19u };
-        for (size_t i = 0u; i < 3u; ++i) {
+        /* 3. Verify unassigned / freed wire ID fails closed on writer and validation helpers */
+        const uint32_t freed_tiers[1] = { 19u };
+        for (size_t i = 0u; i < 1u; ++i) {
             CHECK(!sioq_tier_supported_by_version(freed_tiers[i], SIOQ_VERSION_MAJOR_V9),
                   "freed tier %u must be unsupported", freed_tiers[i]);
             sioq_tensor_desc_t bad = td;
@@ -877,7 +877,7 @@ static void test_wide_fwht_weights_sha_and_unassigned_ids(void) {
             CHECK(sioq_writer_add_tensor(wt, &bad, mat_w, sizeof(mat_w), mat_s, sizeof(mat_s), NULL, 0u) == SIOQ_ERR_UNSUPPORTED,
                   "writer must reject TRELLIS_I8 with SIOQ_CB_NONE");
         }
-        const uint32_t freed_scales[3] = { 16u, 17u, 255u };
+        const uint32_t freed_scales[3] = { 18u, 19u, 255u };
         for (size_t i = 0u; i < 3u; ++i) {
             CHECK(!sioq_scale_mode_is_valid(freed_scales[i]), "freed scale %u must be invalid", freed_scales[i]);
             sioq_tensor_desc_t bad = td;
@@ -885,6 +885,16 @@ static void test_wide_fwht_weights_sha_and_unassigned_ids(void) {
             bad.scale_mode = freed_scales[i];
             CHECK(sioq_writer_add_tensor(wt, &bad, mat_w, sizeof(mat_w), mat_s, sizeof(mat_s), NULL, 0u) == SIOQ_ERR_UNSUPPORTED,
                   "writer must reject freed scale_mode %u", freed_scales[i]);
+        }
+        {
+            /* v0.9.5: fail-closed act_mode > SIOQ_ACT_I8_BLK128 (3) */
+            CHECK(sioq_act_mode_is_valid(SIOQ_ACT_I8_BLK128), "SIOQ_ACT_I8_BLK128 must be valid");
+            CHECK(!sioq_act_mode_is_valid(4u), "act_mode 4 must be invalid");
+            sioq_tensor_desc_t bad = td;
+            snprintf(bad.name, sizeof(bad.name), "bad.act.4");
+            bad.act_mode = 4u;
+            CHECK(sioq_writer_add_tensor(wt, &bad, mat_w, sizeof(mat_w), mat_s, sizeof(mat_s), NULL, 0u) == SIOQ_ERR_UNSUPPORTED,
+                  "writer must reject act_mode 4");
         }
 
         CHECK(sioq_writer_finalize(wt) == SIOQ_OK, "wide target finalize");
@@ -920,9 +930,9 @@ static void test_wide_fwht_weights_sha_and_unassigned_ids(void) {
 static void test_v70_cross_silicon_abi_and_tiers(void) {
     CHECK(SIOQ_VERSION_MAJOR >= SIOQ_VERSION_MAJOR_V7,
           "Expected v0.7+, got v0.%u.%u", SIOQ_VERSION_MAJOR, SIOQ_VERSION_MINOR);
-    CHECK(SIOQ_VERSION_MAJOR == SIOQ_VERSION_MAJOR_V9 && SIOQ_VERSION_MINOR == 3u,
-          "Expected v0.9.3, got v0.%u.%u", SIOQ_VERSION_MAJOR, SIOQ_VERSION_MINOR);
-    CHECK(strcmp(SIOQ_VERSION_STR, "0.9.3") == 0, "Expected SIOQ_VERSION_STR == \"0.9.3\"");
+    CHECK(SIOQ_VERSION_MAJOR == SIOQ_VERSION_MAJOR_V9 && SIOQ_VERSION_MINOR == 6u,
+          "Expected v0.9.6, got v0.%u.%u", SIOQ_VERSION_MAJOR, SIOQ_VERSION_MINOR);
+    CHECK(strcmp(SIOQ_VERSION_STR, "0.9.6") == 0, "Expected SIOQ_VERSION_STR == \"0.9.6\"");
 
     /* 1. Verify sioq_abi_default_align() across all silicon ABIs */
     CHECK(sioq_abi_default_align(SIOQ_ABI_DEFAULT) == 16384u, "DEFAULT align != 16384");
@@ -931,10 +941,13 @@ static void test_v70_cross_silicon_abi_and_tiers(void) {
     CHECK(sioq_abi_default_align(SIOQ_ABI_NV_SM12X) == 4096u, "NV_SM12X align != 4096");
     CHECK(sioq_abi_default_align(SIOQ_ABI_AMD_GFX115X) == 4096u, "AMD_GFX115X align != 4096");
     CHECK(sioq_abi_default_align(SIOQ_ABI_NV_SM8X) == 4096u, "NV_SM8X align != 4096");
+    CHECK(sioq_abi_default_align(SIOQ_ABI_NV_SM89) == 4096u, "NV_SM89 align != 4096");
     CHECK(sioq_abi_default_align(SIOQ_ABI_NV_SM70) == 4096u, "NV_SM70 align != 4096");
     CHECK(sioq_abi_default_align(SIOQ_ABI_NV_SM100) == 4096u, "NV_SM100 align != 4096");
 
     /* 2. Verify tier enum values */
+    CHECK((int)SIOQ_TIER_FP6_E3M2 == 11, "SIOQ_TIER_FP6_E3M2 != 11");
+    CHECK((int)SIOQ_TIER_AFFINE_Q8_G64 == 15, "SIOQ_TIER_AFFINE_Q8_G64 != 15");
     CHECK((int)SIOQ_TIER_FP6_E2M3 == 20, "SIOQ_TIER_FP6_E2M3 != 20");
     CHECK((int)SIOQ_TIER_AFFINE_Q4_G64 == 21, "SIOQ_TIER_AFFINE_Q4_G64 != 21");
     CHECK((int)SIOQ_TIER_AFFINE_Q6_G64 == 22, "SIOQ_TIER_AFFINE_Q6_G64 != 22");

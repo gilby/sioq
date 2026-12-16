@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int g_failures = 0;
@@ -415,9 +416,9 @@ static void test_v09_canonical_weights_sha256_and_repack(void) {
         CHECK(sioq_writer_add_tensor(w, &bad, pop25_words, sizeof(pop25_words), pop25_sc, sizeof(pop25_sc), NULL, 0u)
               == SIOQ_ERR_UNSUPPORTED, "unassigned codebook 7 must fail on write");
         sioq_tensor_desc_t bad_sm = d_hi4;
-        bad_sm.scale_mode = (sioq_scale_mode_t)16u;
+        bad_sm.scale_mode = (sioq_scale_mode_t)18u;
         CHECK(sioq_writer_add_tensor(w, &bad_sm, hi4_codes, sizeof(hi4_codes), hi4_scales, sizeof(hi4_scales), NULL, 0u)
-              == SIOQ_ERR_UNSUPPORTED, "unassigned scale_mode 16 must fail on write");
+              == SIOQ_ERR_UNSUPPORTED, "unassigned scale_mode 18 must fail on write");
         sioq_tensor_desc_t bad_tier = d_hi4;
         bad_tier.tier = (sioq_tier_t)19u;
         CHECK(sioq_writer_add_tensor(w, &bad_tier, hi4_codes, sizeof(hi4_codes), hi4_scales, sizeof(hi4_scales), NULL, 0u)
@@ -573,6 +574,8 @@ static void test_vulkan_host_profiles_and_staging(void) {
     CHECK(sioq_vk_select_profile(SIOQ_ABI_NV_SM12X, true, true, &prof) == SIOQ_OK, "nv uma profile");
     CHECK(prof.subgroup_size == 32u && prof.coop_m == 16u && prof.coop_n == 8u && prof.coop_k == 32u,
           "nv geometry mismatch");
+    CHECK(sioq_vk_select_profile(SIOQ_ABI_NV_SM89, false, true, &prof) == SIOQ_OK, "nv sm89 profile");
+    CHECK(prof.mem_policy == SIOQ_VK_MEM_DISCRETE_STAGING_64M, "nv sm89 discrete staging");
 
     /* SPIR-V magic header validation */
     const uint32_t good_spv[5] = {0x07230203u, 0x00010600u, 0u, 1u, 0u};
@@ -863,16 +866,260 @@ static void test_v091_nf4_ple_and_scale_overlay(void) {
            sqnr_db);
 }
 
+static void test_v096_w4_container_integrity(void) {
+    char root_dir[256];
+    snprintf(root_dir, sizeof(root_dir), "/tmp/sioq_v096_w4_%lu", (unsigned long)getpid());
+    char rm_cmd[320];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf %s", root_dir);
+    if (system(rm_cmd) != 0) {}
+
+    char d_canon[300], d_sm12x[300], d_back[300], d_badflag[300], ov_path[300];
+    snprintf(d_canon, sizeof(d_canon), "%s/canon", root_dir);
+    snprintf(d_sm12x, sizeof(d_sm12x), "%s/sm12x", root_dir);
+    snprintf(d_back,  sizeof(d_back),  "%s/back",  root_dir);
+    snprintf(d_badflag, sizeof(d_badflag), "%s/badflag", root_dir);
+    snprintf(ov_path, sizeof(ov_path), "%s/fp6.sioq-scales", root_dir);
+    mkdir(root_dir, 0755);
+    mkdir(d_canon, 0755);
+    mkdir(d_sm12x, 0755);
+    mkdir(d_back, 0755);
+    mkdir(d_badflag, 0755);
+
+    const uint32_t R = 32u, C = 128u;
+    const size_t fp6_cb = (size_t)R * (size_t)(C >> 2u) * 3u;
+    const size_t fp6_sb = (size_t)R * (size_t)(C >> 5u);
+    uint8_t fp6_codes[32u * 96u];
+    uint8_t fp6_scales[32u * 4u];
+    uint8_t fp6_scales_healed[32u * 4u];
+    uint64_t rng = 0x51090964ULL;
+    for (size_t i = 0; i < fp6_cb; ++i) fp6_codes[i] = (uint8_t)(xorshift64(&rng) & 0xFFu);
+    for (size_t i = 0; i < fp6_sb; ++i) {
+        fp6_scales[i] = (uint8_t)(120u + (i & 15u));
+        fp6_scales_healed[i] = (uint8_t)(121u + (i & 15u));
+    }
+
+    /* 1. Direct bijective unit check of sioq_fp6_pack_split_4_2 / unpack_split_4_2 */
+    uint8_t split_buf[32u * 96u], round_buf[32u * 96u];
+    CHECK(sioq_fp6_pack_split_4_2(fp6_codes, R, C, split_buf) == SIOQ_OK, "fp6 split pack");
+    CHECK(sioq_fp6_unpack_split_4_2(split_buf, R, C, round_buf) == SIOQ_OK, "fp6 split unpack");
+    CHECK(memcmp(fp6_codes, round_buf, fp6_cb) == 0, "fp6 4+2 split-plane must be 100%% bijective");
+    CHECK(memcmp(fp6_codes, split_buf, fp6_cb) != 0, "fp6 4+2 split-plane must actually permute payload");
+
+    /* 2. Write canonical container with FP6_E2M3 tensor, repack CANONICAL -> sm12x -> CANONICAL */
+    sioq_writer_t *w = NULL;
+    CHECK(sioq_writer_open(d_canon, SIOQ_PROFILE_P3_INT8_EXACT, 4ULL << 20, &w) == SIOQ_OK, "open canon fp6");
+    CHECK(sioq_writer_set_layout_abi(w, SIOQ_ABI_CANONICAL, 0u) == SIOQ_OK, "set canon abi");
+    CHECK(sioq_writer_set_flags(w, SIOQ_HDR_FLAG_CANONICAL | SIOQ_HDR_FLAG_ZERO_ULP) == SIOQ_OK, "set flags");
+    sioq_tensor_desc_t td;
+    memset(&td, 0, sizeof(td));
+    snprintf(td.name, sizeof(td.name), "layers.0.attn.q_proj");
+    td.tier = SIOQ_TIER_FP6_E2M3;
+    td.act_mode = SIOQ_ACT_BF16;
+    td.rotation = SIOQ_ROT_NONE;
+    td.scale_mode = SIOQ_SCALE_UE8M0_RAW;
+    td.rate_q4 = 25u;
+    td.rows = R; td.cols = C; td.num_experts = 1u; td.split_k_groups = 1u;
+    CHECK(sioq_writer_add_tensor(w, &td, fp6_codes, fp6_cb, fp6_scales, fp6_sb, NULL, 0u) == SIOQ_OK, "add fp6");
+    CHECK(sioq_writer_finalize(w) == SIOQ_OK, "fin canon fp6");
+    sioq_writer_close(w);
+
+    CHECK(sioq_repack_abi(d_canon, d_sm12x, SIOQ_ABI_NV_SM12X, 0u, 4ULL << 20) == SIOQ_OK, "repack -> sm12x");
+    CHECK(sioq_repack_abi(d_sm12x, d_back,  SIOQ_ABI_CANONICAL, 0u, 4ULL << 20) == SIOQ_OK, "repack -> canon");
+
+    sioq_reader_t *rc = NULL, *rs = NULL, *rb = NULL;
+    CHECK(sioq_reader_open(d_canon, &rc) == SIOQ_OK, "open rc");
+    CHECK(sioq_reader_open(d_sm12x, &rs) == SIOQ_OK, "open rs");
+    CHECK(sioq_reader_open(d_back,  &rb) == SIOQ_OK, "open rb");
+
+    CHECK((sioq_reader_abi_flags(rs) & SIOQ_ABI_FLAG_FP6_SPLIT_4_2) != 0u, "sm12x must set FP6_SPLIT_4_2");
+    CHECK((sioq_reader_abi_flags(rb) & SIOQ_ABI_FLAG_FP6_SPLIT_4_2) == 0u, "canonical must clear FP6_SPLIT_4_2");
+
+    uint8_t sha_c[32], sha_s[32], sha_b[32];
+    CHECK(sioq_compute_weights_sha256(rc, sha_c) == SIOQ_OK, "sha rc");
+    CHECK(sioq_compute_weights_sha256(rs, sha_s) == SIOQ_OK, "sha rs");
+    CHECK(sioq_compute_weights_sha256(rb, sha_b) == SIOQ_OK, "sha rb");
+    CHECK(memcmp(sha_c, sha_s, 32u) == 0, "weights_sha256 MUST be identical across FP6_SPLIT_4_2 repack!");
+    CHECK(memcmp(sha_c, sha_b, 32u) == 0, "weights_sha256 MUST survive sm12x -> canonical roundtrip!");
+
+    const sioq_tensor_desc_t *dc = sioq_reader_find_tensor(rc, "layers.0.attn.q_proj");
+    const sioq_tensor_desc_t *ds = sioq_reader_find_tensor(rs, "layers.0.attn.q_proj");
+    const sioq_tensor_desc_t *db = sioq_reader_find_tensor(rb, "layers.0.attn.q_proj");
+    const void *vc_d = NULL, *vc_s = NULL, *vs_d = NULL, *vs_s = NULL, *vb_d = NULL, *vb_s = NULL;
+    CHECK(sioq_reader_tensor_views(rc, dc, &vc_d, &vc_s, NULL) == SIOQ_OK, "vc");
+    CHECK(sioq_reader_tensor_views(rs, ds, &vs_d, &vs_s, NULL) == SIOQ_OK, "vs");
+    CHECK(sioq_reader_tensor_views(rb, db, &vb_d, &vb_s, NULL) == SIOQ_OK, "vb");
+    CHECK(memcmp(vc_d, vb_d, fp6_cb) == 0, "CANONICAL -> sm12x -> CANONICAL must be 0-byte diff!");
+    CHECK(memcmp(vc_s, vs_s, fp6_sb) == 0, "scales must remain 100%% canonical across sm12x repack!");
+
+    /* 3. .sioq-scales overlay pinned to canonical weights_sha256 works on BOTH canonical and sm12x! */
+    sioq_scale_overlay_patch_t patch;
+    memset(&patch, 0, sizeof(patch));
+    patch.name = "layers.0.attn.q_proj";
+    patch.expected_tier = SIOQ_TIER_FP6_E2M3;
+    patch.expected_scale_mode = SIOQ_SCALE_UE8M0_RAW;
+    patch.scale_dtype = SIOQ_SCALE_DTYPE_UE8M0;
+    patch.expected_base_scale_crc32 = sioq_crc32c(fp6_scales, fp6_sb, 0u);
+    patch.scales = fp6_scales_healed;
+    patch.scale_bytes = fp6_sb;
+    CHECK(sioq_scale_overlay_write(ov_path, sha_c, NULL, SIOQ_SCALE_OVERLAY_FLAG_REQUIRE_BASE_CRC, &patch, 1u) == SIOQ_OK,
+          "write fp6 overlay");
+    sioq_scale_overlay_t *ov = NULL;
+    CHECK(sioq_scale_overlay_open(ov_path, &ov) == SIOQ_OK, "open fp6 overlay");
+    CHECK(sioq_scale_overlay_validate_against(ov, rc) == SIOQ_OK, "overlay valid on CANONICAL");
+    CHECK(sioq_scale_overlay_validate_against(ov, rs) == SIOQ_OK, "overlay valid on sm12x(FP6_SPLIT_4_2)");
+    sioq_scale_overlay_close(ov);
+
+    sioq_reader_close(rc);
+    sioq_reader_close(rs);
+    sioq_reader_close(rb);
+
+    /* 4. Negative CI test: unknown abi_flags bit fails closed with SIOQ_ERR_UNSUPPORTED */
+    sioq_writer_t *wb = NULL;
+    CHECK(sioq_writer_open(d_badflag, SIOQ_PROFILE_P3_INT8_EXACT, 4ULL << 20, &wb) == SIOQ_OK, "open badflag");
+    CHECK(sioq_writer_set_layout_abi(wb, SIOQ_ABI_CANONICAL, 0u) == SIOQ_OK, "set abi");
+    CHECK(sioq_writer_set_tile_geometry(wb, 0u, 0u, 0u, (uint16_t)(1u << 15)) == SIOQ_OK, "set unknown abi_flag");
+    CHECK(sioq_writer_add_tensor(wb, &td, fp6_codes, fp6_cb, fp6_scales, fp6_sb, NULL, 0u) == SIOQ_OK, "add badflag");
+    CHECK(sioq_writer_finalize(wb) == SIOQ_OK, "fin badflag");
+    sioq_writer_close(wb);
+    sioq_reader_t *rbad = NULL;
+    CHECK(sioq_reader_open(d_badflag, &rbad) == SIOQ_ERR_UNSUPPORTED,
+          "unknown abi_flags bit must fail closed with SIOQ_ERR_UNSUPPORTED");
+
+    /* 5. Negative CI test: tampering 1 byte in sm12x FP6 payload fails verify_all AND changes weights_sha256 */
+    char shard_p[340];
+    snprintf(shard_p, sizeof(shard_p), "%s/model-00000.sioq", d_sm12x);
+    FILE *fp = fopen(shard_p, "r+b");
+    CHECK(fp != NULL, "open sm12x shard for tamper test");
+    if (fp) {
+        CHECK(fseek(fp, 4096L, SEEK_SET) == 0, "seek payload");
+        int b0 = fgetc(fp);
+        CHECK(b0 >= 0, "read byte");
+        CHECK(fseek(fp, 4096L, SEEK_SET) == 0, "seek back");
+        fputc((b0 ^ 0x01) & 0xFF, fp);
+        fclose(fp);
+    }
+    sioq_reader_t *rtamp = NULL;
+    CHECK(sioq_reader_open(d_sm12x, &rtamp) == SIOQ_OK, "open tampered sm12x");
+    CHECK(sioq_reader_verify_all(rtamp) == SIOQ_ERR_BAD_CRC, "tampered shard must fail CRC32C");
+    uint8_t sha_tamp[32];
+    CHECK(sioq_compute_weights_sha256(rtamp, sha_tamp) == SIOQ_OK, "sha tampered");
+    CHECK(memcmp(sha_tamp, sha_c, 32u) != 0, "tampered payload must change weights_sha256");
+    sioq_reader_close(rtamp);
+
+    if (system(rm_cmd) != 0) {}
+    printf("[PASS] v0.9.6 W4 integrity: FP6_SPLIT_4_2 0-byte roundtrip, canonical weights_sha256, .sioq-scales, fail-closed abi_flags & tamper check\n");
+}
+
+static void test_v096_hardening_reader_bounds(void) {
+    char root_dir[256];
+    snprintf(root_dir, sizeof(root_dir), "/tmp/sioq_v096_w4_bounds_%lu", (unsigned long)getpid());
+    char rm_cmd[320];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf %s", root_dir);
+    if (system(rm_cmd) != 0) {}
+    mkdir(root_dir, 0755);
+
+    const uint32_t R = 16u, C = 128u;
+    int8_t w_buf[16u * 128u] = {0};
+    uint16_t s_ok[16u];
+    for (uint32_t i = 0u; i < R; ++i) s_ok[i] = 0x3C00u;
+
+    /* 1. Truncated HI8 HI_ROW_F16 scale_bytes (needs R*2 = 32B, supply 30B) -> INVALID_ARG */
+    {
+        char d[300];
+        snprintf(d, sizeof(d), "%s/trunc_row", root_dir);
+        mkdir(d, 0755);
+        sioq_writer_t *w = NULL;
+        CHECK(sioq_writer_open(d, SIOQ_PROFILE_P3_INT8_EXACT, 4ULL << 20, &w) == SIOQ_OK, "w trunc_row");
+        sioq_tensor_desc_t td;
+        memset(&td, 0, sizeof(td));
+        snprintf(td.name, sizeof(td.name), "layers.0.attn.q_proj");
+        td.tier = SIOQ_TIER_HI8; td.act_mode = SIOQ_ACT_I8_ROT; td.rotation = SIOQ_ROT_H128;
+        td.scale_mode = SIOQ_SCALE_HI_ROW_F16; td.rate_q4 = 32u;
+        td.rows = R; td.cols = C; td.num_experts = 1u;
+        CHECK(sioq_writer_add_tensor(w, &td, w_buf, sizeof(w_buf), s_ok, (size_t)R * 2u - 2u, NULL, 0u) == SIOQ_OK, "add trunc_row");
+        CHECK(sioq_writer_finalize(w) == SIOQ_OK, "fin trunc_row");
+        sioq_writer_close(w);
+        sioq_reader_t *r = NULL;
+        CHECK(sioq_reader_open(d, &r) == SIOQ_ERR_INVALID_ARG, "HI8 truncated ROW_F16 scale_bytes must fail closed");
+    }
+
+    /* 2. Truncated HI8 HI_G128_F16 scale_bytes (C=256 -> needs 16*2*2 = 64B, supply 32B) -> INVALID_ARG */
+    {
+        char d[300];
+        snprintf(d, sizeof(d), "%s/trunc_g128", root_dir);
+        mkdir(d, 0755);
+        int8_t w2[16u * 256u] = {0};
+        sioq_writer_t *w = NULL;
+        CHECK(sioq_writer_open(d, SIOQ_PROFILE_P3_INT8_EXACT, 4ULL << 20, &w) == SIOQ_OK, "w trunc_g128");
+        sioq_tensor_desc_t td;
+        memset(&td, 0, sizeof(td));
+        snprintf(td.name, sizeof(td.name), "layers.0.attn.k_proj");
+        td.tier = SIOQ_TIER_HI8; td.act_mode = SIOQ_ACT_I8_ROT; td.rotation = SIOQ_ROT_H128;
+        td.scale_mode = SIOQ_SCALE_HI_G128_F16; td.rate_q4 = 32u;
+        td.rows = R; td.cols = 256u; td.num_experts = 1u;
+        CHECK(sioq_writer_add_tensor(w, &td, w2, sizeof(w2), s_ok, sizeof(s_ok), NULL, 0u) == SIOQ_OK, "add trunc_g128");
+        CHECK(sioq_writer_finalize(w) == SIOQ_OK, "fin trunc_g128");
+        sioq_writer_close(w);
+        sioq_reader_t *r = NULL;
+        CHECK(sioq_reader_open(d, &r) == SIOQ_ERR_INVALID_ARG, "HI8 truncated G128_F16 scale_bytes must fail closed");
+    }
+
+    /* 3. Non-128-aligned cols (cols=64) on HI8 HI_ROW_F16 -> INVALID_ARG */
+    {
+        char d[300];
+        snprintf(d, sizeof(d), "%s/unaligned_cols", root_dir);
+        mkdir(d, 0755);
+        sioq_writer_t *w = NULL;
+        CHECK(sioq_writer_open(d, SIOQ_PROFILE_P3_INT8_EXACT, 4ULL << 20, &w) == SIOQ_OK, "w unaligned");
+        sioq_tensor_desc_t td;
+        memset(&td, 0, sizeof(td));
+        snprintf(td.name, sizeof(td.name), "layers.0.attn.v_proj");
+        td.tier = SIOQ_TIER_HI8; td.act_mode = SIOQ_ACT_I8_ROT; td.rotation = SIOQ_ROT_H128;
+        td.scale_mode = SIOQ_SCALE_HI_ROW_F16; td.rate_q4 = 32u;
+        td.rows = R; td.cols = 64u; td.num_experts = 1u;
+        CHECK(sioq_writer_add_tensor(w, &td, w_buf, (size_t)R * 64u, s_ok, sizeof(s_ok), NULL, 0u) == SIOQ_OK, "add unaligned");
+        CHECK(sioq_writer_finalize(w) == SIOQ_OK, "fin unaligned");
+        sioq_writer_close(w);
+        sioq_reader_t *r = NULL;
+        CHECK(sioq_reader_open(d, &r) == SIOQ_ERR_INVALID_ARG, "HI8 non-128-aligned cols must fail closed");
+    }
+
+    /* 4. Unsupported scale_mode (TILE128_FP16) on HI8 -> UNSUPPORTED */
+    {
+        char d[300];
+        snprintf(d, sizeof(d), "%s/bad_sm", root_dir);
+        mkdir(d, 0755);
+        sioq_writer_t *w = NULL;
+        CHECK(sioq_writer_open(d, SIOQ_PROFILE_P3_INT8_EXACT, 4ULL << 20, &w) == SIOQ_OK, "w bad_sm");
+        sioq_tensor_desc_t td;
+        memset(&td, 0, sizeof(td));
+        snprintf(td.name, sizeof(td.name), "layers.0.attn.o_proj");
+        td.tier = SIOQ_TIER_HI8; td.act_mode = SIOQ_ACT_I8_ROT; td.rotation = SIOQ_ROT_H128;
+        td.scale_mode = SIOQ_SCALE_TILE128_FP16; td.rate_q4 = 32u;
+        td.rows = R; td.cols = C; td.num_experts = 1u;
+        CHECK(sioq_writer_add_tensor(w, &td, w_buf, sizeof(w_buf), s_ok, sizeof(s_ok), NULL, 0u) == SIOQ_OK, "add bad_sm");
+        CHECK(sioq_writer_finalize(w) == SIOQ_OK, "fin bad_sm");
+        sioq_writer_close(w);
+        sioq_reader_t *r = NULL;
+        CHECK(sioq_reader_open(d, &r) == SIOQ_ERR_UNSUPPORTED, "HI8 unsupported scale_mode must fail closed");
+    }
+
+    if (system(rm_cmd) != 0) {}
+    printf("[PASS] v0.9.6 Reader Hardening (W4, W5): HI8 truncated scale_bytes, non-128 cols & invalid scale_mode rejected fail-closed\n");
+}
+
 int main(void) {
-    printf("=== SIOQ v0.9.1 Unified Quantization & Cross-ABI Repack Unit Tests ===\n");
+    printf("=== SIOQ v0.9.6 Unified Quantization & Cross-ABI Repack Unit Tests ===\n");
     test_sha256_nist_vectors();
     test_pop25_codebook_and_trellis();
     test_hi8_hi6_hi4_and_hwide();
     test_v09_canonical_weights_sha256_and_repack();
     test_vulkan_host_profiles_and_staging();
     test_v091_nf4_ple_and_scale_overlay();
+    test_v096_w4_container_integrity();
+    test_v096_hardening_reader_bounds();
     if (g_failures == 0) {
-        printf("=== ALL SIOQ v0.9.1 UNIFIED TESTS PASSED ===\n");
+        printf("=== ALL SIOQ v0.9.6 UNIFIED TESTS PASSED ===\n");
         return 0;
     }
     fprintf(stderr, "FAILED with %d errors\n", g_failures);

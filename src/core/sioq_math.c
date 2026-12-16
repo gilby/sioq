@@ -1,4 +1,5 @@
 #include "sioq_math.h"
+#include "sioq_hardening.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -519,8 +520,8 @@ static sioq_status_t hi_apply_row_rot_fwd(float *row, uint32_t cols,
                                           sioq_rotation_t rot_mode,
                                           const float *rot_signs) {
     for (uint32_t k = 0u; k < cols; ++k) {
-        float v = isfinite(row[k]) ? row[k] : 0.0f;
-        row[k] = (rot_mode != SIOQ_ROT_NONE && rot_signs) ? (v * rot_signs[k]) : v;
+        if (!isfinite(row[k])) return SIOQ_ERR_INVALID_ARG;
+        row[k] = (rot_mode != SIOQ_ROT_NONE && rot_signs) ? (row[k] * rot_signs[k]) : row[k];
     }
     if (rot_mode == SIOQ_ROT_H128 && rot_signs) {
         for (uint32_t k = 0u; k < cols; k += 128u) {
@@ -532,6 +533,9 @@ static sioq_status_t hi_apply_row_rot_fwd(float *row, uint32_t cols,
             sioq_status_t st = sioq_rot_hwide_1d(row + k, rot_width);
             if (st != SIOQ_OK) return st;
         }
+    }
+    for (uint32_t k = 0u; k < cols; ++k) {
+        if (!isfinite(row[k])) return SIOQ_ERR_OVERFLOW;
     }
     return SIOQ_OK;
 }
@@ -602,15 +606,21 @@ sioq_status_t sioq_hi8_encode(const float *W, uint32_t rows, uint32_t cols,
                 float a = fabsf(row_buf[k]);
                 if (a > amax) amax = a;
             }
-            const uint16_t sf16 = sioq_f32_to_f16(amax > 1e-12f ? (amax / 127.0f) : 1.0f);
+            uint16_t sf16 = 0u;
+            st = sioq_encode_scale_f16(amax / 127.0f, &sf16);
+            if (st != SIOQ_OK) {
+                free(row_buf);
+                free(rot_signs);
+                return st;
+            }
             hi_super_f16[r] = sf16;
             const float step = sioq_f16_to_f32(sf16);
-            const float inv_step = (step > 1e-20f) ? (1.0f / step) : 0.0f;
-            for (uint32_t k = 0u; k < cols; ++k) {
-                long q = lroundf(row_buf[k] * inv_step);
-                if (q < -127) q = -127;
-                if (q > 127)  q = 127;
-                dst[k] = (int8_t)q;
+            if (sf16 == 0u || step == 0.0f) {
+                memset(dst, 0, cols);
+            } else {
+                for (uint32_t k = 0u; k < cols; ++k) {
+                    dst[k] = (int8_t)sioq_rne_clamp_i32(row_buf[k] / step, -127, 127);
+                }
             }
         } else {
             for (uint32_t b = 0u; b < n_blk; ++b) {
@@ -620,15 +630,21 @@ sioq_status_t sioq_hi8_encode(const float *W, uint32_t rows, uint32_t cols,
                     float a = fabsf(row_buf[k0 + j]);
                     if (a > amax) amax = a;
                 }
-                const uint16_t sf16 = sioq_f32_to_f16(amax > 1e-12f ? (amax / 127.0f) : 1.0f);
+                uint16_t sf16 = 0u;
+                st = sioq_encode_scale_f16(amax / 127.0f, &sf16);
+                if (st != SIOQ_OK) {
+                    free(row_buf);
+                    free(rot_signs);
+                    return st;
+                }
                 hi_super_f16[(size_t)r * n_blk + b] = sf16;
                 const float step = sioq_f16_to_f32(sf16);
-                const float inv_step = (step > 1e-20f) ? (1.0f / step) : 0.0f;
-                for (uint32_t j = 0u; j < 128u; ++j) {
-                    long q = lroundf(row_buf[k0 + j] * inv_step);
-                    if (q < -127) q = -127;
-                    if (q > 127)  q = 127;
-                    dst[k0 + j] = (int8_t)q;
+                if (sf16 == 0u || step == 0.0f) {
+                    memset(dst + k0, 0, 128u);
+                } else {
+                    for (uint32_t j = 0u; j < 128u; ++j) {
+                        dst[k0 + j] = (int8_t)sioq_rne_clamp_i32(row_buf[k0 + j] / step, -127, 127);
+                    }
                 }
             }
         }
@@ -651,6 +667,12 @@ sioq_status_t sioq_hi8_decode(const int8_t *hi_codes, const uint16_t *hi_super_f
     if (scale_mode != SIOQ_SCALE_HI_ROW_F16 && scale_mode != SIOQ_SCALE_HI_G128_F16) {
         return SIOQ_ERR_INVALID_ARG;
     }
+    const uint32_t n_blk = cols >> 7u;
+    const size_t n_scales = (scale_mode == SIOQ_SCALE_HI_ROW_F16)
+                                ? (size_t)rows
+                                : ((size_t)rows * (size_t)n_blk);
+    sioq_status_t vst = sioq_validate_scales_f16_nonneg(hi_super_f16, n_scales);
+    if (vst != SIOQ_OK) return vst;
 
     const bool use_rot = (rot_mode != SIOQ_ROT_NONE && rot_seed != 0ULL);
     float *rot_signs = use_rot ? (float *)malloc((size_t)cols * sizeof(float)) : NULL;
@@ -661,7 +683,6 @@ sioq_status_t sioq_hi8_decode(const int8_t *hi_codes, const uint16_t *hi_super_f
         sioq_gen_signs(rot_seed, cols, rot_signs);
     }
 
-    const uint32_t n_blk = cols >> 7u;
     for (uint32_t r = 0u; r < rows; ++r) {
         const int8_t *src = hi_codes + (size_t)r * cols;
         float *dst = out_W + (size_t)r * cols;
@@ -706,6 +727,11 @@ sioq_status_t sioq_hi8_gemm_i8_ref(const int8_t *act_i8, const float *act_scale,
         return SIOQ_ERR_INVALID_ARG;
     }
     const uint32_t n_blk = K >> 7u;
+    const size_t n_scales = (scale_mode == SIOQ_SCALE_HI_ROW_F16)
+                                ? (size_t)N
+                                : ((size_t)N * (size_t)n_blk);
+    sioq_status_t vst = sioq_validate_scales_f16_nonneg(hi_super_f16, n_scales);
+    if (vst != SIOQ_OK) return vst;
     for (uint32_t m = 0u; m < M; ++m) {
         const int8_t *arow = act_i8 + (size_t)m * K;
         const float a_sc = act_scale[m];
@@ -789,14 +815,19 @@ sioq_status_t sioq_hi6_encode(const float *W, uint32_t rows, uint32_t cols,
                 float a = fabsf(row_buf[k]);
                 if (a > amax) amax = a;
             }
-            const uint16_t sf16 = sioq_f32_to_f16(amax > 1e-12f ? (amax / 124.0f) : 1.0f);
+            uint16_t sf16 = 0u;
+            st = sioq_encode_scale_f16(amax / 124.0f, &sf16);
+            if (st != SIOQ_OK) {
+                free(row_buf);
+                free(rot_signs);
+                return st;
+            }
             hi_super_f16[r] = sf16;
             const float step = 4.0f * sioq_f16_to_f32(sf16);
-            const float inv_step = (step > 1e-20f) ? (1.0f / step) : 0.0f;
             for (uint32_t k = 0u; k < cols; ++k) {
-                long q = lroundf(row_buf[k] * inv_step);
-                if (q < -31) q = -31;
-                if (q > 31)  q = 31;
+                const int32_t q = (sf16 == 0u || step == 0.0f)
+                                      ? 0
+                                      : sioq_rne_clamp_i32(row_buf[k] / step, -31, 31);
                 const uint8_t u6 = (uint8_t)(q + 32);
                 lo4[k >> 1u] |= (uint8_t)((u6 & 0x0Fu) << ((k & 1u) ? 4u : 0u));
                 hi2[k >> 2u] |= (uint8_t)(((u6 >> 4u) & 0x03u) << (2u * (k & 3u)));
@@ -809,15 +840,20 @@ sioq_status_t sioq_hi6_encode(const float *W, uint32_t rows, uint32_t cols,
                     float a = fabsf(row_buf[k0 + j]);
                     if (a > amax) amax = a;
                 }
-                const uint16_t sf16 = sioq_f32_to_f16(amax > 1e-12f ? (amax / 124.0f) : 1.0f);
+                uint16_t sf16 = 0u;
+                st = sioq_encode_scale_f16(amax / 124.0f, &sf16);
+                if (st != SIOQ_OK) {
+                    free(row_buf);
+                    free(rot_signs);
+                    return st;
+                }
                 hi_super_f16[(size_t)r * n_blk + b] = sf16;
                 const float step = 4.0f * sioq_f16_to_f32(sf16);
-                const float inv_step = (step > 1e-20f) ? (1.0f / step) : 0.0f;
                 for (uint32_t j = 0u; j < 128u; ++j) {
                     const uint32_t k = k0 + j;
-                    long q = lroundf(row_buf[k] * inv_step);
-                    if (q < -31) q = -31;
-                    if (q > 31)  q = 31;
+                    const int32_t q = (sf16 == 0u || step == 0.0f)
+                                          ? 0
+                                          : sioq_rne_clamp_i32(row_buf[k] / step, -31, 31);
                     const uint8_t u6 = (uint8_t)(q + 32);
                     lo4[k >> 1u] |= (uint8_t)((u6 & 0x0Fu) << ((k & 1u) ? 4u : 0u));
                     hi2[k >> 2u] |= (uint8_t)(((u6 >> 4u) & 0x03u) << (2u * (k & 3u)));
@@ -873,6 +909,12 @@ sioq_status_t sioq_hi6_decode(const uint8_t *hi_codes, const uint16_t *hi_super_
     if (scale_mode != SIOQ_SCALE_HI_ROW_F16 && scale_mode != SIOQ_SCALE_HI_G128_F16) {
         return SIOQ_ERR_INVALID_ARG;
     }
+    const uint32_t n_blk = cols >> 7u;
+    const size_t n_scales = (scale_mode == SIOQ_SCALE_HI_ROW_F16)
+                                ? (size_t)rows
+                                : ((size_t)rows * (size_t)n_blk);
+    sioq_status_t vst = sioq_validate_scales_f16_nonneg(hi_super_f16, n_scales);
+    if (vst != SIOQ_OK) return vst;
     const bool use_rot = (rot_mode != SIOQ_ROT_NONE && rot_seed != 0ULL);
     int8_t *w_i8 = (int8_t *)malloc((size_t)rows * (size_t)cols);
     float *rot_signs = use_rot ? (float *)malloc((size_t)cols * sizeof(float)) : NULL;
@@ -890,7 +932,6 @@ sioq_status_t sioq_hi6_decode(const uint8_t *hi_codes, const uint16_t *hi_super_
         free(rot_signs);
         return st;
     }
-    const uint32_t n_blk = cols >> 7u;
     for (uint32_t r = 0u; r < rows; ++r) {
         float *dst = out_W + (size_t)r * cols;
         const int8_t *src = w_i8 + (size_t)r * cols;
@@ -991,14 +1032,11 @@ static double hi4_eval_or_pack_segment(const float *seg, uint32_t seg_len,
         for (uint32_t c = c_lo; c <= c_hi; ++c) {
             const float m = (float)(c + 1u);
             const float step = m * sup;
-            const float inv_step = (step > 1e-20f) ? (1.0f / step) : 0.0f;
             double err = 0.0;
             int8_t cand_q[16];
             for (uint32_t i = 0u; i < 16u; ++i) {
                 const float wv = w16[i];
-                long q = lroundf(wv * inv_step);
-                if (q < -7) q = -7;
-                if (q > 7)  q = 7;
+                const int32_t q = (step > 0.0f) ? sioq_rne_clamp_i32(wv / step, -7, 7) : 0;
                 cand_q[i] = (int8_t)q;
                 const int8_t wi8 = sioq_hi4_subscale_to_i8((int8_t)q, (uint8_t)c, scale_mode);
                 const double diff = (double)wv - (double)wi8 * (double)sup;
@@ -1027,28 +1065,35 @@ static double hi4_eval_or_pack_segment(const float *seg, uint32_t seg_len,
     return total_err;
 }
 
-static uint16_t hi4_choose_super_f16(const float *seg, uint32_t seg_len,
-                                     sioq_scale_mode_t scale_mode, bool mse_clip) {
+static sioq_status_t hi4_choose_super_f16(const float *seg, uint32_t seg_len,
+                                          sioq_scale_mode_t scale_mode, bool mse_clip,
+                                          uint16_t *out_sup_f16) {
     float amax = 0.0f;
     for (uint32_t i = 0u; i < seg_len; ++i) {
+        if (!isfinite(seg[i])) return SIOQ_ERR_INVALID_ARG;
         float a = fabsf(seg[i]);
         if (a > amax) amax = a;
     }
-    if (amax <= 1e-12f) {
-        return sioq_f32_to_f16(1.0f);
+    if (amax == 0.0f) {
+        *out_sup_f16 = 0x0000u;
+        return SIOQ_OK;
     }
     const float sup0 = amax / 112.0f;
+    uint16_t unclipped = 0u;
+    sioq_status_t st = sioq_encode_scale_f16(sup0, &unclipped);
+    if (st != SIOQ_OK) return st;
     if (!mse_clip) {
-        return sioq_f32_to_f16(sup0);
+        *out_sup_f16 = unclipped;
+        return SIOQ_OK;
     }
 
     static const float k_alphas[7] = {1.00f, 0.94f, 0.88f, 0.82f, 0.76f, 0.70f, 0.64f};
     float best_alpha = 1.00f;
-    uint16_t best_sup_f16 = sioq_f32_to_f16(sup0);
+    uint16_t best_sup_f16 = unclipped;
     double best_err = 1e300;
     for (size_t a = 0u; a < 7u; ++a) {
-        uint16_t cand = sioq_f32_to_f16(sup0 * k_alphas[a]);
-        if (sioq_f16_to_f32(cand) <= 1e-12f) continue;
+        uint16_t cand = 0u;
+        if (sioq_encode_scale_f16(sup0 * k_alphas[a], &cand) != SIOQ_OK || cand == 0u) continue;
         double err = hi4_eval_or_pack_segment(seg, seg_len, cand, scale_mode, true, NULL, NULL, 0u);
         if (err < best_err) {
             best_err = err;
@@ -1061,15 +1106,16 @@ static uint16_t hi4_choose_super_f16(const float *seg, uint32_t seg_len,
     for (size_t r = 0u; r < 2u; ++r) {
         float al = refine[r];
         if (al < 0.55f || al > 1.00f) continue;
-        uint16_t cand = sioq_f32_to_f16(sup0 * al);
-        if (cand == best_sup_f16 || sioq_f16_to_f32(cand) <= 1e-12f) continue;
+        uint16_t cand = 0u;
+        if (sioq_encode_scale_f16(sup0 * al, &cand) != SIOQ_OK || cand == 0u || cand == best_sup_f16) continue;
         double err = hi4_eval_or_pack_segment(seg, seg_len, cand, scale_mode, true, NULL, NULL, 0u);
         if (err < best_err) {
             best_err = err;
             best_sup_f16 = cand;
         }
     }
-    return best_sup_f16;
+    *out_sup_f16 = best_sup_f16;
+    return SIOQ_OK;
 }
 
 sioq_status_t sioq_hi4_encode(const float *W, uint32_t rows, uint32_t cols,
@@ -1118,13 +1164,25 @@ sioq_status_t sioq_hi4_encode(const float *W, uint32_t rows, uint32_t cols,
         memset(rsubs, 0, row_sub_bytes);
 
         if (scale_mode == SIOQ_SCALE_HI4_ROW_U4) {
-            const uint16_t sup_f16 = hi4_choose_super_f16(row_buf, cols, scale_mode, mse_clip);
+            uint16_t sup_f16 = 0u;
+            st = hi4_choose_super_f16(row_buf, cols, scale_mode, mse_clip, &sup_f16);
+            if (st != SIOQ_OK) {
+                free(row_buf);
+                free(rot_signs);
+                return st;
+            }
             hi_super_f16[r] = sup_f16;
             (void)hi4_eval_or_pack_segment(row_buf, cols, sup_f16, scale_mode, false, rcodes, rsubs, 0u);
         } else {
             for (uint32_t b = 0u; b < n_blk; ++b) {
                 const uint32_t k0 = b << 7u;
-                const uint16_t sup_f16 = hi4_choose_super_f16(row_buf + k0, 128u, scale_mode, mse_clip);
+                uint16_t sup_f16 = 0u;
+                st = hi4_choose_super_f16(row_buf + k0, 128u, scale_mode, mse_clip, &sup_f16);
+                if (st != SIOQ_OK) {
+                    free(row_buf);
+                    free(rot_signs);
+                    return st;
+                }
                 hi_super_f16[(size_t)r * n_blk + b] = sup_f16;
                 (void)hi4_eval_or_pack_segment(row_buf + k0, 128u, sup_f16, scale_mode, false, rcodes, rsubs, k0);
             }
@@ -1199,6 +1257,12 @@ sioq_status_t sioq_hi4_decode(const uint8_t *hi_codes, const uint8_t *hi4_sub_u4
         !hi4_scale_mode_valid(scale_mode) || !hi_rot_mode_valid(rot_mode)) {
         return SIOQ_ERR_INVALID_ARG;
     }
+    const uint32_t n_blk = cols >> 7u;
+    const size_t n_scales = (scale_mode == SIOQ_SCALE_HI4_ROW_U4)
+                                ? (size_t)rows
+                                : ((size_t)rows * (size_t)n_blk);
+    sioq_status_t vst = sioq_validate_scales_f16_nonneg(hi_super_f16, n_scales);
+    if (vst != SIOQ_OK) return vst;
     const bool use_rot = (rot_mode != SIOQ_ROT_NONE && rot_seed != 0ULL);
     int8_t *w_i8 = (int8_t *)malloc((size_t)rows * (size_t)cols);
     float *rot_signs = use_rot ? (float *)malloc((size_t)cols * sizeof(float)) : NULL;
@@ -1216,7 +1280,6 @@ sioq_status_t sioq_hi4_decode(const uint8_t *hi_codes, const uint8_t *hi4_sub_u4
         free(rot_signs);
         return st;
     }
-    const uint32_t n_blk = cols >> 7u;
     for (uint32_t r = 0u; r < rows; ++r) {
         float *dst = out_W + (size_t)r * cols;
         const int8_t *src = w_i8 + (size_t)r * cols;

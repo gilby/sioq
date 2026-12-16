@@ -20,22 +20,40 @@
 #include "sioq_common.h"
 
 // ============================================================================
-// Procedural Codebook Helper (POP25)
+// Procedural Codebook Helpers (POP25 & CPT-I8)
 // ============================================================================
 
+constant char SIOQ_VENC_CPT_LUT_I8[64] = {
+    -120, -105, -95, -88, -82, -77, -72, -68,
+     -64,  -60, -57, -54, -51, -48, -45, -42,
+     -39,  -36, -34, -31, -29, -26, -24, -21,
+     -19,  -16, -13, -11,  -8,  -6,  -3,   0,
+       3,    6,   8,  11,  13,  16,  19,  21,
+      24,   26,  29,  31,  34,  36,  39,  42,
+      45,   48,  51,  54,  57,  60,  64,  68,
+      72,   77,  82,  88,  95, 105, 120,   0
+};
+
+inline char sioq_venc_cpt_eval_i8(ushort state16) {
+    const uint u1 = (uint(state16) * 0x9E3779B1u + 0x243F6A88u) >> 27u;
+    const uint u2 = (uint(state16) * 0x85EBCA77u + 0xB7E15162u) >> 27u;
+    return SIOQ_VENC_CPT_LUT_I8[u1 + u2];
+}
+
 inline half sioq_eval_codebook_12b(uint s12, uint codebook) {
-    (void)codebook;
-    return sioq_pop25_to_half(ushort(s12 << 4u));
+    const ushort s16 = ushort(s12 << 4u);
+    if (codebook == 1u) return half(float(sioq_venc_cpt_eval_i8(s16)));
+    return sioq_pop25_to_half(s16);
 }
 
 inline half sioq_eval_codebook_16b(uint s16, uint codebook) {
-    (void)codebook;
+    if (codebook == 1u) return half(float(sioq_venc_cpt_eval_i8(ushort(s16))));
     return sioq_pop25_to_half(ushort(s16));
 }
 
 inline float sioq_eval_codebook_f32(uint st, uint state_bits, uint codebook) {
-    (void)codebook;
     const ushort s16 = (state_bits == 16u) ? ushort(st) : ushort(st << 4u);
+    if (codebook == 1u) return float(sioq_venc_cpt_eval_i8(s16));
     return float(sioq_pop25_eval_i8(s16));
 }
 
@@ -1177,6 +1195,78 @@ kernel void sioq_viterbi_encode_16b(
         device uint* dst = words_out + ulong(tgid) * ulong(nw);
         for (uint w = 0u; w < nw; ++w) {
             dst[w] = out_w[w];
+        }
+    }
+}
+
+// ============================================================================
+// 5. v0.9.6 Per-K=128 Row-U4 Scale Kernel (SIOQ_SCALE_TRELLIS_ROW_U4_G128 = 17)
+//    Grid: (rows, 1, 1), TG: (32, 1, 1) (1 simdgroup per output row)
+//    Reads W_rot_vecs written by sioq_fwht128_2d_tile_gpu, computes per-(row, tc)
+//    RMS scales, packs [rows FP16 super] + [rows * ceil(tc_count/2) U4], and
+//    overwrites vec_scales_f32 with exact effective scales sup * (m / 16).
+// ============================================================================
+
+struct SioqRowU4G128Params {
+    uint  rows;
+    uint  tc_count;
+    float scale_mult;
+    uint  pad0;
+};
+
+kernel void sioq_row_u4_g128_scales_gpu(
+    device const float*           W_rot_vecs  [[buffer(0)]],
+    device ushort*                out_sup_f16 [[buffer(1)]],
+    device uchar*                 out_u4      [[buffer(2)]],
+    device float*                 vec_scales  [[buffer(3)]],
+    constant SioqRowU4G128Params& params      [[buffer(4)]],
+    uint                          r           [[threadgroup_position_in_grid]],
+    ushort                        lane        [[thread_index_in_simdgroup]])
+{
+    if (r >= params.rows) return;
+    const uint tc_count = params.tc_count;
+    const uint tr = r >> 7u;
+    const uint r_in = r & 127u;
+    const uint sg_in = r_in >> 5u;
+    const uint lane_r = r_in & 31u;
+    const uint sg_row_base = (tr * 4u + sg_in) * tc_count;
+    const uint sub_rb = (tc_count + 1u) >> 1u;
+
+    threadgroup float tg_sc[256];
+    for (uint tc = 0u; tc < tc_count; ++tc) {
+        const uint vec_idx = (sg_row_base + tc) * 32u + lane_r;
+        const device float4* vp = (const device float4*)(W_rot_vecs + ulong(vec_idx) * 128ul);
+        const float4 v = vp[lane];
+        const float ss = simd_sum(dot(v, v));
+        if (lane == 0u) {
+            tg_sc[tc] = sqrt(ss * (1.0f / 128.0f)) * params.scale_mult;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lane == 0u) {
+        float max_b = 0.0f;
+        for (uint tc = 0u; tc < tc_count; ++tc) {
+            if (tg_sc[tc] > max_b) max_b = tg_sc[tc];
+        }
+        const half sup_h = half(max_b);
+        const float sup = float(sup_h);
+        out_sup_f16[r] = as_type<ushort>(sup_h);
+        device uchar* u4_row = out_u4 + ulong(r) * ulong(sub_rb);
+        for (uint tc = 0u; tc < tc_count; tc += 2u) {
+            int m0 = (sup > 1e-12f) ? int(rint(16.0f * tg_sc[tc] / sup)) : 1;
+            m0 = clamp(m0, 1, 16);
+            const uint v0 = (sg_row_base + tc) * 32u + lane_r;
+            vec_scales[v0] = sup * (float(m0) * 0.0625f);
+            uchar b = uchar(m0 - 1);
+            if (tc + 1u < tc_count) {
+                int m1 = (sup > 1e-12f) ? int(rint(16.0f * tg_sc[tc + 1u] / sup)) : 1;
+                m1 = clamp(m1, 1, 16);
+                const uint v1 = (sg_row_base + tc + 1u) * 32u + lane_r;
+                vec_scales[v1] = sup * (float(m1) * 0.0625f);
+                b |= uchar((m1 - 1) << 4u);
+            }
+            u4_row[tc >> 1u] = b;
         }
     }
 }

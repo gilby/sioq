@@ -93,11 +93,11 @@ SIOQ_TIER_PRQ_I8 = 7
 SIOQ_TIER_PRQ_FP4 = 8
 SIOQ_TIER_ENGRAM_TANS_FP8 = 9
 SIOQ_TIER_L0_BF16_TOP3 = 10
-# 11 unassigned
+SIOQ_TIER_FP6_E3M2 = 11
 SIOQ_TIER_I8_HEAD = 12
 SIOQ_TIER_DRAFT_MXFP4 = 13
 SIOQ_TIER_MIXED_EXPERT_BANK = 14
-# 15 unassigned
+SIOQ_TIER_AFFINE_Q8_G64 = 15
 SIOQ_TIER_FP4_HEAD = 16
 SIOQ_TIER_HI8 = 17
 SIOQ_TIER_HSQ4 = 18
@@ -122,11 +122,13 @@ SIOQ_ABI_AMD_CDNA3 = 9
 SIOQ_ABI_AMD_CDNA4 = 10
 SIOQ_ABI_AMD_RDNA4 = 11
 SIOQ_ABI_INTEL_XE2 = 12
+SIOQ_ABI_NV_SM89 = 13
 SIOQ_ABI_CANONICAL = 16
 
 SIOQ_ACT_FP16 = 0
 SIOQ_ACT_BF16 = 1
 SIOQ_ACT_I8_ROT = 2
+SIOQ_ACT_I8_BLK128 = 3
 
 SIOQ_ROT_NONE = 0
 SIOQ_ROT_H128 = 1
@@ -148,6 +150,8 @@ SIOQ_SCALE_HI_G128_F16 = 12
 SIOQ_SCALE_HI4_G128_U4 = 13
 SIOQ_SCALE_HSQ4_ROW_U2_G8 = 14
 SIOQ_SCALE_HI4_ROW_U4 = 15
+SIOQ_SCALE_TRELLIS_G128_F16 = 16
+SIOQ_SCALE_TRELLIS_ROW_U4_G128 = 17
 
 SIOQ_EXPERT_FLAG_HOT_CONTIG = 1 << 3
 
@@ -270,6 +274,10 @@ class SioqHessianCfg(ctypes.Structure):
     _fields_ = [
         ("damp_ratio", ctypes.c_float),
         ("use_block_ldl", ctypes.c_bool),
+        ("num_passes", ctypes.c_uint32),
+        ("scale_mode", ctypes.c_int),
+        ("no_rotation", ctypes.c_bool),
+        ("diag_h_out", ctypes.POINTER(ctypes.c_double)),
     ]
 
 
