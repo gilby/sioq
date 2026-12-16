@@ -15,12 +15,29 @@ One shared 256-byte container format produces lean, page-aligned weight packs fo
 
 ---
 
-## What's New in SiOQ v0.9.6 (Blackwell Native `QMMA.SF`/`OMMA.SF`, 3-Silicon Kernel Upgrades, Canonical Integrity & Warp-Indexed `L0_BF16_TOP3`)
+## What's New in SiOQ v0.9.6 (Blackwell Native `QMMA.SF`/`OMMA.SF`, Curvature Calibration W1–W4, Metal Prefill & Warp-Indexed `L0_BF16_TOP3`)
 
+- **Curvature-Aware Quantization, Global Per-Projection MCKP & Logit-KL Calibration (`v0.9.6` Part I W0–W4, Zero Wire Break):**
+  - **W1 Output-Space 2-Draw Monte Carlo Fisher Collector (`tools/collect_output_fisher.py`, `tools/collect_hessian.py`, `tools/sioq_pack_model.py`):** Streams disjoint 7-domain calibration/eval corpora (`calib_doc_overlap_count == 0`, SHA-256 manifests) to estimate true output-space Fisher curvature (`H_out_fisher`) with Ledoit-Wolf shrinkage conditioning (`condition_fisher_matrix`) and 4-level hierarchical lookup (`tensor` → `layer.{L}.residual_out.H_out_fisher` → `diag_h_out`).
+  - **W2 Global Per-Projection & Per-(Layer, Kind) Multiple-Choice Knapsack (`tools/sioq_sensitivity.py`):** Exact lower-convex-hull MCKP (`solve_projection_knapsack` + `v0.9.6`-runtime-native `solve_layer_kind_knapsack`, `--rate-plan-json`) decoupling `gate`/`up`/`down` with empirical-Bayes shrinkage on rare experts and strict trunk/head floors (`lm_head >= 8b`, routers/norms/mixers/vision `BF16`, `shared_expert`/`o_proj >= 6b`).
+  - **W3 End-to-End Logit-KL Row-Scale & RMSNorm Calibration (`+0 B`, `tools/sioq_calibrate_logit_kl.py`, `tools/sioq_heal_scales.py --mode e2e-logit-kl`):** Straight-through FP16-scale + BF16-RMSNorm optimization against top-K teacher caches with rollback; exports Mode A canonical resealed packs (verified lossless repack across `nax`/`sm12x`/`gfx115x`) and Mode B `.sioq-scales` (`SIOQSC01`) overlays.
+  - **W4 On-Policy Target-Matched Speculative Drafter Distillation (`tools/sioq_distill_drafter.py`, `--role drafter --target-sioq`):** Automatically detects and pins identity-dominant adapter projections to `BF16` (e.g., `89.93%` diagonal energy on real `Qwen4-35B-A3B` `mtp.fc_hidden.weight`), distills drafters against quantized target logits, and binds them cryptographically via `sioq_drafter_matches_target()`.
+  - **Verified Cumulative W0 → W3 Real-Weight Layer-39 Exact FP64 Logit-KL Receipts (Matched Byte Footprints):**
+    - **`Qwen4-35B-A3B` (Apple M5 Pro, `4.79 MB` matched):** Mean FKL **`0.004143 → 0.003470 (-16.2%, W1) → 0.003078 (-25.7%, W2) → 0.001852 (-55.3%, W3)`**, Top-1 **`90.23% → 96.48%` (`+6.25 pp`)**; 30,720-projection MCKP (`down 3.45b > gate 3.25b > up 3.09b`) cuts curvature distortion **`-68.3%`**; full MTP compresses `1.61 GiB → ~342 MiB` (`4.7×`).
+    - **`DeepSeek-V4.1-Flash-1214` (Apple M5 Ultra, `26.86 MB` matched, `5120×2304`):** Mean FKL **`0.062736 → 0.049737 (-20.7%, W1) → 0.018165 (-71.0%, W2) → 0.002062 (-96.7%, W3)`**, Median FKL **`0.001528 → 0.000025 (-98.4%)`**, Top-1 **`97.92% → 100.00%`**; full 40-layer × 384-expert (`46,080`-projection) **`DeepSeek-V4.1-Flash-1214-SiOQ-2.8bpw-nax`** pack fits **`194.82 GiB ≤ 195 GiB`** (`177.33 GiB` `CPT-I8 + ROW_U4_G128 + ROT_H128 + SHARED_MOE_SEED` experts `down 3.35b [19.05 dB] > gate 2.64b [15.26 dB] > up 2.31b [13.34 dB]` + `17.48 GiB` lossless trunk), loads zero-copy in **`18.4 s`** (`192.9 GiB` wired), scores **`211/228 (92.5%)`** (`96/87/20/8`, `0` unscored — beating `2.9bpw-nax`'s `210/228` at lower bpw and tying `DynaMoE-2.1bpw-nax` with `0` hot pool), and serves live at **`65.85 tok/s`** (`c=1` DSpark code), **`73.04 tok/s`** (`c=4`), and **`921.6 tok/s`** (`pp4K` NIAH PASS).
+- **CVQ-Inspired Codec Hardening & Amortized MoE Inverse-FWHT (`src/core/sioq_hardening.h`, `SIOQ_TFLAG_SHARED_MOE_SEED`):**
+  - Numeric hardening across `HSQ4`, `DAMP`, `PRQ`, `AFFINE_Q8_G64`, `HI8`/`HI6`/`HI4`, and `sioq_reader_open` (`all-zero`, subnormal, RNE tie-to-even, NaN/Inf/overflow & truncated-scale fail-closed checks).
+  - Amortized post-sum MoE inverse-FWHT (`SIOQ_TFLAG_SHARED_MOE_SEED = 1 << 2`) runs **1× inverse-FWHT per token** after router-weighted summation instead of `top_k×` (`6×` on DeepSeek-V4.1, `8×` on Qwen4-35B) in Metal `TensorFold` kernels.
+- **DeepSeek-V4.1-Flash-1214 Metal 4.1 NAX High-Concurrency & Dual-Mode Prefill (Apple M5 Ultra, `TF_DSV41_PREFILL_MODE=exact|bf16|int8_experts|int8`):**
+  - On `DeepSeek-V4.1-Flash-1214-SiOQ-L0-nax` (80-core Apple M5 Ultra 512 GiB, `--context 139264`): prompt-only NAX FlashAttention (`5.5×`) + on-the-fly swizzled BF16 NAX dense (`bf16` default on M5+: **`3,427.0 tok/s` at 32K / `3,373.4 tok/s` at 128K**, `+40%` vs `exact`) and opt-in 512B TG-SRAM INT8 NAX dense + double-buffered MXFP4 routed experts (`int8`: **`3,761.5 tok/s` at 32K / `3,705.5 tok/s` at 128K**, `+53%` vs `exact`, `2.52×` vs pre-landmark/NAX baseline) with **`100.0%` Tok-0 Top-1 & Top-10 agreement** and **`0%` decode regression** (`52.4 tok/s`).
+- **SiOQ-DynaMoE `SIQPROF2` Domain Prototype Bank, Soft-LRU Staleness Eviction & 2× DGX Spark `#8021` Draft Trees (`zig/src/core/sioq_dynamoe_proto.zig`):** Dual-clock `(step, wall-clock)` Soft-LRU staleness attenuation + CRC32C-verified `SIQPROF2` domain prototype matching wired across Metal (`GLM`, `DeepSeek-V4.1`), CUDA (`FlashNext`, `DeepSeek-V4.1` 2× GB10 TP=2), and ROCm/HIP (`gfx1151`). On 2× DGX Spark GB10 TP=2 (`DeepSeek-V4.1-Flash-1214-SiOQ-DynaMoE-2.1bpw-sm12x`, `2M` KV pool, `io_uring` Engram), parallel shadow-slot draft trees (`#8021`, `TF_DSV41_TREE=2`) lift `c=1` code **`44.49 → 53.25 tok/s` (`+19.7%`, `algo +32.1%`)**, `c=4` **`90.72 tok/s`**, and `pp8K` **`1,905.5 tok/s`** with **0-byte identical** greedy SHA parity.
+- **Full-Model `Qwen4-35B-A3B` Metal 4.1 NAX High-Concurrency (`4.6bpw-nax`) & Curvature MCKP (`3.3bpw-nax`):**
+  - `Qwen4-35B-A3B-SiOQ-4.6bpw-nax` (`HSQ4-Unif-G8` MoE + `HI8` dense, `q4opt12` compact BF16 NAX + 8-lane `uint2` coalesced `nax_unpack_hsq4_coop`): **`191/228 (83.8%)`**, **`744.7 tok/s` (`c=64`, `2.02×`)**, **`583.4` (`c=32`)**, **`408.1` (`c=16`)**, **`164.5` (`c=1` MTP)**, and **`7,223 tok/s` (`pp8K`)** on Apple M5 Ultra 256 GiB; **`69.3` (`c=1` MTP)**, **`183.5` (`c=16`)**, and **`2,005 tok/s` (`pp8K`)** on Apple M5 Pro 64 GiB (`0`-byte cross-node parity).
+  - `Qwen4-35B-A3B-SiOQ-3.3bpw-nax` (Apple M5 Pro 64 GiB): full 40-layer × 256-expert (`30,720` projections) layer-kind MCKP pack (`12.55 GiB` `moe_sioq.sioq`, `down 3.51b > gate 3.30b > up 3.09b`, `SHARED_MOE_SEED` active) + `474 MiB` cryptographically bound W4 MTP drafter; loads zero-copy in **`5.0 s`** (`Metal4-NAX16=ON`), scores **`188/228 (82.5%)`** (`96/64/20/8`, `0` unscored — matching `TFQ-4.60` and beating `FITQ-5.00`, `EXL3-5.13`, and `NVFP4 vLLM`), and delivers **`28.70 tok/s` (`c=1` plain)**, **`54.77` (`c=4`)**, **`87.23` (`c=16`)**, and **`908.2 tok/s` (`pp4K`)**.
 - **Blackwell `sm_121a` Native Block-Scaled Tensor Core MMA (`cuda/sioq_sm12x.cu`, `-gencode=arch=compute_121a,code=sm_121a`):** Hardware-verified `max_abs_err = 0.000e+00` on NVIDIA DGX Spark GB10 (`1,891 MHz` serving cap, native SASS verified via `cuobjdump -sass`):
-  - **`QMMA.SF` `MXFP4 W4A8` (`Class A`):** **`47.03 TOPS`** (`2.0×` vs v0.9.5 `23.62 TOPS`) using ephemeral GPU load-time `32×4×4` scale-factor atom swizzling (`sioq_sm12x_swizzle_scales_32x4x4`, keeping `.sioq` and `.sioq-scales` 100% canonical on disk).
-  - **`QMMA.SF` `FP6_E2M3 W6A8` (`Class A`):** **`46.37 TOPS`** (**`4.36×`** vs v0.9.5 `10.64 TOPS`) using bijective `SIOQ_ABI_FLAG_FP6_SPLIT_4_2` (`1u << 2`) + carry-free SWAR unpack.
-  - **`OMMA.SF` `NVFP4 W4A4` (opt-in `Class B`, `--optimize speed`):** **`100.43 TOPS`** (`0.171 ms`, **`8.98×`** vs v0.9.5 `11.18 TOPS`).
+  - **`QMMA.SF` `MXFP4 W4A8` (`Class A`):** **`47.03 TOPS`** (`2.0×` vs prior baseline `23.62 TOPS`) using ephemeral GPU load-time `32×4×4` scale-factor atom swizzling (`sioq_sm12x_swizzle_scales_32x4x4`, keeping `.sioq` and `.sioq-scales` 100% canonical on disk).
+  - **`QMMA.SF` `FP6_E2M3 W6A8` (`Class A`):** **`46.37 TOPS`** (**`4.36×`** vs prior baseline `10.64 TOPS`) using bijective `SIOQ_ABI_FLAG_FP6_SPLIT_4_2` (`1u << 2`) + carry-free SWAR unpack.
+  - **`OMMA.SF` `NVFP4 W4A4` (opt-in `Class B`, `--optimize speed`):** **`100.43 TOPS`** (`0.171 ms`, **`8.98×`** vs prior baseline `11.18 TOPS`).
   - **Dual-`QMMA.SF` `ROT_H128 + MXFP4 + RM(1,3)` (`4.78 bpw`):** `+2.03 dB` SQNR over plain `MXFP4` (`18.95 → 20.98 dB`), verified `max_abs_err = 0.000e+00` at **`35.33 TOPS` (`0.486 ms`)** on GB10 while reusing loaded `A_e4m3` registers.
 - **Zero-Wire-Break `0-ULP` Kernel Upgrades Across All 3 GPU Architectures:**
   - **NVIDIA GB10 (`sm_121a`):** Shared `BM=128, BN=64, BK=64` bank-free `+16 B` smem + 2-stage `cp.async` + `GROUP_M=8` L2 swizzle + 5-shuffle warp `FWHT-128` lifts `HI8_ROW` to **`64.20 TOPS` (`2.28×`)**, `HI4`/`HSQ4-Unif-G8`/`HSQ4-G16` to **`63.36–63.75 TOPS` (`6.3×`)**, `HI6` (`ROW`/`G128`) to **`61.80/48.94 TOPS`**, `POP25` to **`52.53 TOPS` (`7.35×`)**, and cold-DRAM `stripe32` `POP25`/`CPT-I8`/`PRQ-I8` decode to **`23.2–26.2 µs` (`159.9–181.2 GB/s`, `2.05–2.31×`)** (`0/8192` & `0/128` `0-ULP`, `0 B` spills).
@@ -30,61 +47,21 @@ One shared 256-byte container format produces lean, page-aligned weight packs fo
 - **Container Integrity, Packer Policy & `FP8 E4M3` Pre-Shift:**
   - Fail-closed unknown `abi_flags` (`SIOQ_ERR_UNSUPPORTED` in C & Zig), canonical inverse-unswizzle `weights_sha256` across `FP6_SPLIT_4_2`, and self-verifying `sioq_repack_abi()`.
   - `HI6` defaults to `SIOQ_SCALE_HI_G128_F16` (`+4.3–6.2 dB` on real tensors), `--act-mode auto` assigns Col-TP (`I8_ROT`) vs Row-TP (`I8_BLK128`), shared input-site rotation seeds (`q/k/v`, `gate/up`), pack-time `-0.0 → +0.0` canonicalization, `NVFP4` `aux_bytes = 0`, and 4-op SWAR `FP8 E4M3` exponent-folded `MXFP4` pre-shift (`0-ULP` for `spread 0..11`).
+- **Block-128 TP-Invariant `A8` Activations & Per-`K=128` Block-Scaled Trellis (`SIOQ_ACT_I8_BLK128 = 3`, `ROW_U4_G128 = 17`, `G128_F16 = 16`):**
+  - Replaces token-global absmax with one FP32 scale per 128-element K-block (`+5.53–6.32 dB` GEMM SNR, `4.3×` lower MSE on outlier activations), guaranteeing **exact `0-ULP` Row-TP invariance (`TP=1 == TP=2 == TP=4 == TP=8`)** across Apple M5 Max (`48.42–50.68 TOPS`), NVIDIA GB10 (`28.27 TOPS`, `-3.4%` vs zero-drain), and AMD Strix Halo (`24.86–27.30 TOPS`).
+  - Per-`K=128` trellis scaling eliminates cross-column variance blowup on hetero-RMS MoE weights (**`+3.98–8.81 dB`** over `TILE128_FP16` in `2.0–3.0 bpw` `CPT-I8`), with `ROW_U4_G128` delivering `99.9%` of `G128_F16` quality at `4×` lower overhead (`+0.03125 bpw`) and sharing the exact `K=128` drain (`39.99 TOPS` `0-ULP` on M5 Max).
+- **`+0 B` Offline Quantizer, Two-Sided LDLQ & 7-Domain KL Evaluation Harness (`src/encoder/sioq_hessian.c`, `tools/eval_suite_kl.py`):**
+  - Live-diagonal Cholesky damping & dead-column zeroing, 2-pass two-sided `H_in` + `H_out` trellis LDLQ (`sioq_hessian_quantize_matrix_2sided`), full-`H_in` LDLQ into `HSQ4` (`-33.2%` proxy MSE at `+0 B`), 2-point floor-cancelling domain KL sensitivity (`SIQSENS1`), KL-guided `.sioq-scales` healing, and exact FP64 7-domain full-vocab KL + Confident-Flips (`p >= 0.90`) evaluation with SHA-256 `calib_doc_overlap_count == 0` guard.
+- **Hardware-Exact Native Formats, Kurtosis Gate & Extended Silicon ABIs (`tools/sioq_pack_model.py`, `sioq_select_packing_name`):**
+  - Automatic per-ABI `--optimize speed | quality | both` mapping to native formats (`NVFP4`/`FP6_E2M3`/`MXFP8`/`CPT_FP8` on Blackwell, OCP `MXFP4` on CDNA 4, `MXFP8` with `E4M3FNUZ` scrub on CDNA 3, `Q8_g64`/`FP6_E2M3`/`NVFP4` on Volta, `HI8`/`HI6`/`HSQ4`/`CPT_I8` on `nax`/`gfx115x`/`sm8x`/`xe2`/`canonical`).
+  - Automatic `CurveTQ` (`ROT_NONE`) vs `CPT` (`ROT_H128`) Kurtosis Gate (`--cpt-rotation auto`, excess kurtosis `> 8.0` or row-RMS ratio `> 64.0`), plus `SIOQ_TIER_FP6_E3M2 = 11` (`6.25 bpw`, `47.01 dB` outlier stress), `SIOQ_TIER_AFFINE_Q8_G64 = 15` (`8.50 bpw`, `45.62 dB`), `SIOQ_ABI_NV_SM89 = 13` (Ada Lovelace), and AMD RDNA 3.5 `gfx1151` native `W4A4` `iu4` WMMA (`67.54 TOPS` `0-ULP`) & zero-LUT `HSQ4-Unif-G8` (`33.85 TOPS`).
 
----
+### Core Foundation (`v0.9.0 – v0.9.3` Retained Architecture)
 
-## What's New in SiOQ v0.9.5 (Block-128 TP-Invariant A8, Two-Sided LDLQ, Per-K=128 Trellis Scales & 7-Domain KL Harness)
-
-- **Block-128 `A8` Activations (`SIOQ_ACT_I8_BLK128 = 3`, `--act-mode i8-blk128`):** Replaces token-global absmax with one FP32 scale per 128-element K-block (`[M, K/128]`), eliminating cross-block outlier bleed (**`+5.53–6.32 dB` GEMM SNR**, `4.3×` lower MSE on outlier-heavy activations), guaranteeing **exact `0-ULP` Row-TP invariance (`TP=1 == TP=2 == TP=4 == TP=8`)** across 128-aligned splits, and running single-pass rotation+quantization across all three silicon backends:
-  - **Apple M5 Max (`Metal 4.1 NAX`):** `0/8192` `0-ULP` parity — `48.42 TOPS` (`HI8`), `50.68 TOPS` (`HSQ4-Unif-G8`), `39.99 TOPS` (`CPT-I8 ROW_U4_G128`), `39.77 TOPS` (`CPT-I8 G128_F16`) at `M=512, 4096²`.
-  - **NVIDIA DGX Spark GB10 (`CUDA sm_121a`):** `0/8192` `0-ULP` parity (`M=1,4,16,64`) — `27.23 TOPS` (`M=512`) / `28.27 TOPS` (`M=2048`), only **`-3.4%`** vs zero-drain `HI8` (`29.25 TOPS`).
-  - **AMD Strix Halo (`ROCm 7.1 HIP gfx1151`):** `0/8192` `0-ULP` parity (`M=1,4,16,64`, `20.5 KiB` LDS 2-WG/CU + `#pragma clang fp contract(off)`) — `24.86 TOPS` (`M=512`) / `27.30 TOPS` (`M=2048`) on `HSQ4-Unif-G8` (**faster than zero-drain `23.47 TOPS` at `M=512`**) and `23.88 TOPS` (`M=512`) on `HI8`.
-- **`+0 B` Offline Quantizer & Calibration Pipeline (`src/encoder/sioq_hessian.c`, `tools/collect_hessian.py`, `tools/sioq_sensitivity.py`, `tools/sioq_heal_scales.py`):**
-  - **Live-Diagonal Damping & Dead-Column Zeroing:** Cholesky damping computed strictly over live columns (`diag(H) > 0`), with dead columns zeroed prior to LDLQ error feedback.
-  - **Two-Sided `H_in` + Shared Residual-Stream `H_out` LDLQ (`sioq_hessian_quantize_matrix_2sided`, `--hessian-full`):** Jointly propagates quantization error across `H_in [K, K]` and shared per-layer `[D, D]` `H_out` into standard wire-compatible trellis containers (`+0 B` overhead).
-  - **Full-`H_in` LDLQ into `HSQ4` (`sioq_hsq4_hessian_encode_packed`, `--hessian-full`):** Cuts `H_in`-weighted proxy MSE by **`33.2%` (`66.8%` of RTN MSE)** at **`+0 B`** wire cost while remaining 100% compatible with existing `HSQ4` kernels.
-  - **2-Point Floor-Cancelling Domain KL Sensitivity & `SIQSENS1` Allocator (`tools/sioq_sensitivity.py`):** Computes `max(0, KL_low - KL_high)` with `0.3*max + 0.7*weighted_mean` worst-domain blending, `20×` nonzero-median winsorization, CRC32C-verified `SIQSENS1` output, and Lagrangian quarter-step `MIXED_EXPERT_BANK` allocation.
-  - **KL-Guided `.sioq-scales` Sidecar Calibration (`tools/sioq_heal_scales.py --mode kl`):** Diagonal Fisher-Newton FP16 scale refinement across `HSQ4`, `HI8`/`HI6`/`HI4`, and `TRELLIS_I8` (`TILE128`, `ROW_U4_G128`, `G128_F16`) with strict rollback if KL does not improve.
-- **Per-`K=128` Block-Scaled Trellis Modes (`SIOQ_SCALE_TRELLIS_G128_F16 = 16`, `SIOQ_SCALE_TRELLIS_ROW_U4_G128 = 17`, `--trellis-scale row-u4-g128 | g128-f16`):** Eliminates cross-column variance blowup on hetero-RMS MoE weights (**`+3.98–8.81 dB`** over `TILE128_FP16` in `2.0–3.0 bpw` `CPT-I8`), with `ROW_U4_G128` delivering **`99.9%`** of `G128_F16`'s quality at **`4×` lower scale overhead (`+0.03125 bpw`)** and sharing the exact `K=128` drain with `SIOQ_ACT_I8_BLK128` (`0` extra drains, `39.99 TOPS` `0-ULP` on Apple M5 Max).
-- **7-Domain Full-Vocab KL + Confident-Flips Evaluation Harness (`tools/eval_suite_kl.py`):** Exact FP64 full-vocab Forward KL, Reverse KL, ΔPPL, Top-1 agreement, and Confident Flips (`p >= 0.90`) over single-doc unpacked samples with assistant-only masking across 7 domains (`code`, `json_sql`, `math_science`, `tool_use`, `long_context_16k`, `chat_prose`, `multilingual`) + `wikitext2`, automatic SHA-256 `calib_doc_overlap_count == 0` guard, `Morrowmake/fitq` held-out `v4` 84-doc adapter, and BF16 self-noise floor (`bs=1` vs `bs=16`).
-
-### Retained `v0.9.4` (Hardware-Exact Presets, Kurtosis Gate & Native Formats)
-
-- **Hardware-Exact FP & INT Presets (`sioq_select_packing_name` in C + `select_packing_tiers` in `tools/sioq_pack_model.py`):** Every ABI automatically maps `--optimize speed | quality | both` to its true native hardware matrix format:
-  - **Blackwell (`sm12x`, `sm100`):** `NVFP4` (4b), `FP6_E2M3` (6b), `MXFP8` (8b), `CPT_FP8` (1.5–3b), `PRQ_FP4` (2b speed).
-  - **AMD CDNA 4 (`cdna4`, MI350X/355X `gfx950`):** Native OCP **`MXFP4`** (never proprietary `NVFP4`), `FP6_E2M3`, `MXFP8`, `CPT_FP8`, `PRQ_FP4`.
-  - **Native-FP8, No-FP4 GPUs (`sm90` Hopper, `sm89` Ada, `cdna3` MI300X, `rdna4` `gfx120x`):** **`MXFP8`** (8b, with automatic `E4M3FNUZ` scrub on `cdna3`), **`CPT_FP8`** (1.5–3b), `HSQ4-Unif-G8` / `HSQ4-Gauss-G16` (4b).
-  - **Volta (`sm70`, FP16 `HMMA.884`):** `Q8_g64` (8b), `FP6_E2M3` (6b), `NVFP4` (4b).
-  - **Apple M1–M4 (`msimd`, FP16 SIMD):** `Q8_g64` / `HI8` (8b), `Q6_g64` (6b), `Q4_g64` (4b speed) / `HSQ4` (both/quality).
-  - **Native INT8 Matrix Units (`nax`, `gfx115x`, `sm8x`, `xe2`, `canonical`):** `HI8` (8b), `HI6`/`Q6_g64` (6b), `HSQ4-Unif-G8`/`HSQ4-Gauss-G16` (4b), `CPT_I8` (1.5–3b), `PRQ_I8` (2b speed).
-- **Automatic `CurveTQ` (`ROT_NONE`) vs `CPT` (`ROT_H128`) Kurtosis Gate (`sioq_cpt_auto_rotation`, `--cpt-rotation auto|none|h128`):** Default `--cpt-rotation auto` evaluates each weight matrix's excess kurtosis (`> 8.0`) and `max_row_rms / median_row_rms` (`> 64.0`) at pack time—engaging 2-sided `ROT_H128` automatically on heavy-tailed / ReLU² projections while retaining zero-FWHT `CurveTQ` (`ROT_NONE`) on near-Gaussian projections.
-- **4 New Native Formats & Kernel Paths:**
-  - **`SIOQ_TIER_FP6_E3M2 = 11` (`6.25 bpw`):** OCP MX v1.0 `FP6 E3M2` (`±28.0` wide dynamic range) + L2-optimal per-32 `UE8M0` scales (`25.60 dB` Gaussian / `47.01 dB` on `±24` outlier stress).
-  - **`SIOQ_TIER_AFFINE_Q8_G64 = 15` (`8.50 bpw`):** 8-bit unsigned affine `w = s*q + b` (`1 B/wt` + packed per-64 FP16 `(scale, bias)`, `45.62 dB` SQNR) for `msimd`, `sm70`, and `gfx115x`.
-  - **`SIOQ_ABI_NV_SM89 = 13` (`4 KiB` align):** Dedicated NVIDIA Ada Lovelace (`sm_89`) ABI with native FP8 Tensor Cores, cleanly separated from Ampere (`sm8x = 5`) and Gate A5 9-ABI repack-verified.
-  - **AMD RDNA 3.5 (`gfx1151`) Native `W4A4` `iu4` WMMA & `HSQ4-Unif-G8` Prefill Kernels (`hip/sioq_gfx115x.hip`):** Hardware-verified `0-ULP` (`0/8192` mismatches) on live Radeon 8060S (`aimax1`): **`67.54 TOPS`** (`v_wmma_i32_16x16x16_iu4_w32`, `1.97×` vs `HI4_ROW_U4` `34.29 TOPS` and `2.14×` vs `HI8` `31.51 TOPS`) and **`33.85 TOPS`** zero-LUT `HSQ4-Unif-G8` (`iu8` WMMA).
-
-### Retained `v0.9.3` (`Speed` / `Quality` / `Both` Packing Stack)
-
-- **Unified `--optimize speed | quality | both` Packing & Planning (`tools/sioq_pack_model.py`, `tools/sioq_planner.py`, `sioq_select_packing_name`):** First-class optimization presets across every bit level (`L0`, `8b`, `6b`, `4b`, `3b`, `2.5b`, `2b`, `1.5b`) and silicon ABI:
-  - **4-Bit (`HSQ4`, `SIOQ_TIER_HSQ4 = 18`):**
-    - **Zero-LUT `HSQ4-Unif-G8`** (`SIOQ_SCALE_HSQ4_ROW_U2_G8 = 14`, `w_i8 = (2*q-15)*(2*(4-cg))`, **`81.20 TOPS`** Metal 4.1 NAX prefill — faster than `HI4_ROW_U4` `79.54 TOPS` at `+0.30–0.50 dB` higher SQNR — default for **Speed** & **Both**, verified live on `Flint-1.1-SiOQ-4.5bpw-gfx115x`).
-    - **16B Gaussian LUT `HSQ4-Gauss-G16-U4`** (`SIOQ_SCALE_HSQ4_ROW_U4_G16 = 8`, `+0.87–1.10 dB` over `HI4_ROW_U4` — default for **Quality**, verified live from BF16 on `GLM-5.3-Flash-SiOQ-4.4bpw-nax` at **`205/228 [89.9%]`** and `GLM-5.3-SiOQ-4.2bpw-nax` at **`200/228 [87.7%]`**).
-  - **1.5–3.0-Bit (`CPT-I8` / `CPT-FP8` + `CurveTQ` + `PRQ` + Direct-NAX `POP25`):**
-    - **`SiOQ-CPT` (`SIOQ_CB_CPT_I8 = 1`, `SIOQ_CB_CPT_FP8 = 2`):** 2-mul top-5-bit sum symmetric zero-mean 64B Gaussian LUT (`67.85 TOPS` NAX, `0-ULP`; GPU Viterbi enabled in `metal/sioq_viterbi_enc.metal` & `cuda/sioq_gpu_enc.cu`). Supports both rotation-free **`CurveTQ`** (`SIOQ_TFLAG_CURVETQ_NOROT`, `SIOQ_ROT_NONE` — zero runtime FWHT, powering `DeepSeek-V4.1-Flash-1214-SiOQ-DynaMoE-2.1bpw-{nax,sm12x}` at `209–212/228`) and **2D FWHT-128 `CPT-I8`** (`SIOQ_ROT_H128` — `+4.32 dB` on high-kurtosis ReLU² MoE experts, powering `Ergo-SiOQ-3.4bpw-nax` at `205/228` in `307.6 GiB` [`-134 GiB` vs v0.8] and `Inkling-2-Mini-SiOQ-CPT-I8-nax` at `185/228` [`+4` pts over `5.5bpw`] in `10.38 GiB` [`-38.9%`]).
-    - **Direct-NAX `POP25` Upgrade:** Upgraded `k_sioq_pop25_prefill` to `32×32×128` direct `a_dev` + double-buffered `tg_w[2]` + branchless `uint64_t` window (**`74.43 TOPS`**, `3.19×` faster, `0-ULP`).
-    - **`SiOQ-PRQ` (`SIOQ_TIER_PRQ_I8 = 7`, `SIOQ_TIER_PRQ_FP4 = 8`):** Stateless 16-bit seed -> 8 weights (`77.77 TOPS` prefill, **`2.6×` faster M=1 decode than `CPT-I8`**, static-NPU exportable — **Speed** winner at `1.5–2.0 bpw`).
-    - **Any-Rate `RM(1,3)` Half-Bit Refinement Plane (`SIOQ_HI_KIND_RM13_HALFBIT = 3` in `.sioq-hi`):** `+0.50 bpw` extended-Hamming `[8,4]` residual plane (`+2.1–2.25 dB` per half-bit, `50.55 TOPS` fused into `CPT-I8` NAX, `0-ULP`).
-  - **Lossless `L0` BF16 (`SIOQ_TIER_L0_BF16_TOP3 = 10`, `SIOQ_SCALE_L0_TOP3_EXP = 4`):** Bit-exact `0`-diff BF16 Top-3 exponent packing (`~10.9–12.6 bpw`, `-21%` to `-32%` RAM with zero weight loss — verified live on `Flint-1.1-SiOQ-L0-{sm12x,sm70}` [`48` tensors] and `Flint-1.1-SiOQ-4.5bpw-gfx115x` [`0`-diff across `307.5M` `embed_tokens` elements, `1.309×` lossless compression]).
-  - **Tier 0 Zero-Wire-Change Encoders (`src/encoder/sioq_hessian.c`):** `sioq_qronos_quantize` (cross-Gram past-layer drift correction), `sioq_nvfp4_osfp4_encode` (`OSFP4` smoothing + damped `SoScale` + `Four-Over-Six` on wire-compatible `NVFP4` — **`+1.24 dB` SNR / 25% lower MSE** verified live on pure-BF16 `Qwen4-35B-A3B-SiOQ-7.6bpw-{sm12x,sm70}` and `Flint-DFlash2-SiOQ-5.2bpw-{sm12x,sm70}`), L2-optimal UE8M0 scale selection (`+0.23–0.35 dB` on single-stage BF16 -> `FP6_E2M3`), `sioq_sinq_normalize` (calibration-free Sinkhorn-Knopp), and `sioq_gha_optimize` (greedy block-balancing signed permutation).
-  - **RCO Global Constrained Lagrangian Bit Allocator & `DAMP` Recurrent-State KV (`tools/sioq_planner.py`, `SIOQ_KV_PROFILE_FLAG_DAMP_STATE`):** Exact Lagrange-multiplier bisection with contrast-calibrated MoE sensitivity + decay-aware `Q8/Q6/Q4` recurrent-state quantization for GDN/KDA heads.
-
-### Core Foundation (`v0.9.0 – v0.9.2` Retained Architecture)
-
-- **SiOQ-DynaMoE Adaptive Hot/Cold MoE (`"SIOQHI01"`, `.sioq-hi`, `"SIQSENS1"`):** Universal `65,536 B`-aligned companion shard (`SIOQ_HDR_FLAG_HOT_COMPANION = 1u << 25`) + adaptive runtime hot-expert promotion/eviction (verified live on `DeepSeek-V4.1-Flash-1214-SiOQ-DynaMoE-2.1bpw-{nax,sm12x}`: cold `CPT-I8` + adaptive `MXFP4` hot pool achieving **`212/228 [93.0%]`**, `99.1%` lossless agreement, and `846.4 tok/s` `pp8661` on 2× DGX Spark GB10 TP2, plus concurrent `DERISKED` LoRA serving at `85.43 tok/s` `c=4` on 256 GiB Apple M5 Ultra).
+- **Unified `--optimize speed | quality | both` Codec Suite:** 4-bit `HSQ4` (zero-LUT `HSQ4-Unif-G8` `81.20 TOPS` NAX & 16B Gaussian `HSQ4-Gauss-G16` `+0.87–1.10 dB`), 1.5–3.0-bit `CPT-I8`/`CPT-FP8` (rotation-free `CurveTQ` and `ROT_H128`), direct-NAX `POP25` (`74.43 TOPS`), stateless `PRQ-I8`/`PRQ-FP4` (`77.77 TOPS`, `2.6×` faster decode), any-rate `RM(1,3)` `+0.50 bpw` refinement (`+2.1–2.25 dB`), lossless `L0_BF16_TOP3` (`-21%` to `-32%` RAM, `0`-diff), Tier-0 encoders (`Qronos`, `OSFP4` `4/6 SoScale NVFP4` `+1.24 dB`, L2-opt `UE8M0`, `SINQ`, `GHA`), RCO Lagrangian bit allocation, and `DAMP` recurrent-state KV quantization.
+- **SiOQ-DynaMoE Adaptive Hot/Cold MoE (`"SIOQHI01"`, `.sioq-hi`, `"SIQSENS1"`):** Universal `65,536 B`-aligned companion shard (`SIOQ_HDR_FLAG_HOT_COMPANION = 1u << 25`) + adaptive runtime hot-expert promotion/eviction (verified live on `DeepSeek-V4.1-Flash-1214-SiOQ-DynaMoE-2.1bpw-{nax,sm12x}`: cold `CPT-I8` + adaptive `MXFP4` hot pool achieving **`212/228 [93.0%]`**, `99.1%` lossless agreement, and concurrent `5.28 MiB` `DERISKED` LoRA serving).
 - **Strict Two-Layer Separation + Lossless Single-Pass Repack (`SIOQ_ABI_CANONICAL = 16`, `tools/sioq_repack.py`):** Quantize once into canonical unswizzled distribution packs and losslessly repack in one sequential pass to any runtime GPU ABI with bit-identical `weights_sha256`, `0-ULP` dequant parity, and automatic AMD CDNA 3 `E4M3FN → E4M3FNUZ` scrub.
-- **Unified Zero-Copy `mmap` Container & Integrity (`SPEC.md` §1):** Page-aligned multi-shard container (`16 KiB` Apple Silicon; `4 KiB` CUDA/ROCm/Vulkan/canonical), hardware `CRC32C`, provenance-independent `weights_sha256`, cryptographic `drafter_target_sha256` pairing, embedded `sioq_kv_profile_t`, `.sioq-scales` (`SIOQSC01`) scale-only calibration overlay, compact `nf4_row` Host PLE (`-74.2%` RAM/disk), and `.sioq-kv` (`"SIOQKV01"`) async NVMe prefix cache (`3.42–14.84 ms` cold `4K` reload, `0`-byte exact parity).
-- **Cross-Silicon Verified Kernels (`0-ULP`):** Apple Metal 4.1 NAX (`metal/`), Apple Metal 3.2 SIMD, NVIDIA CUDA `sm_121a` & `sm_70` (`cuda/`), AMD ROCm/HIP `gfx1151` (`hip/`), and Vulkan 1.3 `VK_KHR_cooperative_matrix` (`vulkan/`).
+- **Unified Zero-Copy `mmap` Container, Integrity & Cross-Silicon `0-ULP` Kernels (`SPEC.md` §1):** Page-aligned multi-shard container (`16 KiB` Apple Silicon; `4 KiB` CUDA/ROCm/Vulkan/canonical), hardware `CRC32C`, provenance-independent `weights_sha256`, cryptographic `drafter_target_sha256` pairing, embedded `sioq_kv_profile_t`, `.sioq-scales` (`SIOQSC01`) scale-only calibration overlay, compact `nf4_row` Host PLE (`-74.2%` RAM/disk), and `.sioq-kv` (`"SIOQKV01"`) async NVMe prefix cache (`3.42–14.84 ms` cold `4K` reload, `0`-byte exact parity), verified across Metal 4.1 NAX, Metal 3.2 SIMD, CUDA `sm_121a`/`sm_70`, ROCm/HIP `gfx1151`, and Vulkan 1.3 `VK_KHR_cooperative_matrix`.
 
 ---
 
@@ -102,7 +79,7 @@ One shared 256-byte container format produces lean, page-aligned weight packs fo
 
 ### 2. Silicon-Specific Optimal Codecs (v0.9.3 Proof Across 3 Platforms)
 - **NVIDIA Blackwell `sm_121a` (`Qwen4-35B-A3B` 6-way shootout on DGX Spark GB10):** `SiOQ v0.9.3 Speed` (`31.8 GiB`) ranked **#1 overall (`202/228 [88.6%]`)** and **fastest `c=1`/`c=4` (`123.5 tok/s` code / `215.5` wall `c=4`, `3/3` & `4/4` 0-byte parity)**, beating `FITQ-5.00` (`188/228`), `TFQ-4.60` (`188/228`), `EXL3-5.13` (`187/228`), and `NVFP4 vLLM` (`186/228`). Pure-BF16 `4/6 SoScale` NVFP4 + L2-opt `FP6_E2M3` (`Qwen4-7.6bpw-sm12x`, `31.8 GiB`) delivers `+1.24 dB` SNR over legacy ModelOpt and **`194/228 (85.1%)`** at `121.9 / 86.0 / 134.1 tok/s` MTP (`3,704 tok/s` `pp2K`).
-- **AMD Strix Halo `gfx1151` (`Qwen4-35B-A3B` 5-way shootout on `aimax1`):** `SiOQ v0.9.3 Speed` (`30.70 GiB`) delivers **`83.8 / 70.1 / 81.8 tok/s`** MTP (`+35–45%` faster than `GGUF UD-Q5_K_XL` Vulkan), **`132.6 tok/s` `c=4`** (`1.72×` faster than `GGUF`, `9.9×` faster than `NVFP4` HIP), **`1,817 tok/s` `pp2K`** (`1.78×` faster than `GGUF`), and **`18.3 GiB` less RAM** while serving `4 × 131K` streams (`190/228 [83.3%]`).
+- **AMD Strix Halo `gfx1151` (`Qwen4-35B-A3B` 5-way shootout):** `SiOQ v0.9.3 Speed` (`30.70 GiB`) delivers **`83.8 / 70.1 / 81.8 tok/s`** MTP (`+35–45%` faster than `GGUF UD-Q5_K_XL` Vulkan), **`132.6 tok/s` `c=4`** (`1.72×` faster than `GGUF`, `9.9×` faster than `NVFP4` HIP), **`1,817 tok/s` `pp2K`** (`1.78×` faster than `GGUF`), and **`18.3 GiB` less RAM** while serving `4 × 131K` streams (`190/228 [83.3%]`).
 - **Apple Silicon M5 Pro / Ultra (`nax`):**
   - `DeepSeek-V4.1-Flash-1214-SiOQ-DynaMoE-2.1bpw-nax` (`CPT-I8` CurveTQ + adaptive `MXFP4` hot pool) fits the 600B-class model in `256 GiB` at **`209/228 (91.7%)`** (`91.98 tok/s` coding + `85.43 tok/s` mixed `c=4` with concurrent `5.28 MiB` `DERISKED` LoRA).
   - `Ergo-SiOQ-3.4bpw-nax` (`CPT-I8 + ROT_H128`) shrinks **`-134.1 GiB` (`441.7 → 307.6 GiB`)** vs v0.8 with **zero quality loss (`205/228 [89.9%]`, `100%` 0-byte `spec==plain` & `c=4` parity)**.
@@ -128,48 +105,47 @@ One shared 256-byte container format produces lean, page-aligned weight packs fo
 
 ## Pre-Converted Models & Serving Quick Start
 
-All pure-`SIOQ0001 v0.9.3` packs (`0` `.safetensors` files) are served directly by [`gilby/TensorFold` (`sioq` branch)](https://github.com/gilby/TensorFold/tree/sioq) (and `mlx_tf` for `Ergo`). Full per-model receipts live in [BENCHMARKS.md](BENCHMARKS.md).
+Pre-converted `SIOQ0001` model packs are published under the **[OpenSiOQ Hugging Face organization](https://huggingface.co/OpenSiOQ)** (with legacy/staging packs linked where not yet migrated) and are served directly by [`gilby/TensorFold` (`sioq` branch)](https://github.com/gilby/TensorFold/tree/sioq) (and `mlx_tf` for `Ergo`). Full per-model receipts live in [BENCHMARKS.md](BENCHMARKS.md).
 
-| Model Pack (SiOQ v0.9.3) | Target Hardware | v0.9.3 Quantization Recipe (Container Internal) | On-Disk Size | Quality (`/228`) | Hugging Face / Status |
+| Model Pack | Target Hardware | Quantization Recipe (Container Internal) | On-Disk Size | Quality (`/228`) | Hugging Face / Status |
 |---|---|---|---:|---:|---|
 | **`DeepSeek-V4.1-Flash-1214-SiOQ-L0-nax`** | Apple M5 Ultra (512 GiB, `nax`) | Lossless `L0` release `MXFP4` + `FP8` (`0` bits lost) | `287.1 GiB` | **`212 (93.0%)`** | [unigilby/DeepSeek-V4.1-Flash-1214-SiOQ-L0-nax](https://huggingface.co/unigilby/DeepSeek-V4.1-Flash-1214-SiOQ-L0-nax) |
 | **`DeepSeek-V4.1-Flash-1214-SiOQ-L0-msimd`** | Apple M3 Ultra (512 GiB, `msimd`) | Lossless `L0` release `MXFP4` + `FP8` (Metal 3.2 SIMD) | `287.1 GiB` | `212 (93.0%)` | [unigilby/DeepSeek-V4.1-Flash-1214-SiOQ-L0-msimd](https://huggingface.co/unigilby/DeepSeek-V4.1-Flash-1214-SiOQ-L0-msimd) |
-| **`DeepSeek-V4.1-Flash-1214-SiOQ-2.9bpw-nax`** | Apple M5 Ultra (256 GiB, `nax`) | Mixed `CPT-I8` CurveTQ + `MXFP4` (`2.9 bpw`) | `~185 GiB` | **`209 (91.7%)`** | [unigilby/DeepSeek-V4.1-Flash-1214-SiOQ-2.9bpw-nax](https://huggingface.co/unigilby/DeepSeek-V4.1-Flash-1214-SiOQ-2.9bpw-nax) |
-| **`DeepSeek-V4.1-Flash-1214-SiOQ-DynaMoE-2.1bpw-nax`** | Apple M5 Ultra (256 GiB, `nax`) | Cold `CPT-I8` CurveTQ (`ROT_NONE`, 12b) + adaptive `MXFP4` hot pool | `148.2 GiB` | **`209 (91.7%)`** | [unigilby/DeepSeek-V4.1-Flash-1214-SiOQ-DynaMoE-2.1bpw-nax](https://huggingface.co/unigilby/DeepSeek-V4.1-Flash-1214-SiOQ-DynaMoE-2.1bpw-nax) |
+| **`DeepSeek-V4.1-Flash-1214-SiOQ-2.8bpw-nax`** | Apple M5 Ultra (256/512 GiB, `nax`) | `v0.9.6` MCKP `CPT-I8 + ROW_U4_G128 + ROT_H128` (`down>gate>up`, `SHARED_MOE_SEED`) | `194.82 GiB` | **`211 (92.5%)`** | [OpenSiOQ/DeepSeek-V4.1-Flash-1214 (`2.8bpw-nax`)](https://huggingface.co/OpenSiOQ/DeepSeek-V4.1-Flash-1214/tree/main/2.8bpw-nax) |
+| **`DeepSeek-V4.1-Flash-1214-SiOQ-2.9bpw-nax`** | Apple M5 Ultra (256 GiB, `nax`) | Mixed `CPT-I8` CurveTQ + `MXFP4` (`2.9 bpw`) | `~195 GiB` | **`210 (92.1%)`** | [OpenSiOQ/DeepSeek-V4.1-Flash-1214 (`2.9bpw-nax`)](https://huggingface.co/OpenSiOQ/DeepSeek-V4.1-Flash-1214/tree/main/2.9bpw-nax) |
+| **`DeepSeek-V4.1-Flash-1214-SiOQ-DynaMoE-2.1bpw-nax`** | Apple M5 Ultra (256 GiB, `nax`) | Cold `CPT-I8` CurveTQ (`ROT_NONE`, 12b) + adaptive `MXFP4` hot pool | `148.2 GiB` | **`211 (92.5%)`** | [OpenSiOQ/DeepSeek-V4.1-Flash-1214 (`DynaMoE-2.1bpw-nax`)](https://huggingface.co/OpenSiOQ/DeepSeek-V4.1-Flash-1214/tree/main/DynaMoE-2.1bpw-nax) |
+| **`DeepSeek-V4.1-Flash-1214-SiOQ-DynaMoE-2.1bpw-sm12x`** | 2× DGX Spark GB10 TP2 (`sm12x`) | Cold `CPT-I8` CurveTQ + adaptive `MXFP4` hot pool (`sm_121a`) | `148.2 GiB` | **`212 (93.0%)`** | [OpenSiOQ/DeepSeek-V4.1-Flash-1214 (`DynaMoE-2.1bpw-sm12x`)](https://huggingface.co/OpenSiOQ/DeepSeek-V4.1-Flash-1214/tree/main/DynaMoE-2.1bpw-sm12x) |
 | **`DeepSeek-V4.1-Flash-1214-SiOQ-2.9bpw-sm12x`** | 2× DGX Spark GB10 TP2 (`sm12x`) | Mixed `CPT-I8` + `MXFP4` (`sm_121a`, RoCE TP2) | `~185 GiB` | **`212 (93.0%)`** | [unigilby/DeepSeek-V4.1-Flash-1214-SiOQ-2.9bpw-sm12x](https://huggingface.co/unigilby/DeepSeek-V4.1-Flash-1214-SiOQ-2.9bpw-sm12x) |
-| **`DeepSeek-V4.1-Flash-1214-SiOQ-DynaMoE-2.1bpw-sm12x`** | 2× DGX Spark GB10 TP2 (`sm12x`) | Cold `CPT-I8` CurveTQ + adaptive `MXFP4` hot pool (`sm_121a`) | `148.2 GiB` | **`212 (93.0%)`** | [unigilby/DeepSeek-V4.1-Flash-1214-SiOQ-DynaMoE-2.1bpw-sm12x](https://huggingface.co/unigilby/DeepSeek-V4.1-Flash-1214-SiOQ-DynaMoE-2.1bpw-sm12x) |
-| **`DeepSeek-V4.1-Flash-1214-DERISKED-lora`** | Apple Silicon (`L0`, `2.9bpw`, `DynaMoE`) | Rank-8 SVD LoRA (`26× attn.wo_b`, `5.28 MiB` GPU, 0-B base diff) | `10.57 MiB` | *5/5 sep* | [unigilby/DeepSeek-V4.1-Flash-1214-DERISKED-lora](https://huggingface.co/unigilby/DeepSeek-V4.1-Flash-1214-DERISKED-lora) |
-| **`GLM-5.3-SiOQ-4.2bpw-nax`** | Apple M5 Ultra (512 GiB, `nax`) | `623× HSQ4-Gauss-G16` + `24× HI8_ROW+ROT_HWIDE` + `INT8`/`BF16` | `374.73 GiB` | **`200 (87.7%)`** | [unigilby/GLM-5.3-SiOQ-4.2bpw-nax](https://huggingface.co/unigilby/GLM-5.3-SiOQ-4.2bpw-nax) *(v0.9.3 staged)* |
-| **`GLM-5.3-Flash-SiOQ-4.4bpw-nax`** | Apple M5 Ultra (256 GiB, `nax`) | BF16-streamed `HSQ4-Gauss-G16` MoE + `HI8_ROW+ROT_HWIDE` dense | `164.07 GiB` | **`205 (89.9%)`** | [unigilby/GLM-5.3-Flash-SiOQ-4.4bpw-nax](https://huggingface.co/unigilby/GLM-5.3-Flash-SiOQ-4.4bpw-nax) *(v0.9.3 staged)* |
-| **`Ergo-SiOQ-3.4bpw-nax`** | Apple M5 Ultra (512 GiB, `nax`) | Pure `SIOQ0001`: `126× CPT-I8 + ROT_H128` MoE + `non_moe.sioq` (`-134 GiB`) | `307.63 GiB` | **`205 (89.9%)`** | [unigilby/Ergo-SiOQ-3.4bpw-nax](https://huggingface.co/unigilby/Ergo-SiOQ-3.4bpw-nax) *(v0.9.3 staged)* |
-| **`Inkling-2-Mini-SiOQ-CPT-I8-nax`** | Apple M5 Pro/Ultra (`nax`) | `CPT-I8` MoE (`8.01 GiB`) + `Q6_g64` NAX trunk (`-38.9%` vs `5.5bpw`) | `10.38 GiB` | **`185 (81.1%)`** | Staged v0.9.3 *(+4 pts vs `5.5bpw`)* |
-| **`Inkling-2-Mini-SiOQ-5.5bpw-nax`** | Apple M5 Pro (64 GiB, `nax`) | `Q6_g64` NAX trunk + lossless `NVFP4`/`MXFP8` MoE/Vision | `16.97 GiB` | `181 (79.4%)` | [unigilby/Inkling-2-Mini-SiOQ-5.5bpw-nax](https://huggingface.co/unigilby/Inkling-2-Mini-SiOQ-5.5bpw-nax) |
-| **`Qwen4-35B-A3B-SiOQ-7.6bpw-sm12x`** | NVIDIA DGX Spark GB10 (`sm12x`) | Pure-BF16 `4/6 SoScale NVFP4` MoE/PLE/MTP + L2-opt `FP6_E2M3` dense | `31.77 GiB` | **`194 (85.1%)`** | [unigilby/Qwen4-35B-A3B-SiOQ-7.6bpw-sm12x](https://huggingface.co/unigilby/Qwen4-35B-A3B-SiOQ-7.6bpw-sm12x) *(v0.9.3 staged)* |
-| **`Qwen4-35B-A3B-SiOQ-9.1bpw-sm12x`** | NVIDIA DGX Spark GB10 (`sm12x`) | Pure-BF16 L2-opt `FP6_E2M3` MoE + `MXFP8` dense + lossless `BF16 lm_head` | `39.21 GiB` | **`193 (84.6%)`** | [unigilby/Qwen4-35B-A3B-SiOQ-9.1bpw-sm12x](https://huggingface.co/unigilby/Qwen4-35B-A3B-SiOQ-9.1bpw-sm12x) *(v0.9.3 staged)* |
-| **`Qwen4-35B-A3B-SiOQ-7.3bpw-gfx115x`** | AMD Strix Halo `gfx1151` (128 GiB) | `Q4_g64` MoE/PLE + `Q6_g64` GDN + `Q8_g64` dense/`lm_head`/MTP | `30.70 GiB` | **`190 (83.3%)`** | [unigilby/Qwen4-35B-A3B-SiOQ-7.3bpw-gfx115x](https://huggingface.co/unigilby/Qwen4-35B-A3B-SiOQ-7.3bpw-gfx115x) *(v0.9.3 staged)* |
-| **`Flint-1.1-SiOQ-L0-sm12x`** + **`DFlash2-5.2bpw`** | NVIDIA DGX Spark GB10 (`sm12x`) | Lossless `48× L0_BF16_TOP3` + `NVFP4`/`BF16` + paired `4/6 SoScale` DFlash2 | `21.14 + 0.24 GiB` | **`146 (94.2%†)`** | [unigilby/Flint-1.1-SiOQ-L0-sm12x](https://huggingface.co/unigilby/Flint-1.1-SiOQ-L0-sm12x) *(v0.9.3 staged)* |
-| **`Flint-1.1-SiOQ-4.5bpw-gfx115x`** | AMD Strix Halo `gfx1151` (128 GiB) | `141× HSQ4-Unif-G8` MoE + `197× HI8` dense + `L0_BF16_TOP3` `embed` | `20.78 GiB` | **`142 (62.3%†)`** | [unigilby/Flint-1.1-SiOQ-4.5bpw-gfx115x](https://huggingface.co/unigilby/Flint-1.1-SiOQ-4.5bpw-gfx115x) *(v0.9.3 staged)* |
-| **Volta `sm70` Suite (6 packs)** | NVIDIA Tesla V100-32GB (`sm70`) | `Flint-1.1 L0` (`48× L0_BF16_TOP3`), `Qwen4-7.6bpw` (`4/6 SoScale NVFP4` + `FP6_E2M3`), `Inkling-2-Mini L0` + 3 paired `DFlash2` | `0.24–31.71 GiB` | *see §5.4* | Staged v0.9.3 (`layout_abi=6`) |
+| **`DeepSeek-V4.1-Flash-1214-DERISKED-lora`** | Apple Silicon & GB10 (`L0`, `2.9bpw`, `DynaMoE`) | Rank-8 SVD LoRA (`26× attn.wo_b`, `5.28 MiB` GPU, 0-B base diff) | `10.57 MiB` | *5/5 sep* | [OpenSiOQ/DeepSeek-V4.1-Flash-1214 (`DERISKED-lora`)](https://huggingface.co/OpenSiOQ/DeepSeek-V4.1-Flash-1214/tree/main/DERISKED-lora) |
+| **`Qwen4-35B-A3B-SiOQ-3.3bpw-nax`** + **MTP** | Apple M5 Pro/Max/Ultra (`nax`) | `v0.9.6` MCKP `CPT-I8` (`down>gate>up`, `SHARED_MOE_SEED`) + bound W4 MTP | `12.55 GiB` MoE | **`188 (82.5%)`** | [OpenSiOQ/Qwen4-35B-A3B (`3.3bpw-nax`)](https://huggingface.co/OpenSiOQ/Qwen4-35B-A3B/tree/main/3.3bpw-nax) |
+| **`Qwen4-35B-A3B-SiOQ-4.6bpw-nax`** | Apple M5 Pro/Max/Ultra (`nax`) | `HSQ4-Unif-G8` MoE + `HI8` dense (`Metal 4.1 NAX`) | `16.0 GiB` MoE | **`191 (83.8%)`** | [OpenSiOQ/Qwen4-35B-A3B (`4.6bpw-nax`)](https://huggingface.co/OpenSiOQ/Qwen4-35B-A3B/tree/main/4.6bpw-nax) |
+| **`Qwen4-35B-A3B-SiOQ-7.6bpw-sm12x`** | NVIDIA DGX Spark GB10 (`sm12x`) | Pure-BF16 `4/6 SoScale NVFP4` MoE/PLE/MTP + L2-opt `FP6_E2M3` dense | `31.77 GiB` | **`194 (85.1%)`** | [OpenSiOQ/Qwen4-35B-A3B (`7.6bpw-NVFP4`)](https://huggingface.co/OpenSiOQ/Qwen4-35B-A3B/tree/main/7.6bpw-NVFP4) |
+| **`Qwen4-35B-A3B-SiOQ-9.1bpw-sm12x`** | NVIDIA DGX Spark GB10 (`sm12x`) | Pure-BF16 L2-opt `FP6_E2M3` MoE + `MXFP8` dense + lossless `BF16 lm_head` | `39.21 GiB` | **`193 (84.6%)`** | [OpenSiOQ/Qwen4-35B-A3B (`9.1bpw-FP6`)](https://huggingface.co/OpenSiOQ/Qwen4-35B-A3B/tree/main/9.1bpw-FP6) |
+| **`Qwen4-35B-A3B-SiOQ-7.3bpw-gfx115x`** / **`9.0bpw`** | AMD Strix Halo `gfx1151` (128 GiB) | `Q4_g64`/`Q6_g64` MoE/PLE + `Q6_g64` GDN + `Q8_g64` dense/`lm_head`/MTP + `DFlash2-L0` | `30.70 GiB` | **`190 (83.3%)`** | [OpenSiOQ/Qwen4-35B-A3B (`7.3bpw-gfx115x`)](https://huggingface.co/OpenSiOQ/Qwen4-35B-A3B/tree/main/7.3bpw-gfx115x) · [`9.0bpw-gfx115x`](https://huggingface.co/OpenSiOQ/Qwen4-35B-A3B/tree/main/9.0bpw-gfx115x) |
+| **`Flint-1.1-SiOQ-L0-sm12x`** + **`DFlash2-5.2bpw`** | NVIDIA DGX Spark GB10 (`sm12x`) | Lossless `48× L0_BF16_TOP3` + `NVFP4`/`BF16` + paired `4/6 SoScale` DFlash2 | `21.14 + 0.24 GiB` | **`146 (94.2%†)`** | [OpenSiOQ/Flint-1.1 (`L0` + `DFlash2-5.2bpw`)](https://huggingface.co/OpenSiOQ/Flint-1.1) |
+| **`Flint-1.1-SiOQ-4.5bpw-gfx115x`** | AMD Strix Halo `gfx1151` (128 GiB) | `141× HSQ4-Unif-G8` MoE + `197× HI8` dense + `L0_BF16_TOP3` `embed` | `20.78 GiB` | **`142 (62.3%†)`** | [unigilby/Flint-1.1-SiOQ-4.5bpw-gfx115x](https://huggingface.co/unigilby/Flint-1.1-SiOQ-4.5bpw-gfx115x) |
+| **`Inkling-2-Mini-SiOQ-L0`** + **`DFlash2-L0`** | NVIDIA GB10 / Volta / Apple Silicon | Lossless `L0` + paired `DFlash2-L0` drafter | `16.97 GiB` | **`185 (81.1%)`** | [OpenSiOQ/Inkling-2-Mini (`L0` + `DFlash2-L0`)](https://huggingface.co/OpenSiOQ/Inkling-2-Mini) |
 
 *† Always-on `<think>` model; `Flint-1.1-SiOQ-L0-sm12x` achieved `146/155 (94.2%)` on all items completing inside the 512-token suite cap.*
 
 ```bash
-# 1. Download a SiOQ v0.9.3 pack from Hugging Face (e.g., DeepSeek-V4.1-Flash-1214 DynaMoE for 256 GiB Apple Silicon)
-hf download unigilby/DeepSeek-V4.1-Flash-1214-SiOQ-DynaMoE-2.1bpw-nax \
-    --local-dir ./DeepSeek-V4.1-Flash-1214-SiOQ-DynaMoE-2.1bpw-nax
+# 1. Download a SiOQ v0.9.6 pack from OpenSiOQ on Hugging Face (e.g., DeepSeek-V4.1-Flash-1214 DynaMoE for 256 GiB Apple Silicon)
+hf download OpenSiOQ/DeepSeek-V4.1-Flash-1214 \
+    --include "DynaMoE-2.1bpw-nax/*" --include "config.json" --include "tokenizer*" --include "encoding/*" \
+    --local-dir ./DeepSeek-V4.1-Flash-1214
 hf download unigilby/DeepSeek-V4.1-Flash-1214-engram \
     --local-dir ./DeepSeek-V4.1-Flash-1214-engram
 
-# 2. Clone and build the gilby/TensorFold fork (sioq branch -> v0.9.3)
+# 2. Clone and build the gilby/TensorFold fork (sioq branch -> v0.9.6)
 git clone -b sioq https://github.com/gilby/TensorFold.git TensorFold-sioq
 cd TensorFold-sioq && zig build dsv41-metal-serve -Doptimize=ReleaseFast
 
-# 3. Serve (optionally add TF_DSV41_LORA_DIR + TF_DSV41_LORA_ALIAS for concurrent DERISKED LoRA serving)
+# 3. Serve (TF_DSV41_PREFILL_MODE=bf16 default on M5+, int8 opt-in; optional DERISKED LoRA)
 TF_EXPERIMENTAL=deepseek \
 TF_DSV41_ENGRAM_DIR=../DeepSeek-V4.1-Flash-1214-engram \
 TF_DSV41_ASSETS=../DeepSeek-V4.1-Flash-1214-engram \
     ./zig-out/bin/tensorfold-dsv41 serve \
-    ../DeepSeek-V4.1-Flash-1214-SiOQ-DynaMoE-2.1bpw-nax \
+    ../DeepSeek-V4.1-Flash-1214/DynaMoE-2.1bpw-nax \
     --host 127.0.0.1 --port 8080 --context 65536 --parallel 4
 ```
 
@@ -193,7 +169,7 @@ python3 tools/sioq_planner.py --all
 # Evaluate HSQ4 / HI8 / HI6 / HI4 vs Q6_g64 / Q4_g64 / NVFP4 offline codec quality gate
 python3 tools/sioq_hi_eval.py --self-test
 
-# Pack a canonical v0.9.4 container (--optimize speed | quality | both; --cpt-rotation auto|none|h128; supports --work-dir/--resume & --gpu)
+# Pack a canonical v0.9.6 container (--optimize speed | quality | both; --cpt-rotation auto|none|h128; supports --work-dir/--resume & --gpu)
 python3 tools/sioq_pack_model.py \
     --input /path/to/model_dir \
     --output /path/to/model_canonical_sioq \
@@ -206,11 +182,17 @@ python3 tools/sioq_pack_dist.py \
     --work-dir /tmp/sioq_dist_work --local-workers 4 \
     --abi canonical --optimize quality --expert-tier CPT_I8_250 --gpu
 
-# Generate & fail-closed validate a .sioq-scales (SIOQSC01) Hessian-weighted FP16 scale-only calibration sidecar
+# Generate & fail-closed validate a .sioq-scales (SIOQSC01) Hessian- or Logit-KL-calibrated scale-only sidecar
 python3 tools/sioq_heal_scales.py \
     --base /path/to/model_canonical_sioq \
     --ref /path/to/model_dir \
     --out /path/to/model_canonical_sioq/model.sioq-scales
+
+# W1-W4 Curvature Calibration: output-space MC Fisher -> per-projection MCKP -> logit-KL scales -> on-policy drafter
+python3 tools/collect_output_fisher.py --self-test
+python3 tools/sioq_sensitivity.py --self-test
+python3 tools/sioq_calibrate_logit_kl.py --self-test
+python3 tools/sioq_distill_drafter.py --self-test
 
 # Losslessly repack canonical container to any silicon ABI (0-ULP, identical weights_sha256)
 python3 tools/sioq_repack.py /path/to/model_canonical_sioq /path/to/model_nax_sioq --abi nax
@@ -225,14 +207,21 @@ python3 tools/sioq_export.py /path/to/model_canonical_sioq /path/to/export_tpu -
 
 SiOQ is an independent, clean-room binary container specification and kernel/tooling stack that builds upon open research, industry numeric standards, and foundational systems algorithms:
 
-### Serving Engine
-- **[TensorFold](https://github.com/ashhart/TensorFold)** (`ashhart/TensorFold`): Upstream Zig/Metal/CUDA/ROCm inference engine forked at [`gilby/TensorFold` (`sioq` branch)](https://github.com/gilby/TensorFold/tree/sioq) for native SiOQ v0.9.3 serving and cross-silicon verification.
+### Serving Engine & Ecosystem Benchmarks
+- **[TensorFold](https://github.com/ashhart/TensorFold)** (`ashhart/TensorFold`): Upstream Zig/Metal/CUDA/ROCm inference engine forked at [`gilby/TensorFold` (`sioq` branch)](https://github.com/gilby/TensorFold/tree/sioq) for native SiOQ v0.9.6 serving, parallel shadow-slot draft trees (`#8021`, `@micachi`), and cross-silicon verification.
+- **ExLlamaV3 / EXL3** (`turboderp/exllamav3`): Inspiration for high-throughput trellis MoE kernel scheduling, Metal/CUDA grouped-MoE patterns, and low-bit inference engineering.
+- **Ciru / `mlx-serve` & MiaAI**: Public Apple Silicon (`DeepSeek-V4.1-Flash-1214` prefill/decode) and 2× DGX Spark GB10 TP=2 benchmarking references that informed SiOQ's dual-mode Metal prefill (`bf16`/`int8`) and multi-slot CUDA serving targets.
 
-### Quantization, Rotation & Trellis Research
+### Quantization, Curvature, Rotation & Trellis Research
 - **QTIP & QuIP#** (Tseng et al., *QTIP: Quantization with Trellises and Incoherence Processing*; *QuIP#: Even Better LLM Quantization with Hadamard Incoherence and Lattice Codebooks*): Theoretical foundation for 2-sided randomized Fast Walsh-Hadamard incoherence processing (`ROT_H128` / `ROT_HWIDE`), circular trellis coding, and Viterbi quantization.
+- **CVQ 2.3**: Inspiration for 2-pass two-sided `H_in`/`H_out` trellis LDLQ error feedback, amortized post-sum MoE inverse-FWHT (`SIOQ_TFLAG_SHARED_MOE_SEED`), and byte-aligned multi-rate trellis kernel templates.
 - **Popcount-Binomial Direct-INT8 Trellis** (`@mmastrac` / `q7x`): Inspiration for SiOQ's zero-LUT `1 IMAD + 1 popcount` binomial direct-`INT8` trellis design (`SIOQ_CB_POP25`, `[-12..+12]`).
 - **GPTQ / OBQ & Qronos** (Frantar et al.; Zhang et al.): Block Cholesky / `LDL^T` Hessian error feedback and cross-Gram past-layer drift correction (`src/encoder/sioq_hessian.c`).
+- **Output-Space Empirical Fisher, Ledoit-Wolf Shrinkage & Logit-KL Calibration** (Ledoit & Wolf, *A Well-Conditioned Estimator for Large-Dimensional Covariance Matrices*; OmniQuant / EfficientQAT straight-through scale tuning): Foundation for SiOQ's 2-draw Monte Carlo output Fisher (`tools/collect_output_fisher.py`), global per-projection MCKP bit allocation (`tools/sioq_sensitivity.py`), and `+0 B` end-to-end logit-KL row-scale/RMSNorm calibration (`tools/sioq_calibrate_logit_kl.py`).
+- **SINQ & Four-Over-Six / OSFP4** (Sinkhorn-Knopp dual-axis scaling; Cook et al. *Four-Over-Six* adaptive NVFP4 block scaling): Calibration-free scaling normalization (`sioq_sinq_normalize`) and damped `SoScale` `NVFP4` encoding (`sioq_nvfp4_osfp4_encode`).
+- **Reed-Muller Codes `RM(1,3)`** (Muller 1954; Reed 1954): Extended `[8,4]` Hamming half-bit refinement plane (`SIOQ_HI_KIND_RM13_HALFBIT`, dual-`QMMA.SF` `MXFP4 + RM(1,3)`).
 - **QuaRot & SpinQuant** (Ashkboos et al.; Liu et al.): End-to-end Hadamard activation/weight rotation and online post-RoPE FWHT KV-cache rotation (`SIOQ_ACT_I8_ROT`, `SIOQ_KV_FMT_FWHT128_FP4`).
+- **EAGLE, DFlash & DeepSeek MTP** (Li et al.; DeepSeek-AI): Inspiration for on-policy target-matched speculative drafter distillation and cryptographic target-hash binding (`tools/sioq_distill_drafter.py`, `sioq_drafter_matches_target()`).
 - **QLoRA `NF4`** (Dettmers et al.): 16-level NormalFloat4 quantile LUT (`SIOQ_NF4_LUT[16]`) used in `SIOQ_PLE_ENC_NF4_ROW` compact Host PLE tables.
 - **MLX** (`ml-explore/mlx`): Affine group-64 `w = s * q + b` quantization convention reflected in `SIOQ_TIER_AFFINE_Q4_G64`, `SIOQ_TIER_AFFINE_Q6_G64`, and `SIOQ_TIER_AFFINE_Q8_G64`.
 
