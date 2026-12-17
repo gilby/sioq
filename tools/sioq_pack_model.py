@@ -1105,6 +1105,10 @@ class _SioqHessianCfg(ctypes.Structure):
         ("scale_mode", ctypes.c_int),
         ("no_rotation", ctypes.c_bool),
         ("diag_h_out", ctypes.POINTER(ctypes.c_double)),
+        ("use_rot_blocks", ctypes.c_bool),
+        ("rot_in_log2", ctypes.c_uint8),
+        ("rot_out_log2", ctypes.c_uint8),
+        ("row_contig_ring", ctypes.c_bool),
     ]
 
 

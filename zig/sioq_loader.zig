@@ -27,7 +27,7 @@ pub const VERSION_MAJOR_V6: u16 = 6;
 pub const VERSION_MAJOR_V7: u16 = 7;
 pub const VERSION_MAJOR_V8: u16 = 8;
 pub const VERSION_MAJOR_V9: u16 = 9;
-pub const VERSION_MINOR: u16 = 6;
+pub const VERSION_MINOR: u16 = 7;
 
 pub const MAX_NAME_LEN: usize = 128;
 pub const MAX_SHARDS: usize = 64;
@@ -68,6 +68,7 @@ pub const TensorFlags = struct {
     pub const SHARED_MOE_SEED: u8 = 1 << 2;
     pub const CURVETQ_NOROT: u8 = 1 << 3;
     pub const SINQ_NORM: u8 = 1 << 4;
+    pub const ROW_CONTIG_RING: u8 = 1 << 5;
 };
 
 pub const AbiFlags = struct {
@@ -97,7 +98,7 @@ pub const Tier = enum(u32) {
     fp4_head = 16,
     hi8 = 17,
     hsq4 = 18,
-    // 19 unassigned
+    slab_trellis_i8 = 19,
     fp6_e2m3 = 20,
     affine_q4_g64 = 21,
     affine_q6_g64 = 22,
@@ -142,12 +143,14 @@ pub const AuxSubtype = enum(u8) {
     draft_vocab_map = 1,
     ple_table = 2,
     expert_sensitivity = 3,
+    kv_channel_mean = 4,
 };
 
 pub const PleEncoding = enum(u8) {
     bf16 = 0,
     fp16 = 1,
     nf4_row = 2,
+    i8_row = 3,
 };
 
 pub const PLE_MAGIC: u64 = 0x31454C50514F4953; // "SIOQPLE1" LE
@@ -190,6 +193,7 @@ pub fn pleRowBytes(enc: PleEncoding, row_dim: u32) u32 {
     return switch (enc) {
         .bf16, .fp16 => if (row_dim > std.math.maxInt(u32) / 2) 0 else row_dim * 2,
         .nf4_row => if ((row_dim & 1) != 0) 0 else 2 + (row_dim >> 1),
+        .i8_row => if (row_dim > std.math.maxInt(u32) - 2) 0 else 2 + row_dim,
     };
 }
 
@@ -259,11 +263,51 @@ pub fn pleNf4DecodeRow(enc_row: []const u8, out_f32: []f32) LoaderError!void {
     }
 }
 
+pub fn pleI8EncodeRow(row_f32: []const f32, out_row: []u8) LoaderError!void {
+    if (row_f32.len == 0 or row_f32.len > std.math.maxInt(u32) - 2) return error.InvalidArg;
+    const need: usize = 2 + row_f32.len;
+    if (out_row.len < need) return error.InvalidArg;
+    var amax: f32 = 0.0;
+    for (row_f32) |x| {
+        if (!std.math.isFinite(x)) return error.InvalidArg;
+        const a = @abs(x);
+        if (a > amax) amax = a;
+    }
+    const scale_bf16: u16 = if (amax > 0.0) f32ToBf16Rne(amax) else 0;
+    if ((scale_bf16 & 0x7F80) == 0x7F80) return error.Overflow;
+    out_row[0] = @intCast(scale_bf16 & 0xFF);
+    out_row[1] = @intCast((scale_bf16 >> 8) & 0xFF);
+    const scale = bf16ToF32(scale_bf16);
+    const inv_step: f32 = if (scale > 0.0) 127.0 / scale else 0.0;
+    for (row_f32, 0..) |x, i| {
+        if (inv_step > 0.0) {
+            const qf = @round(x * inv_step);
+            const qi: i32 = std.math.clamp(@as(i32, @intFromFloat(qf)), -127, 127);
+            out_row[2 + i] = @bitCast(@as(i8, @intCast(qi)));
+        } else {
+            out_row[2 + i] = 0;
+        }
+    }
+}
+
+pub fn pleI8DecodeRow(enc_row: []const u8, out_f32: []f32) LoaderError!void {
+    if (out_f32.len == 0 or out_f32.len > std.math.maxInt(u32) - 2) return error.InvalidArg;
+    const need: usize = 2 + out_f32.len;
+    if (enc_row.len < need) return error.InvalidArg;
+    const scale_bf16: u16 = @as(u16, enc_row[0]) | (@as(u16, enc_row[1]) << 8);
+    if ((scale_bf16 & 0x7F80) == 0x7F80) return error.InvalidArg;
+    const step = bf16ToF32(scale_bf16) / 127.0;
+    for (out_f32, 0..) |*dst, i| {
+        const q: i8 = @bitCast(enc_row[2 + i]);
+        dst.* = step * @as(f32, @floatFromInt(q));
+    }
+}
+
 pub fn validatePleTable(blob: []const u8) LoaderError!PleTableHeader {
     if (blob.len < @sizeOf(PleTableHeader)) return error.BadMagic;
     var hdr: PleTableHeader = undefined;
     @memcpy(std.mem.asBytes(&hdr), blob[0..@sizeOf(PleTableHeader)]);
-    if (hdr.magic != PLE_MAGIC or hdr.version != PLE_HEADER_VERSION or hdr.encoding > @intFromEnum(PleEncoding.nf4_row)) {
+    if (hdr.magic != PLE_MAGIC or hdr.version != PLE_HEADER_VERSION or hdr.encoding > @intFromEnum(PleEncoding.i8_row)) {
         return error.BadMagic;
     }
     const stored = hdr.header_crc32;
@@ -400,6 +444,72 @@ pub const AUX_KNOWN_MASK_V8: u32 =
 pub const AUX_KNOWN_MASK_V9: u32 = AUX_KNOWN_MASK_V8;
 pub const AUX_KNOWN_MASK_V092: u32 = AUX_KNOWN_MASK_V9 |
     (@as(u32, 1) << @intFromEnum(AuxSubtype.expert_sensitivity));
+pub const AUX_KNOWN_MASK_V097: u32 = AUX_KNOWN_MASK_V092 |
+    (@as(u32, 1) << @intFromEnum(AuxSubtype.kv_channel_mean));
+
+pub const KV_MEAN_MAGIC: u64 = 0x314E4D564B514953; // "SIQKVMN1" LE
+pub const KV_MEAN_HEADER_VERSION: u32 = 1;
+pub const KV_MEAN_DTYPE_FP16: u32 = 1;
+pub const KV_MEAN_DTYPE_FP32: u32 = 2;
+pub const KV_MEAN_FLAG_HAS_MU_K: u32 = 1 << 0;
+pub const KV_MEAN_FLAG_HAS_MU_V: u32 = 1 << 1;
+
+pub const KvChannelMeanHeader = extern struct {
+    magic: u64,
+    version: u32,
+    dtype: u32,
+    num_layers: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    flags: u32,
+    data_offset: u64,
+    payload_crc32: u32,
+    header_crc32: u32,
+    reserved: [16]u8,
+};
+
+comptime {
+    if (@sizeOf(KvChannelMeanHeader) != 64) @compileError("KvChannelMeanHeader must be 64 bytes");
+}
+
+pub fn validateKvChannelMean(blob: []const u8) LoaderError!KvChannelMeanHeader {
+    if (blob.len < @sizeOf(KvChannelMeanHeader)) return error.BadMagic;
+    var hdr: KvChannelMeanHeader = undefined;
+    @memcpy(std.mem.asBytes(&hdr), blob[0..@sizeOf(KvChannelMeanHeader)]);
+    if (hdr.magic != KV_MEAN_MAGIC or hdr.version != KV_MEAN_HEADER_VERSION) return error.BadMagic;
+    const stored_crc = hdr.header_crc32;
+    hdr.header_crc32 = 0;
+    if (crc32c(std.mem.asBytes(&hdr), 0) != stored_crc) return error.BadCrc;
+    hdr.header_crc32 = stored_crc;
+
+    const elem_b: u64 = switch (hdr.dtype) {
+        KV_MEAN_DTYPE_FP16 => 2,
+        KV_MEAN_DTYPE_FP32 => 4,
+        else => return error.Unsupported,
+    };
+    const known_flags: u32 = KV_MEAN_FLAG_HAS_MU_K | KV_MEAN_FLAG_HAS_MU_V;
+    if (hdr.num_layers == 0 or hdr.num_kv_heads == 0 or hdr.head_dim == 0 or
+        (hdr.flags & ~known_flags) != 0 or (hdr.flags & known_flags) == 0)
+    {
+        return error.InvalidArg;
+    }
+    if (hdr.data_offset < @sizeOf(KvChannelMeanHeader) or (hdr.data_offset & 63) != 0 or hdr.data_offset > blob.len) {
+        return error.InvalidArg;
+    }
+    const lh = std.math.mul(u64, hdr.num_layers, hdr.num_kv_heads) catch return error.Overflow;
+    const lhd = std.math.mul(u64, lh, hdr.head_dim) catch return error.Overflow;
+    const one_b = std.math.mul(u64, lhd, elem_b) catch return error.Overflow;
+    const n_vecs: u64 = (if ((hdr.flags & KV_MEAN_FLAG_HAS_MU_K) != 0) @as(u64, 1) else 0) +
+        (if ((hdr.flags & KV_MEAN_FLAG_HAS_MU_V) != 0) @as(u64, 1) else 0);
+    const payload_b = std.math.mul(u64, one_b, n_vecs) catch return error.Overflow;
+    if (payload_b > blob.len - hdr.data_offset) return error.InvalidArg;
+
+    const payload = blob[@intCast(hdr.data_offset)..@intCast(hdr.data_offset + payload_b)];
+    if (crc32c(payload, 0) != hdr.payload_crc32) return error.BadCrc;
+    const dt: ScaleDtype = if (hdr.dtype == KV_MEAN_DTYPE_FP16) .fp16 else .fp32;
+    if (!scaleBufferIsFinite(dt, payload)) return error.InvalidArg;
+    return hdr;
+}
 
 pub const HI_COMPANION_MAGIC: u64 = 0x31304948514F4953; // "SIOQHI01" LE
 pub const HI_HEADER_VERSION: u16 = 1;
@@ -572,8 +682,15 @@ pub fn tierSupportedByVersion(tier: u32, max_version_major: u16) bool {
     return switch (tier) {
         0, 1, 2, 3, 4, 5, 6, 9, 12, 13, 14, 16, 17, 20, 21, 22 => true,
         23, 24, 25 => max_version_major > VERSION_MAJOR_V7,
-        7, 8, 10, 11, 15, 18 => max_version_major >= VERSION_MAJOR_V9,
+        7, 8, 10, 11, 15, 18, 19 => max_version_major >= VERSION_MAJOR_V9,
         else => false,
+    };
+}
+
+pub fn ring128GroupBytes(rate_q4: u16) u64 {
+    return switch (rate_q4) {
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 20 => @as(u64, rate_q4) * 128,
+        else => 0,
     };
 }
 
@@ -628,6 +745,50 @@ pub const ExpertTierEntry = extern struct {
     scale_rel_off: u32,
     scale_bytes: u32,
 };
+
+pub const SlabDesc = extern struct {
+    rate_q4: u16,
+    codebook: u16,
+    data_bytes: u32,
+    data_rel_off: u64,
+};
+
+pub fn validateSlabDescs(slabs: []const SlabDesc, rows: u32, cols: u32, data_bytes: u64) LoaderError!void {
+    if (rows == 0 or cols == 0 or (rows & 127) != 0 or (cols & 127) != 0) return error.InvalidArg;
+    const num_slabs: u32 = rows >> 7;
+    if (slabs.len != num_slabs or num_slabs == 0) return error.InvalidArg;
+    const nb: u64 = @as(u64, cols >> 7);
+    var prev_end: u64 = 0;
+    var monotonic = true;
+    for (slabs, 0..) |sd, s| {
+        if (sd.rate_q4 < 8 or sd.rate_q4 > 16) return error.Unsupported;
+        const grp_b = ring128GroupBytes(sd.rate_q4);
+        if (grp_b == 0) return error.Unsupported;
+        if (!codebookIsTrellis(sd.codebook)) return error.Unsupported;
+        const tmp = std.math.mul(u64, 4, nb) catch return error.Overflow;
+        const exp_bytes = std.math.mul(u64, tmp, grp_b) catch return error.Overflow;
+        if (exp_bytes > std.math.maxInt(u32)) return error.Overflow;
+        if (@as(u64, sd.data_bytes) != exp_bytes) return error.InvalidArg;
+        if ((sd.data_rel_off & 127) != 0) return error.InvalidArg;
+        if (sd.data_rel_off > data_bytes or @as(u64, sd.data_bytes) > data_bytes - sd.data_rel_off) {
+            return error.InvalidArg;
+        }
+        if (s > 0 and sd.data_rel_off < prev_end) monotonic = false;
+        prev_end = sd.data_rel_off + @as(u64, sd.data_bytes);
+    }
+    if (!monotonic) {
+        for (slabs, 0..) |si, i| {
+            const a0 = si.data_rel_off;
+            const a1 = a0 + @as(u64, si.data_bytes);
+            var j: usize = 0;
+            while (j < i) : (j += 1) {
+                const b0 = slabs[j].data_rel_off;
+                const b1 = b0 + @as(u64, slabs[j].data_bytes);
+                if (a0 < b1 and b0 < a1) return error.InvalidArg;
+            }
+        }
+    }
+}
 
 pub const FileHeader = extern struct {
     magic: u64,
@@ -704,6 +865,7 @@ comptime {
     if (@sizeOf(TensorDesc) != 256) @compileError("TensorDesc must be exact 256 bytes");
     if (@sizeOf(KvProfile) != 16) @compileError("KvProfile must be exact 16 bytes");
     if (@sizeOf(ExpertTierEntry) != 32) @compileError("ExpertTierEntry must be exact 32 bytes");
+    if (@sizeOf(SlabDesc) != 16) @compileError("SlabDesc must be exact 16 bytes");
     if (@sizeOf(PleTableHeader) != 64) @compileError("PleTableHeader must be exact 64 bytes");
     if (@sizeOf(ScaleOverlayHeader) != 128) @compileError("ScaleOverlayHeader must be exact 128 bytes");
     if (@sizeOf(ScaleOverlayEntry) != 192) @compileError("ScaleOverlayEntry must be exact 192 bytes");
@@ -761,7 +923,7 @@ pub const SioqLoader = struct {
     descs: []const TensorDesc,
 
     pub fn open(dir_path: []const u8) LoaderError!SioqLoader {
-        return openWithCaps(dir_path, VERSION_MAJOR_V9, AUX_KNOWN_MASK_V092, false);
+        return openWithCaps(dir_path, VERSION_MAJOR_V9, AUX_KNOWN_MASK_V097, false);
     }
 
     pub fn openWithCaps(
@@ -880,6 +1042,29 @@ pub const SioqLoader = struct {
             try validateRange(d.data_offset, d.data_bytes, sh_len, eff_align);
             try validateRange(d.scale_offset, d.scale_bytes, sh_len, eff_align);
             try validateRange(d.aux_offset, d.aux_bytes, sh_len, eff_align);
+            if (d.tier == @intFromEnum(Tier.slab_trellis_i8)) {
+                if (d.rows == 0 or d.cols == 0 or (d.rows & 127) != 0 or (d.cols & 127) != 0 or
+                    (d.state_bits != 12 and d.state_bits != 16))
+                {
+                    return error.InvalidArg;
+                }
+                const num_slabs: u32 = d.rows >> 7;
+                const need_aux: u64 = @as(u64, num_slabs) * @sizeOf(SlabDesc);
+                if (d.aux_bytes != need_aux) return error.InvalidArg;
+                const aux_ptr = loader.shards[d.shard_index].?.mem.ptr + @as(usize, @intCast(d.aux_offset));
+                const slab_ptr: [*]const SlabDesc = @ptrCast(@alignCast(aux_ptr));
+                try validateSlabDescs(slab_ptr[0..num_slabs], d.rows, d.cols, d.data_bytes);
+            }
+            if (d.tier == @intFromEnum(Tier.aux_blob) and
+                d.auxSubtype() == @intFromEnum(AuxSubtype.kv_channel_mean) and
+                d.data_bytes >= @sizeOf(KvChannelMeanHeader))
+            {
+                const kv_slice = loader.shards[d.shard_index].?.mem[@intCast(d.data_offset)..@intCast(d.data_offset + d.data_bytes)];
+                const magic = std.mem.readInt(u64, kv_slice[0..8], .little);
+                if (magic == KV_MEAN_MAGIC) {
+                    _ = try validateKvChannelMean(kv_slice);
+                }
+            }
         }
 
         return loader;
@@ -1216,9 +1401,9 @@ test "sioq_loader wire sizes, crc32c, hot-fast tiers, pop25, and memory policy" 
     try std.testing.expect(!tierSupportedByVersion(@intFromEnum(Tier.fp6_e3m2), VERSION_MAJOR_V8));
     try std.testing.expect(!tierSupportedByVersion(@intFromEnum(Tier.affine_q8_g64), VERSION_MAJOR_V8));
     try std.testing.expect(tierSupportedByVersion(@intFromEnum(Tier.aux_blob), VERSION_MAJOR_V9));
+    try std.testing.expect(tierSupportedByVersion(@intFromEnum(Tier.slab_trellis_i8), VERSION_MAJOR_V9));
+    try std.testing.expect(!tierSupportedByVersion(@intFromEnum(Tier.slab_trellis_i8), VERSION_MAJOR_V8));
     try std.testing.expect(!tierSupportedByVersion(26, VERSION_MAJOR_V9));
-    // Unassigned / freed wire ID must fail closed
-    try std.testing.expect(!tierSupportedByVersion(19, VERSION_MAJOR_V9));
     try std.testing.expect(codebookIsValid(@intFromEnum(Codebook.none)));
     try std.testing.expect(codebookIsValid(@intFromEnum(Codebook.cpt_i8)));
     try std.testing.expect(codebookIsValid(@intFromEnum(Codebook.cpt_fp8)));
@@ -1408,8 +1593,8 @@ test "sioq_loader v0.9.2 SIOQHI01 companion validation" {
     const parsed = try validateHiCompanion(buf, sha);
     try std.testing.expectEqual(@as(u16, @intFromEnum(HiCompanionKind.refinement_plane)), parsed.companion_kind);
 
-    // Reject unassigned legacy tier ID (19) fail-closed
-    hdr.hot_tier = 19;
+    // Reject unknown tier ID (26) fail-closed
+    hdr.hot_tier = 26;
     hdr.header_crc32 = 0;
     hdr.header_crc32 = crc32c(std.mem.asBytes(&hdr), 0);
     @memcpy(buf[0..@sizeOf(HiCompanionHeader)], std.mem.asBytes(&hdr));
@@ -1594,4 +1779,96 @@ test "sioq_loader v0.9.3 codecs (HSQ4, CPT-I8, PRQ-I8, RM13, L0_BF16_TOP3, DAMP)
     try std.testing.expect(!kvProfileHasDamp(kvp));
     kvp.flags = KV_PROFILE_FLAG_DAMP_STATE;
     try std.testing.expect(kvProfileHasDamp(kvp));
+}
+
+test "sioq_loader v0.9.7 SLAB_TRELLIS_I8, PLE_ENC_I8_ROW, and KV_CHANNEL_MEAN" {
+    // 1. SIOQ_PLE_ENC_I8_ROW (2 + dim bytes, odd & even dim, NaN/Inf rejection)
+    try std.testing.expectEqual(@as(u32, 130), pleRowBytes(.i8_row, 128));
+    try std.testing.expectEqual(@as(u32, 129), pleRowBytes(.i8_row, 127));
+    var src: [128]f32 = undefined;
+    for (&src, 0..) |*v, i| {
+        const fi: f32 = @floatFromInt(i);
+        v.* = @sin(fi * 0.17) * 1.5;
+    }
+    var enc: [130]u8 = undefined;
+    try pleI8EncodeRow(&src, &enc);
+    var dec: [128]f32 = undefined;
+    try pleI8DecodeRow(&enc, &dec);
+    var max_err: f32 = 0.0;
+    for (src, dec) |a, b| {
+        const d = @abs(a - b);
+        if (d > max_err) max_err = d;
+    }
+    try std.testing.expect(max_err < 0.02);
+    // Reject NaN BF16 scale fail-closed
+    enc[0] = 0xC1;
+    enc[1] = 0x7F;
+    try std.testing.expectError(error.InvalidArg, pleI8DecodeRow(&enc, &dec));
+
+    // 2. SIOQ_TIER_SLAB_TRELLIS_I8 SlabDesc validation (valid + negative paths)
+    const cols: u32 = 256; // nb = 2
+    const rows: u32 = 256; // 2 slabs of 128 rows
+    const sb0: u32 = @intCast(4 * 2 * ring128GroupBytes(8));  // 8192 B
+    const sb1: u32 = @intCast(4 * 2 * ring128GroupBytes(12)); // 12288 B
+    const valid_slabs = [_]SlabDesc{
+        .{ .rate_q4 = 8, .codebook = @intFromEnum(Codebook.cpt_i8), .data_bytes = sb0, .data_rel_off = 0 },
+        .{ .rate_q4 = 12, .codebook = @intFromEnum(Codebook.cpt_i8), .data_bytes = sb1, .data_rel_off = sb0 },
+    };
+    try validateSlabDescs(&valid_slabs, rows, cols, sb0 + sb1);
+
+    // Reject bad rate_q4 (7, 15, 17), unaligned offset, overlap, truncation, bad codebook
+    var bad = valid_slabs;
+    bad[0].rate_q4 = 15;
+    try std.testing.expectError(error.Unsupported, validateSlabDescs(&bad, rows, cols, sb0 + sb1));
+    bad = valid_slabs;
+    bad[0].rate_q4 = 7;
+    try std.testing.expectError(error.Unsupported, validateSlabDescs(&bad, rows, cols, sb0 + sb1));
+    bad = valid_slabs;
+    bad[1].codebook = @intFromEnum(Codebook.none);
+    try std.testing.expectError(error.Unsupported, validateSlabDescs(&bad, rows, cols, sb0 + sb1));
+    bad = valid_slabs;
+    bad[1].data_rel_off = sb0 + 64; // not 128B aligned
+    try std.testing.expectError(error.InvalidArg, validateSlabDescs(&bad, rows, cols, sb0 + sb1 + 128));
+    bad = valid_slabs;
+    bad[1].data_rel_off = sb0 - 128; // overlap
+    try std.testing.expectError(error.InvalidArg, validateSlabDescs(&bad, rows, cols, sb0 + sb1));
+    try std.testing.expectError(error.InvalidArg, validateSlabDescs(&valid_slabs, rows, cols, sb0 + sb1 - 1));
+
+    // 3. SIOQ_AUX_SUBTYPE_KV_CHANNEL_MEAN ("SIQKVMN1") roundtrip + negative checks
+    const L: u32 = 2;
+    const H: u32 = 2;
+    const D: u32 = 4;
+    const n_elems: usize = L * H * D;
+    const one_bytes: usize = n_elems * 4;
+    var kv_blob: [64 + 2 * one_bytes]u8 = @splat(0);
+    for (0..2 * n_elems) |i| {
+        const val: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 16)) * 0.125;
+        std.mem.writeInt(u32, kv_blob[64 + i * 4 ..][0..4], @bitCast(val), .little);
+    }
+    var khdr: KvChannelMeanHeader = std.mem.zeroes(KvChannelMeanHeader);
+    khdr.magic = KV_MEAN_MAGIC;
+    khdr.version = KV_MEAN_HEADER_VERSION;
+    khdr.dtype = KV_MEAN_DTYPE_FP32;
+    khdr.num_layers = L;
+    khdr.num_kv_heads = H;
+    khdr.head_dim = D;
+    khdr.flags = KV_MEAN_FLAG_HAS_MU_K | KV_MEAN_FLAG_HAS_MU_V;
+    khdr.data_offset = 64;
+    khdr.payload_crc32 = crc32c(kv_blob[64..], 0);
+    khdr.header_crc32 = crc32c(std.mem.asBytes(&khdr), 0);
+    @memcpy(kv_blob[0..64], std.mem.asBytes(&khdr));
+
+    const parsed_kv = try validateKvChannelMean(&kv_blob);
+    try std.testing.expectEqual(L, parsed_kv.num_layers);
+    // Reject payload tamper
+    kv_blob[64] ^= 0x01;
+    try std.testing.expectError(error.BadCrc, validateKvChannelMean(&kv_blob));
+    kv_blob[64] ^= 0x01;
+    // Reject NaN even with updated CRC
+    std.mem.writeInt(u32, kv_blob[64..68], 0x7FC00000, .little);
+    khdr.payload_crc32 = crc32c(kv_blob[64..], 0);
+    khdr.header_crc32 = 0;
+    khdr.header_crc32 = crc32c(std.mem.asBytes(&khdr), 0);
+    @memcpy(kv_blob[0..64], std.mem.asBytes(&khdr));
+    try std.testing.expectError(error.InvalidArg, validateKvChannelMean(&kv_blob));
 }

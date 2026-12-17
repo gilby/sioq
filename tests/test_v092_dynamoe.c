@@ -75,9 +75,9 @@ static void test_hi_companion_validation(void) {
     memcpy(buf, &h, sizeof(h));
     assert(sioq_hi_companion_validate(buf, fsz, sha, NULL) == SIOQ_ERR_INVALID_ARG);
 
-    /* Fail closed on unassigned legacy tier ID (19) */
+    /* Fail closed on unknown tier ID (26) */
     h = make_valid_hi(&fsz, sha);
-    h.hot_tier = 19u;
+    h.hot_tier = 26u;
     h.header_crc32 = 0u;
     h.header_crc32 = sioq_crc32c(&h, sizeof(h), 0u);
     memcpy(buf, &h, sizeof(h));
@@ -136,8 +136,11 @@ static void test_expert_sens_validation(void) {
 
     /* Verify subtype & known mask wiring */
     assert(SIOQ_AUX_SUBTYPE_EXPERT_SENSITIVITY == 3);
-    assert(SIOQ_AUX_SUBTYPE_MAX == 3u);
+    assert(SIOQ_AUX_SUBTYPE_KV_CHANNEL_MEAN == 4);
+    assert(SIOQ_AUX_SUBTYPE_MAX == 4u);
     assert((SIOQ_AUX_KNOWN_MASK_V092 & (1u << SIOQ_AUX_SUBTYPE_EXPERT_SENSITIVITY)) != 0u);
+    assert((SIOQ_AUX_KNOWN_MASK_V097 & (1u << SIOQ_AUX_SUBTYPE_KV_CHANNEL_MEAN)) != 0u);
+    assert((SIOQ_AUX_KNOWN_MASK_V092 & (1u << SIOQ_AUX_SUBTYPE_KV_CHANNEL_MEAN)) == 0u);
     assert((SIOQ_AUX_KNOWN_MASK_V9 & (1u << SIOQ_AUX_SUBTYPE_EXPERT_SENSITIVITY)) == 0u);
 
     free(blob);

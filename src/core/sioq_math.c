@@ -1495,6 +1495,71 @@ sioq_status_t sioq_ple_nf4_decode_row_bf16(const uint8_t *enc_row,
     return SIOQ_OK;
 }
 
+sioq_status_t sioq_ple_i8_encode_row(const float *row_f32,
+                                     uint32_t dim,
+                                     uint8_t *out_row) {
+    if (!row_f32 || !out_row || dim == 0u || dim > (UINT32_MAX - 2u)) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    float amax = 0.0f;
+    for (uint32_t i = 0u; i < dim; ++i) {
+        if (!isfinite(row_f32[i])) return SIOQ_ERR_INVALID_ARG;
+        const float a = fabsf(row_f32[i]);
+        if (a > amax) amax = a;
+    }
+    const uint16_t scale_bf16 = (amax > 0.0f) ? ple_f32_to_bf16_rne(amax) : 0u;
+    if ((scale_bf16 & 0x7F80u) == 0x7F80u) return SIOQ_ERR_OVERFLOW;
+    out_row[0] = (uint8_t)(scale_bf16 & 0xFFu);
+    out_row[1] = (uint8_t)((scale_bf16 >> 8u) & 0xFFu);
+
+    const float scale_f32 = ple_bf16_to_f32(scale_bf16);
+    const float inv_step = (scale_f32 > 0.0f) ? (127.0f / scale_f32) : 0.0f;
+    int8_t *codes = (int8_t *)(out_row + 2u);
+    for (uint32_t i = 0u; i < dim; ++i) {
+        if (inv_step > 0.0f) {
+            int q = (int)rintf(row_f32[i] * inv_step);
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            codes[i] = (int8_t)q;
+        } else {
+            codes[i] = 0;
+        }
+    }
+    return SIOQ_OK;
+}
+
+sioq_status_t sioq_ple_i8_decode_row(const uint8_t *enc_row,
+                                     uint32_t dim,
+                                     float *out_f32) {
+    if (!enc_row || !out_f32 || dim == 0u || dim > (UINT32_MAX - 2u)) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    const uint16_t scale_bf16 = (uint16_t)enc_row[0] | ((uint16_t)enc_row[1] << 8u);
+    if ((scale_bf16 & 0x7F80u) == 0x7F80u) return SIOQ_ERR_INVALID_ARG;
+    const float step = ple_bf16_to_f32(scale_bf16) / 127.0f;
+    const int8_t *codes = (const int8_t *)(enc_row + 2u);
+    for (uint32_t i = 0u; i < dim; ++i) {
+        out_f32[i] = step * (float)codes[i];
+    }
+    return SIOQ_OK;
+}
+
+sioq_status_t sioq_ple_i8_decode_row_bf16(const uint8_t *enc_row,
+                                          uint32_t dim,
+                                          uint16_t *out_bf16) {
+    if (!enc_row || !out_bf16 || dim == 0u || dim > (UINT32_MAX - 2u)) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    const uint16_t scale_bf16 = (uint16_t)enc_row[0] | ((uint16_t)enc_row[1] << 8u);
+    if ((scale_bf16 & 0x7F80u) == 0x7F80u) return SIOQ_ERR_INVALID_ARG;
+    const float step = ple_bf16_to_f32(scale_bf16) / 127.0f;
+    const int8_t *codes = (const int8_t *)(enc_row + 2u);
+    for (uint32_t i = 0u; i < dim; ++i) {
+        out_bf16[i] = ple_f32_to_bf16_rne(step * (float)codes[i]);
+    }
+    return SIOQ_OK;
+}
+
 sioq_status_t sioq_ple_table_init_header(sioq_ple_table_header_t *hdr,
                                          sioq_ple_enc_t enc,
                                          uint64_t num_rows,
@@ -1563,6 +1628,8 @@ sioq_status_t sioq_ple_table_lookup_f32(const void *blob,
     switch ((sioq_ple_enc_t)hdr.encoding) {
         case SIOQ_PLE_ENC_NF4_ROW:
             return sioq_ple_nf4_decode_row(row_ptr, hdr.row_dim, out_f32);
+        case SIOQ_PLE_ENC_I8_ROW:
+            return sioq_ple_i8_decode_row(row_ptr, hdr.row_dim, out_f32);
         case SIOQ_PLE_ENC_BF16:
             for (uint32_t i = 0u; i < hdr.row_dim; ++i) {
                 const uint16_t b = (uint16_t)row_ptr[2u * i] | ((uint16_t)row_ptr[2u * i + 1u] << 8u);

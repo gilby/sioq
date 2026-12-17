@@ -420,9 +420,12 @@ static void test_v09_canonical_weights_sha256_and_repack(void) {
         CHECK(sioq_writer_add_tensor(w, &bad_sm, hi4_codes, sizeof(hi4_codes), hi4_scales, sizeof(hi4_scales), NULL, 0u)
               == SIOQ_ERR_UNSUPPORTED, "unassigned scale_mode 18 must fail on write");
         sioq_tensor_desc_t bad_tier = d_hi4;
-        bad_tier.tier = (sioq_tier_t)19u;
+        bad_tier.tier = (sioq_tier_t)26u;
         CHECK(sioq_writer_add_tensor(w, &bad_tier, hi4_codes, sizeof(hi4_codes), hi4_scales, sizeof(hi4_scales), NULL, 0u)
-              == SIOQ_ERR_UNSUPPORTED, "unassigned tier 19 must fail on write");
+              == SIOQ_ERR_UNSUPPORTED, "unknown tier 26 must fail on write");
+        bad_tier.tier = SIOQ_TIER_SLAB_TRELLIS_I8;
+        CHECK(sioq_writer_add_tensor(w, &bad_tier, hi4_codes, sizeof(hi4_codes), hi4_scales, sizeof(hi4_scales), NULL, 0u)
+              == SIOQ_ERR_INVALID_ARG, "SLAB_TRELLIS_I8 without slab aux must fail on write");
 
         CHECK(sioq_writer_add_tensor(w, &d_hi4, hi4_codes, sizeof(hi4_codes), hi4_scales, sizeof(hi4_scales), NULL, 0u) == SIOQ_OK, "add hi4");
         CHECK(sioq_writer_add_tensor(w, &d_hi8, hi8_codes, sizeof(hi8_codes), hi8_sc, sizeof(hi8_sc), NULL, 0u) == SIOQ_OK, "add hi8");

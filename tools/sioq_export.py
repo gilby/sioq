@@ -40,6 +40,7 @@ import sioq_convert as conv  # noqa: E402
 FAMILY_T_TIERS: FrozenSet[int] = frozenset({
     conv.SIOQ_TIER_TRELLIS_I8,          # 6 (TRELLIS_RING128 / POP25)
     conv.SIOQ_TIER_MIXED_EXPERT_BANK,   # 14 (may contain procedural experts)
+    conv.SIOQ_TIER_SLAB_TRELLIS_I8,     # 19 (128-neuron variable-rate trellis slabs)
 })
 
 FAMILY_T_CODEBOOKS: FrozenSet[int] = frozenset({
@@ -149,6 +150,7 @@ TIER_NAMES: Dict[int, str] = {
     15: "AFFINE_Q8_G64",
     17: "HI8",
     18: "HSQ4",
+    19: "SLAB_TRELLIS_I8",
     20: "FP6_E2M3",
     23: "HI6",
     24: "HI4",

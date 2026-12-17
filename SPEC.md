@@ -1,6 +1,6 @@
 # SiOQ Binary Format & Arithmetic Specification
 
-**Version:** `0.9.6` *(wire container ABI `0.9.6`: magic `"SIOQ0001"`, `version_major = 9`, `version_minor = 6`; reader backward-compatible with `v0.5` `"SIOQ0000"` and `v0.6..v0.9` `"SIOQ0001"` 256-byte headers/descriptors)*  
+**Version:** `0.9.7` *(wire container ABI `0.9.7`: magic `"SIOQ0001"`, `version_major = 9`, `version_minor = 7`; reader backward-compatible with `v0.5` `"SIOQ0000"` and `v0.6..v0.9` `"SIOQ0001"` 256-byte headers/descriptors)*  
 **Positioning:** SiOQ is a **zero-copy mmap weight format and mixed-precision packaging/kernel** specification designed to stay strictly hardware- and model-agnostic at the container layer while cleanly separating canonical quantization math (`Family H` & `Family T`), silicon ISA tile ABIs (`layout_abi`), offline static-graph export targets (`sioq_export_graph`), and companion sidecars (`.sioq-kv`, `.sioq-scales`, `.sioq-hi`).  
 **Normative Source of Truth:** [`include/sioq_format.h`](include/sioq_format.h) and [`include/sioq_kv_cache.h`](include/sioq_kv_cache.h) are normative for all binary constants, struct layouts, bitmasks, and enum IDs. [`tests/test_spec_sync.py`](tests/test_spec_sync.py) enforces 1:1 parity across `SPEC.md`, `include/sioq_format.h`, `tools/sioq_convert.py`, and `zig/sioq_loader.zig` in CI. Hardware and model serving receipts live separately in [`BENCHMARKS.md`](BENCHMARKS.md).
 
@@ -30,7 +30,7 @@ Every non-empty payload slice (`data`, `scales`, `aux`) begins at an offset alig
 | ---: | ---: | :--- | :--- |
 | `0` | `8` | `magic` | `0x31303030514F4953` (`"SIOQ0001"` LE, `v0.6..v0.9`; `v0.5` `"SIOQ0000"` accepted on read) |
 | `8` | `2` | `version_major` | `5`, `6`, `7`, `8`, or `9` (pre-1.0 semantic version `0.{major}.{minor}`) |
-| `10` | `2` | `version_minor` | `6` for `0.9.6` (`5` for `0.9.5`; `4` for `0.9.4`; `3` for `0.9.3`; `2` for `0.9.2`; `1` for `0.9.1`; `0` for `0.9.0`/`0.8.0`/`0.7.0`) |
+| `10` | `2` | `version_minor` | `7` for `0.9.7` (`6` for `0.9.6`; `5` for `0.9.5`; `4` for `0.9.4`; `3` for `0.9.3`; `2` for `0.9.2`; `1` for `0.9.1`; `0` for `0.9.0`/`0.8.0`/`0.7.0`) |
 | `12` | `4` | `header_bytes` | `256` |
 | `16` | `4` | `profile` | `0=L0_LOSSLESS`, `1=P1_TRELLIS`, `2=P2_FAST_PROMPT`, `3=P3_INT8_EXACT`, `4=P1_MIXED_V6` |
 | `20` | `4` | `shard_index` | `0 .. shard_count - 1` |
@@ -106,7 +106,7 @@ Normative active bit assignments matching [`include/sioq_format.h`](include/sioq
 | `220` | `8` | `rot_seed_left` | SplitMix64 seed for left diagonal signs `D_L` |
 | `228` | `8` | `rot_seed_right` | SplitMix64 seed for right diagonal signs `D_R` |
 | `236` | `4` | `payload_crc32` | Streaming CRC32C over `data` followed by `scales` followed by `aux` |
-| `240` | `16` | `reserved` | `[0]=tensor_flags` (`bit0=CLASS_B_A16_DECODE`, `bit1=MSE_CLIPPED`, `bit2=SHARED_MOE_SEED`, `bit3=CURVETQ_NOROT`, `bit4=SINQ_NORM`), `[1]=rot_in_log2`, `[2]=rot_out_log2`, `[3..7]=0`; for `AUX_BLOB` ONLY: `[8]=aux_subtype`, `[9]=aux_version`, `[10]=aux_flags (bit0=required)`, `[11]=ple_encoding`; `[12..15]=0` |
+| `240` | `16` | `reserved` | `[0]=tensor_flags` (`bit0=CLASS_B_A16_DECODE`, `bit1=MSE_CLIPPED`, `bit2=SHARED_MOE_SEED`, `bit3=CURVETQ_NOROT`, `bit4=SINQ_NORM`, `bit5=ROW_CONTIG_RING`), `[1]=rot_in_log2`, `[2]=rot_out_log2`, `[3..7]=0`; for `AUX_BLOB` ONLY: `[8]=aux_subtype`, `[9]=aux_version`, `[10]=aux_flags (bit0=required)`, `[11]=ple_encoding`; `[12..15]=0` |
 
 ### 1.4 Per-Expert Heterogeneous Tier Descriptor (`sioq_expert_tier_entry_t`, 32 Bytes Packed)
 
@@ -123,6 +123,17 @@ When `desc.tier == SIOQ_TIER_MIXED_EXPERT_BANK (14)`, `aux` begins with `num_exp
 | `16` | `8` | `data_rel_off` | `128 B`-aligned offset relative to `desc.data_offset` |
 | `24` | `4` | `scale_rel_off` | Offset relative to `desc.scale_offset` |
 | `28` | `4` | `scale_bytes` | Byte length of this expert's scale slice |
+
+#### 1.4.1 Per-128-Neuron Variable-Rate Slab Descriptor (`sioq_slab_desc_t`, 16 Bytes Packed)
+
+When `desc.tier == SIOQ_TIER_SLAB_TRELLIS_I8 (19)` (`v0.9.7`), `rows` and `cols` MUST be positive multiples of `128`, and `aux` holds exactly `num_slabs = rows / 128` tightly packed 16-byte descriptors (`aux_bytes == num_slabs * 16`). Every 128-neuron slab uses a uniform trellis `rate_q4 ∈ [8..16]` (`2.00..4.00 bpw`, excluding unassigned `15`) and canonical `ring128` bitstream + shared `TILE128_FP16`, `TRELLIS_G128_F16`, or `TRELLIS_ROW_U4_G128` scales:
+
+| Offset | Size | Field | Description |
+| ---: | ---: | :--- | :--- |
+| `0` | `2` | `rate_q4` | Quarter-step trellis rate ∈ `{8,9,10,11,12,13,14,16}` (`2.00..4.00 bpw`; uniform within this 128-neuron slab) |
+| `2` | `2` | `codebook` | Active trellis `sioq_codebook_t` (`1=CPT_I8`, `2=CPT_FP8`, or `8=POP25`; rejects `0=NONE` and unknown IDs) |
+| `4` | `4` | `data_bytes` | Exact byte length of this 128-row slab (`4 * (cols / 128) * sioq_ring128_group_bytes(rate_q4)`) |
+| `8` | `8` | `data_rel_off` | `128 B`-aligned byte offset relative to `desc.data_offset` (strictly in-bounds, overflow-safe, pairwise non-overlapping) |
 
 ### 1.5 Silicon ISA Tile Layout ABIs (`sioq_layout_abi_t`)
 
@@ -166,7 +177,7 @@ Active numeric wire IDs are frozen across `v0.6..v0.9`. Unassigned numeric slots
 
 ### 2.1 Tensor Tier Registry (`sioq_tier_t`)
 
-Unassigned slot: `19` (fails closed).
+Slots `0..25` are active; slots `>= 26` fail closed.
 
 | Tier ID | Constant | Family | Nominal bpw | Format & Arithmetic Definition |
 | ---: | :--- | :--- | ---: | :--- |
@@ -176,7 +187,7 @@ Unassigned slot: `19` (fails closed).
 | `3` | `SIOQ_TIER_FP8_E4M3` | Family H | `8.250` | Native OCP FP8 `E4M3FN` + per-32 `UE8M0` (or block FP32) scales |
 | `4` | `SIOQ_TIER_MXFP4` | Family H | `4.250` | Native OCP `MXFP4` (`K=32`, `E2M1` nibbles + `UE8M0` raw or Top-3 packed scales) |
 | `5` | `SIOQ_TIER_NVFP4` | Family H | `4.500` | Native `NVFP4` (`K=16`, `E2M1` nibbles + per-16 `E4M3FN` scale + global `FP32` scale; `ROT_NONE`) |
-| `6` | `SIOQ_TIER_TRELLIS_I8` | Family T | `0.75–5.00` | Coalesced `32 × 128` closed circular `ring128` trellis (`POP25`, `CPT_I8`, or `CPT_FP8`; rotated or rotation-free `CurveTQ`) |
+| `6` | `SIOQ_TIER_TRELLIS_I8` | Family T | `0.75–5.00` | Coalesced `32 × 128` closed circular `ring128` trellis (`POP25`, `CPT_I8`, or `CPT_FP8`; rotated or rotation-free `CurveTQ`; optional `SIOQ_TFLAG_ROW_CONTIG_RING`) |
 | `7` | `SIOQ_TIER_PRQ_I8` | Family H | `2.000` | Stateless 16-bit seed -> 8 `int8` pseudo-random vector quantization + per-row `FP16` scale (static-NPU exportable) |
 | `8` | `SIOQ_TIER_PRQ_FP4` | Family H | `2.000` | Stateless 16-bit seed -> 8 `E2M1` FP4 pseudo-random vector quantization + per-row `FP16` scale |
 | `9` | `SIOQ_TIER_ENGRAM_TANS_FP8` | Lossless | `~5–8` | `256 B` row-framed 12-bit `tANS` compressed FP8 lookup table + packed `UE8M0` scales |
@@ -189,6 +200,7 @@ Unassigned slot: `19` (fails closed).
 | `16` | `SIOQ_TIER_FP4_HEAD` | Head | `4.500` | Zero-copy `E2M1` + per-32 `FP16` scale + `err_l2` draft/certified LM head |
 | `17` | `SIOQ_TIER_HI8` | Family H | `8.00–8.125` | Hadamard (`ROT_H128` or `ROT_HWIDE`) + symmetric `int8 ∈ [-127..+127]` + `FP16` row or g128 scale |
 | `18` | `SIOQ_TIER_HSQ4` | Family H | `4.250` | Hierarchical sub-scale 4-bit direct-`INT8`: zero-LUT `HSQ4-Unif-G8` (`SIOQ_SCALE_HSQ4_ROW_U2_G8`) or 16B Gaussian LUT `HSQ4-Gauss-G16-U4` (`SIOQ_SCALE_HSQ4_ROW_U4_G16`) |
+| `19` | `SIOQ_TIER_SLAB_TRELLIS_I8` | Family T | `2.00–4.00` | `v0.9.7` 128-neuron variable-rate `ring128` trellis slabs (`aux` = `sioq_slab_desc_t[rows/128]`, uniform `rate_q4 ∈ [8..16]` per slab) |
 | `20` | `SIOQ_TIER_FP6_E2M3` | Family H | `6.250` | Native OCP 6-bit FP6 `E2M3` (`3 B` / 4 weights, LSB-packed) + per-32 `UE8M0` scales |
 | `21` | `SIOQ_TIER_AFFINE_Q4_G64` | Family H | `4.500` | 4-bit unsigned affine `w = s * q + b` (`0.5 B/wt`) + per-64 `(scale, bias)` FP16/BF16 pairs |
 | `22` | `SIOQ_TIER_AFFINE_Q6_G64` | Family H | `6.500` | 6-bit unsigned affine `w = s * q + b` (`3 B` / 4 wts) + per-64 `(scale, bias)` FP16/BF16 pairs |
@@ -248,7 +260,7 @@ Unassigned slots: `3..7` and `>= 9` (all fail closed).
 1. Readers and writers MUST reject unassigned or unknown `tier`, `codebook`, `scale_mode`, or `layout_abi` values with `SIOQ_ERR_UNSUPPORTED`. `SIOQ_TIER_TRELLIS_I8` (and trellis sub-tiers in `SIOQ_TIER_MIXED_EXPERT_BANK`) MUST use an active trellis codebook (`SIOQ_CB_POP25 (8)`, `SIOQ_CB_CPT_I8 (1)`, or `SIOQ_CB_CPT_FP8 (2)`) and fail closed on `SIOQ_CB_NONE (0)`.
 2. Readers MUST reject `HI8`/`HI6`/`HI4`/`HSQ4`/`PRQ_I8` tensors with `cols > SIOQ_INT8_K_MAX (131,008)` with `SIOQ_ERR_OVERFLOW`.
 3. For `SIOQ_TIER_AUX_BLOB (25)`: readers MUST fail closed (`SIOQ_ERR_UNSUPPORTED`) on any unknown `aux_subtype` when `reserved[10] & SIOQ_AUX_FLAG_REQUIRED` is set, and safely skip unknown subtypes when `required == 0`. Weight tensor walkers MUST skip `tier == 25`.
-4. Offline static-graph exporters (`tools/sioq_export.py`) target `Family H` only (including `HSQ4`, `L0_BF16_TOP3`, and stateless `PRQ_I8`) and MUST fail closed on procedural `Family T` tensors (`SIOQ_TIER_TRELLIS_I8`, `SIOQ_TIER_MIXED_EXPERT_BANK`, `SIOQ_CB_POP25`, `SIOQ_CB_CPT_I8`, `SIOQ_CB_CPT_FP8`).
+4. Offline static-graph exporters (`tools/sioq_export.py`) target `Family H` only (including `HSQ4`, `L0_BF16_TOP3`, and stateless `PRQ_I8`) and MUST fail closed on procedural `Family T` tensors (`SIOQ_TIER_TRELLIS_I8`, `SIOQ_TIER_MIXED_EXPERT_BANK`, `SIOQ_TIER_SLAB_TRELLIS_I8`, `SIOQ_CB_POP25`, `SIOQ_CB_CPT_I8`, `SIOQ_CB_CPT_FP8`).
 
 ---
 
@@ -262,8 +274,8 @@ Unassigned slots: `3..7` and `>= 9` (all fail closed).
 - **Native OCP Microscaling & Affine Tiers:** `FP8_E4M3 (3)`, `MXFP4 (4)`, `NVFP4 (5)` (unrotated `SIOQ_ROT_NONE`), `FP6_E3M2 (11)` (`±28.0` outlier-tolerant range), `FP6_E2M3 (20)`, `AFFINE_Q4_G64 (21)`, `AFFINE_Q6_G64 (22)`, and `AFFINE_Q8_G64 (15)`.
 - **Automatic `CurveTQ` vs `CPT` Kurtosis Gate (`sioq_cpt_auto_rotation`):** For `CPT_I8` and `CPT_FP8` trellis tiers, packers measure weight excess kurtosis and `max_row_rms / median_row_rms` per tensor: tensors with `excess_kurtosis > 8.0` or `row_rms_ratio > 64.0` engage 2-sided `SIOQ_ROT_H128`, while near-Gaussian tensors use rotation-free `CurveTQ` (`SIOQ_ROT_NONE` + `SIOQ_TFLAG_CURVETQ_NOROT`).
 
-### 4.2 Family T (`0.75–5.00 bpw`): Closed `ring128` Trellis & `POP25`
-`SIOQ_TIER_TRELLIS_I8 (6)` stores coalesced `32 × 128` stripes (`128 B`-aligned) of closed circular 128-weight trellis rings (`0`-byte seed overhead), with optional **`pair_major`** tile ordering (`[IT][OT][n] <-> [OT/2][IT][2][n]`, `SIOQ_HDR_FLAG_PAIR_MAJOR`):
+### 4.2 Family T (`0.75–5.00 bpw`): Closed `ring128` Trellis, Row-Contiguous Sparse ReLU² & `SLAB_TRELLIS_I8`
+`SIOQ_TIER_TRELLIS_I8 (6)` stores coalesced `32 × 128` stripes (`128 B`-aligned) of closed circular 128-weight trellis rings (`0`-byte seed overhead), with optional **`pair_major`** tile ordering (`[IT][OT][n] <-> [OT/2][IT][2][n]`, `SIOQ_HDR_FLAG_PAIR_MAJOR`), optional neuron-major **`SIOQ_TFLAG_ROW_CONTIG_RING` (`reserved[0]` bit `5`)** contiguous per-row ring layout (eliminating 32-row stripe interleave for sparse ReLU² `down_proj` active-row bursts), and optional **1-sided output-only rotation** (`SIOQ_ROT_HWIDE` with `rot_in_log2 = 0`, `rot_out_log2 = 7` in `reserved[1..2]`) preserving exact input-neuron zeros while rotating the output hidden axis. `SIOQ_TIER_SLAB_TRELLIS_I8 (19)` (`v0.9.7`) partitions `rows` into 128-neuron slabs with per-slab `sioq_slab_desc_t` rate and codebook descriptors in `aux`:
 
 | `rate_q4` | `bpw` | Bit Pattern `{k0,k1,k2,k3}` | Group Bytes (`32 × 128`) | Notes |
 | :---: | :---: | :---: | ---: | :--- |
@@ -293,7 +305,9 @@ Unassigned slots: `3..7` and `>= 9` (all fail closed).
 
 Known `aux_subtype` values (`reserved[8]`):
 - `1 = SIOQ_AUX_SUBTYPE_DRAFT_VOCAB_MAP`: frequency-/script-ordered draft vocabulary lookup table.
-- `2 = SIOQ_AUX_SUBTYPE_PLE_TABLE`: self-describing host-mmap Per-Layer Embedding / n-gram table with `reserved[11] = sioq_ple_enc_t` (`0=BF16`, `1=FP16`, `2=NF4_ROW`).
+- `2 = SIOQ_AUX_SUBTYPE_PLE_TABLE`: self-describing host-mmap Per-Layer Embedding / n-gram table with `reserved[11] = sioq_ple_enc_t` (`0=BF16`, `1=FP16`, `2=NF4_ROW`, `3=I8_ROW`).
+- `3 = SIOQ_AUX_SUBTYPE_EXPERT_SENSITIVITY`: optional `"SIQSENS1"` layer and per-expert conditional sensitivity table (see §7.3).
+- `4 = SIOQ_AUX_SUBTYPE_KV_CHANNEL_MEAN`: optional (`SIOQ_AUX_FLAG_REQUIRED = 0`) `"SIQKVMN1"` per-layer, per-KV-head channel mean vectors (`mu_k`, `mu_v`, see §6.2).
 
 ### 6.1 Host PLE Table Header (`sioq_ple_table_header_t`, 64 Bytes Packed, Little-Endian)
 
@@ -301,9 +315,9 @@ Known `aux_subtype` values (`reserved[8]`):
 | ---: | ---: | :--- | :--- |
 | `0` | `8` | `magic` | `0x31454C50514F4953` (`"SIOQPLE1"` LE) |
 | `8` | `4` | `version` | `1` (`SIOQ_PLE_HEADER_VERSION`) |
-| `12` | `4` | `encoding` | `0=SIOQ_PLE_ENC_BF16`, `1=SIOQ_PLE_ENC_FP16`, `2=SIOQ_PLE_ENC_NF4_ROW` |
+| `12` | `4` | `encoding` | `0=SIOQ_PLE_ENC_BF16`, `1=SIOQ_PLE_ENC_FP16`, `2=SIOQ_PLE_ENC_NF4_ROW`, `3=SIOQ_PLE_ENC_I8_ROW` |
 | `16` | `8` | `num_rows` | Total lookup rows |
-| `24` | `4` | `row_dim` | Embedding dimension per row (must be even for `NF4_ROW`) |
+| `24` | `4` | `row_dim` | Embedding dimension per row (must be even for `NF4_ROW`; any `>= 1` for `I8_ROW`) |
 | `28` | `4` | `row_stride_bytes` | Bytes per row (`>= sioq_ple_row_bytes(encoding, row_dim)`) |
 | `32` | `8` | `data_offset` | `64 B`-aligned byte offset from start of blob to row `0` (`>= 64`) |
 | `40` | `4` | `flags` | Reserved (`0`) |
@@ -313,6 +327,30 @@ Known `aux_subtype` values (`reserved[8]`):
 **`SIOQ_PLE_ENC_NF4_ROW` per-row wire layout (`2 + row_dim / 2` bytes):**
 - Bytes `0..1`: little-endian `uint16_t` `BF16` per-row absmax scale (`0x0000` for all-zero rows; `NaN`/`±Inf` rejected).
 - Bytes `2 .. 1 + row_dim/2`: packed 4-bit NormalFloat4 indices (`low nibble` = even element `2j`, `high nibble` = odd element `2j + 1`) mapped via the 16-level `SIOQ_NF4_LUT[16]` table.
+
+**`SIOQ_PLE_ENC_I8_ROW` per-row wire layout (`2 + row_dim` bytes, `v0.9.7`):**
+- Bytes `0..1`: little-endian `uint16_t` `BF16` per-row absmax scale `s_row` (`0x0000` for all-zero rows; `NaN`/`±Inf` rejected fail-closed).
+- Bytes `2 .. 1 + row_dim`: signed `int8_t` codes `q_j = clamp(round(x_j / (s_row / 127.0)), -127, 127)`, dequantized as `x_hat_j = (s_row / 127.0) * q_j`.
+
+### 6.2 Optional KV Channel Mean Aux Blob (`sioq_kv_channel_mean_header_t`, `"SIQKVMN1"`, 64 Bytes Packed)
+
+Optional (`reserved[10] = 0`, safely skipped by older readers and excluded from `weights_sha256`) `SIOQ_TIER_AUX_BLOB` with `reserved[8] = SIOQ_AUX_SUBTYPE_KV_CHANNEL_MEAN (4)` storing offline-calibrated `FP16` or `FP32` per-layer, per-KV-head channel mean vectors (`mu_k[L][H_kv][D]` and/or `mu_v[L][H_kv][D]`):
+
+| Offset | Size | Field | Description |
+| ---: | ---: | :--- | :--- |
+| `0` | `8` | `magic` | `0x314E4D564B514953` (`"SIQKVMN1"` LE) |
+| `8` | `4` | `version` | `1` (`SIOQ_KV_MEAN_HEADER_VERSION`) |
+| `12` | `4` | `dtype` | `1=SIOQ_KV_MEAN_DTYPE_FP16` (`2 B`/elem), `2=SIOQ_KV_MEAN_DTYPE_FP32` (`4 B`/elem) |
+| `16` | `4` | `num_layers` | Total transformer layers `L` (`> 0`) |
+| `20` | `4` | `num_kv_heads` | KV heads per layer `H_kv` (`> 0`) |
+| `24` | `4` | `head_dim` | Head channel dimension `D` (`> 0`) |
+| `28` | `4` | `flags` | Bit `0`: `SIOQ_KV_MEAN_FLAG_HAS_MU_K`; Bit `1`: `SIOQ_KV_MEAN_FLAG_HAS_MU_V` (at least one set; unknown bits fail closed) |
+| `32` | `8` | `data_offset` | `64 B`-aligned byte offset from start of blob to payload (`>= 64`) |
+| `40` | `4` | `payload_crc32` | CRC32C over payload `[data_offset .. data_offset + payload_bytes)` |
+| `44` | `4` | `header_crc32` | CRC32C over 64-byte header with this field zeroed |
+| `48` | `16` | `reserved[16]` | Zero-filled |
+
+Payload layout at `data_offset`: contiguous `mu_k[L][H_kv][D]` (if `HAS_MU_K`) followed immediately by contiguous `mu_v[L][H_kv][D]` (if `HAS_MU_V`). Validators MUST reject bad magic/version, bad `header_crc32` or `payload_crc32`, overflow or truncation, unknown flags, or any `NaN`/`±Inf` mean value.
 
 ---
 

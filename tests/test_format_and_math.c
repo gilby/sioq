@@ -848,17 +848,26 @@ static void test_wide_fwht_weights_sha_and_unassigned_ids(void) {
         CHECK(sioq_writer_add_tensor(wt, &td, mat_w, sizeof(mat_w), mat_s, sizeof(mat_s), NULL, 0u) == SIOQ_OK,
               "wide add HI8");
 
-        /* 3. Verify unassigned / freed wire ID fails closed on writer and validation helpers */
-        const uint32_t freed_tiers[1] = { 19u };
-        for (size_t i = 0u; i < 1u; ++i) {
+        /* 3. Verify unknown wire IDs fail closed on writer and validation helpers */
+        const uint32_t freed_tiers[2] = { 26u, 255u };
+        for (size_t i = 0u; i < 2u; ++i) {
             CHECK(!sioq_tier_supported_by_version(freed_tiers[i], SIOQ_VERSION_MAJOR_V9),
-                  "freed tier %u must be unsupported", freed_tiers[i]);
+                  "unknown tier %u must be unsupported", freed_tiers[i]);
             sioq_tensor_desc_t bad = td;
             snprintf(bad.name, sizeof(bad.name), "bad.tier.%u", freed_tiers[i]);
             bad.tier = freed_tiers[i];
             CHECK(sioq_writer_add_tensor(wt, &bad, mat_w, sizeof(mat_w), mat_s, sizeof(mat_s), NULL, 0u) == SIOQ_ERR_UNSUPPORTED,
-                  "writer must reject freed tier %u", freed_tiers[i]);
+                  "writer must reject unknown tier %u", freed_tiers[i]);
         }
+        /* v0.9.6 minor gate must fail closed on v0.9.7 SIOQ_TIER_SLAB_TRELLIS_I8 (19) */
+        CHECK(sioq_tier_supported_by_version(SIOQ_TIER_SLAB_TRELLIS_I8, SIOQ_VERSION_MAJOR_V9),
+              "SLAB_TRELLIS_I8 must be active in v0.9.7");
+        CHECK(!sioq_tier_supported_by_version(SIOQ_TIER_SLAB_TRELLIS_I8, SIOQ_VERSION_MAJOR_V8),
+              "SLAB_TRELLIS_I8 must fail closed in v0.8");
+        CHECK(!sioq_tier_supported_by_version_minor(SIOQ_TIER_SLAB_TRELLIS_I8, SIOQ_VERSION_MAJOR_V9, 6u),
+              "SLAB_TRELLIS_I8 must fail closed on v0.9.6 minor gate");
+        CHECK(sioq_tier_supported_by_version_minor(SIOQ_TIER_SLAB_TRELLIS_I8, SIOQ_VERSION_MAJOR_V9, 7u),
+              "SLAB_TRELLIS_I8 must pass v0.9.7 minor gate");
         const uint32_t freed_cbs[6] = { 3u, 4u, 5u, 6u, 7u, 9u };
         for (size_t i = 0u; i < 6u; ++i) {
             CHECK(!sioq_codebook_is_valid(freed_cbs[i]), "freed codebook %u must be invalid", freed_cbs[i]);
@@ -930,9 +939,9 @@ static void test_wide_fwht_weights_sha_and_unassigned_ids(void) {
 static void test_v70_cross_silicon_abi_and_tiers(void) {
     CHECK(SIOQ_VERSION_MAJOR >= SIOQ_VERSION_MAJOR_V7,
           "Expected v0.7+, got v0.%u.%u", SIOQ_VERSION_MAJOR, SIOQ_VERSION_MINOR);
-    CHECK(SIOQ_VERSION_MAJOR == SIOQ_VERSION_MAJOR_V9 && SIOQ_VERSION_MINOR == 6u,
-          "Expected v0.9.6, got v0.%u.%u", SIOQ_VERSION_MAJOR, SIOQ_VERSION_MINOR);
-    CHECK(strcmp(SIOQ_VERSION_STR, "0.9.6") == 0, "Expected SIOQ_VERSION_STR == \"0.9.6\"");
+    CHECK(SIOQ_VERSION_MAJOR == SIOQ_VERSION_MAJOR_V9 && SIOQ_VERSION_MINOR == 7u,
+          "Expected v0.9.7, got v0.%u.%u", SIOQ_VERSION_MAJOR, SIOQ_VERSION_MINOR);
+    CHECK(strcmp(SIOQ_VERSION_STR, "0.9.7") == 0, "Expected SIOQ_VERSION_STR == \"0.9.7\"");
 
     /* 1. Verify sioq_abi_default_align() across all silicon ABIs */
     CHECK(sioq_abi_default_align(SIOQ_ABI_DEFAULT) == 16384u, "DEFAULT align != 16384");

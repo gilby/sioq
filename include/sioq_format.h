@@ -36,14 +36,14 @@ extern "C" {
 #define SIOQ_MAGIC_V8           SIOQ_MAGIC_V6
 #define SIOQ_MAGIC_V9           SIOQ_MAGIC_V6
 #define SIOQ_MAGIC              SIOQ_MAGIC_V9
-#define SIOQ_VERSION_STR        "0.9.6"               /* Pre-1.0 semantic version (wire header encodes 0.{major}.{minor}) */
+#define SIOQ_VERSION_STR        "0.9.7"               /* Pre-1.0 semantic version (wire header encodes 0.{major}.{minor}) */
 #define SIOQ_VERSION_MAJOR_V5   5u
 #define SIOQ_VERSION_MAJOR_V6   6u
 #define SIOQ_VERSION_MAJOR_V7   7u
 #define SIOQ_VERSION_MAJOR_V8   8u
 #define SIOQ_VERSION_MAJOR_V9   9u
 #define SIOQ_VERSION_MAJOR      SIOQ_VERSION_MAJOR_V9
-#define SIOQ_VERSION_MINOR      6u                    /* v0.9.6: fail-closed abi_flags, bijective FP6 4+2 split-plane repack, post-repack SHA-256 verification */
+#define SIOQ_VERSION_MINOR      7u                    /* v0.9.7: SLAB_TRELLIS_I8 (tier 19), ROW_CONTIG_RING sparse ReLU2 down_proj, PLE_ENC_I8_ROW (3), AUX_SUBTYPE_KV_CHANNEL_MEAN (4) */
 #define SIOQ_STATE_BITS_DEFAULT_V61 16u               /* Default 16-bit trellis state for Tier-2 v0.6.1 (+0.3-0.4 dB) */
 #define SIOQ_PAGE_ALIGN         16384ULL              /* 16 KiB Apple Silicon VM page */
 #define SIOQ_PAGE_ALIGN_4K      4096ULL               /* 4 KiB Linux/CUDA/ROCm VM page */
@@ -87,6 +87,7 @@ extern "C" {
 #define SIOQ_TFLAG_SHARED_MOE_SEED        (1u << 2)   /* v0.9.0: MoE experts share per-layer FWHT sign seed */
 #define SIOQ_TFLAG_CURVETQ_NOROT          (1u << 3)   /* v0.9.3: rotation-free CurveTQ trellis (rotation=ROT_NONE, zero runtime FWHT) */
 #define SIOQ_TFLAG_SINQ_NORM              (1u << 4)   /* v0.9.3: calibration-free Sinkhorn-Knopp dual-axis variance norm (cold MoE) */
+#define SIOQ_TFLAG_ROW_CONTIG_RING        (1u << 5)   /* v0.9.7: neuron-major row-contiguous ring128 layout (no 32-row interleave, sparse ReLU2 down_proj) */
 
 /* v0.9.3 optimization goal selector for packing/planning (Speed / Quality / Both) */
 typedef enum {
@@ -112,8 +113,8 @@ typedef enum {
     SIOQ_PROFILE_P1_MIXED_V6    = 4    /* Histogram-guided mixed-tier MoE profile */
 } sioq_profile_t;
 
-/* Active tensor tiers (numeric wire IDs kept stable; unassigned slot
- * 19 is rejected fail-closed and available for future reuse). */
+/* Active tensor tiers (numeric wire IDs 0..25 are active; slots >= 26
+ * are rejected fail-closed). */
 typedef enum {
     SIOQ_TIER_NATIVE_BF16       = 0,
     SIOQ_TIER_NATIVE_FP16       = 1,
@@ -134,7 +135,7 @@ typedef enum {
     SIOQ_TIER_FP4_HEAD          = 16,  /* v0.6.2: zero-copy E2M1 + f16-g32 + err_l2 draft/cert head (lm_head.fp4h) */
     SIOQ_TIER_HI8               = 17,  /* v0.9.0 (wire 17): Hadamard direct-INT8 8-bit (8.0-8.125 bpw) */
     SIOQ_TIER_HSQ4              = 18,  /* v0.9.3: Hierarchical sub-scale 4-bit direct-INT8 (HSQ4-Unif-G8 / HSQ4-Gauss-G16) */
-    /* 19: unassigned (available for future reuse) */
+    SIOQ_TIER_SLAB_TRELLIS_I8   = 19,  /* v0.9.7: 128-neuron variable-rate ring128 trellis slabs (aux = sioq_slab_desc_t[rows/128]) */
     SIOQ_TIER_FP6_E2M3          = 20,  /* v0.7.0: Native OCP 6-bit FP6 E2M3 + per-32 UE8M0 scales (6.25 bpw) */
     SIOQ_TIER_AFFINE_Q4_G64     = 21,  /* v0.7.0: 4-bit affine g64 s*q+b (4.50 bpw) */
     SIOQ_TIER_AFFINE_Q6_G64     = 22,  /* v0.7.0: 6-bit affine g64 s*q+b (6.50 bpw) */
@@ -146,33 +147,37 @@ typedef enum {
 #define SIOQ_TIER_MAX_V7        ((uint32_t)SIOQ_TIER_AFFINE_Q6_G64)
 #define SIOQ_TIER_MAX           ((uint32_t)SIOQ_TIER_AUX_BLOB)
 
-/* v0.8.0..v0.9.2 auxiliary blob subtypes (stored in sioq_tensor_desc_t.reserved[8] when tier == SIOQ_TIER_AUX_BLOB) */
+/* v0.8.0..v0.9.7 auxiliary blob subtypes (stored in sioq_tensor_desc_t.reserved[8] when tier == SIOQ_TIER_AUX_BLOB) */
 typedef enum {
     SIOQ_AUX_SUBTYPE_NONE               = 0,
     SIOQ_AUX_SUBTYPE_DRAFT_VOCAB_MAP    = 1,  /* Frequency-ordered draft vocab -> target token_id map */
     SIOQ_AUX_SUBTYPE_PLE_TABLE          = 2,  /* 2-tier hot/cold PLE / Engram lookup table */
-    SIOQ_AUX_SUBTYPE_EXPERT_SENSITIVITY = 3   /* v0.9.2: SIQSENS1 layer & per-expert conditional sensitivity table */
+    SIOQ_AUX_SUBTYPE_EXPERT_SENSITIVITY = 3,  /* v0.9.2: SIQSENS1 layer & per-expert conditional sensitivity table */
+    SIOQ_AUX_SUBTYPE_KV_CHANNEL_MEAN    = 4   /* v0.9.7: SIQKVMN1 optional per-layer per-KV-head channel mean vectors (mu_k, mu_v) */
 } sioq_aux_subtype_t;
 
 #define SIOQ_AUX_EXPERT_SENSITIVITY ((uint8_t)SIOQ_AUX_SUBTYPE_EXPERT_SENSITIVITY)
-#define SIOQ_AUX_SUBTYPE_MAX        ((uint8_t)SIOQ_AUX_SUBTYPE_EXPERT_SENSITIVITY)
+#define SIOQ_AUX_SUBTYPE_MAX        ((uint8_t)SIOQ_AUX_SUBTYPE_KV_CHANNEL_MEAN)
 #define SIOQ_AUX_FLAG_REQUIRED      (1u << 0)  /* reserved[10] bit0: 1 = reader MUST understand subtype or fail closed */
 #define SIOQ_AUX_KNOWN_MASK_V8      ((1u << SIOQ_AUX_SUBTYPE_DRAFT_VOCAB_MAP) | \
                                      (1u << SIOQ_AUX_SUBTYPE_PLE_TABLE))
 #define SIOQ_AUX_KNOWN_MASK_V9      SIOQ_AUX_KNOWN_MASK_V8
 #define SIOQ_AUX_KNOWN_MASK_V092    (SIOQ_AUX_KNOWN_MASK_V9 | \
                                      (1u << SIOQ_AUX_SUBTYPE_EXPERT_SENSITIVITY))
+#define SIOQ_AUX_KNOWN_MASK_V097    (SIOQ_AUX_KNOWN_MASK_V092 | \
+                                     (1u << SIOQ_AUX_SUBTYPE_KV_CHANNEL_MEAN))
 
-/* v0.9.1 Host PLE table encodings (stored in sioq_tensor_desc_t.reserved[11] when
+/* v0.9.1 / v0.9.7 Host PLE table encodings (stored in sioq_tensor_desc_t.reserved[11] when
  * tier == SIOQ_TIER_AUX_BLOB && aux_subtype == SIOQ_AUX_SUBTYPE_PLE_TABLE, and in
  * sioq_ple_table_header_t.encoding). */
 typedef enum {
     SIOQ_PLE_ENC_BF16    = 0,  /* Raw BF16 rows: 2 * dim B/row (256 B/row for dim=128) */
     SIOQ_PLE_ENC_FP16    = 1,  /* Raw FP16 rows: 2 * dim B/row (256 B/row for dim=128) */
-    SIOQ_PLE_ENC_NF4_ROW = 2   /* v0.9.1: 2 B BF16 per-row absmax + (dim/2) B packed NF4 nibbles (66 B/row for dim=128) */
+    SIOQ_PLE_ENC_NF4_ROW = 2,  /* v0.9.1: 2 B BF16 per-row absmax + (dim/2) B packed NF4 nibbles (66 B/row for dim=128) */
+    SIOQ_PLE_ENC_I8_ROW  = 3   /* v0.9.7: 2 B BF16 per-row absmax + dim B signed int8 codes [-127..127] (130 B/row for dim=128) */
 } sioq_ple_enc_t;
 
-#define SIOQ_PLE_ENC_MAX        ((uint8_t)SIOQ_PLE_ENC_NF4_ROW)
+#define SIOQ_PLE_ENC_MAX        ((uint8_t)SIOQ_PLE_ENC_I8_ROW)
 #define SIOQ_PLE_MAGIC          0x31454C50514F4953ULL /* "SIOQPLE1" LE */
 #define SIOQ_PLE_HEADER_VERSION 1u
 
@@ -200,6 +205,8 @@ static inline uint32_t sioq_ple_row_bytes(sioq_ple_enc_t enc, uint32_t row_dim) 
         case SIOQ_PLE_ENC_NF4_ROW:
             if ((row_dim & 1u) != 0u) return 0u;
             return 2u + (row_dim >> 1u);
+        case SIOQ_PLE_ENC_I8_ROW:
+            return (row_dim > (UINT32_MAX - 2u)) ? 0u : (2u + row_dim);
         default:
             return 0u;
     }
@@ -356,6 +363,19 @@ typedef struct __attribute__((packed)) {
     uint32_t scale_rel_off;        /* byte offset relative to tensor scale_offset */
     uint32_t scale_bytes;          /* byte size of this expert's scale slice */
 } sioq_expert_tier_entry_t;
+
+/* v0.9.7 CVQ W5: Fixed-size 16-byte per-128-neuron slab descriptor stored in `aux`
+ * for SIOQ_TIER_SLAB_TRELLIS_I8 (19) (aux_bytes == (rows / 128) * 16). */
+typedef struct __attribute__((packed)) {
+    uint16_t rate_q4;              /* 8..16 (2.0..4.0 bpw; uniform inside 128-neuron slab, valid ring128 rate) */
+    uint16_t codebook;             /* SIOQ_CB_CPT_I8, SIOQ_CB_CPT_FP8, or SIOQ_CB_POP25 */
+    uint32_t data_bytes;           /* exact byte length of this 128-row slab */
+    uint64_t data_rel_off;         /* 128B-aligned offset relative to desc.data_offset */
+} sioq_slab_desc_t;                /* 16 bytes packed */
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(sioq_slab_desc_t) == 16u, "sioq_slab_desc_t must be 16 bytes");
+#endif
 
 /* Silicon-generation tile layout ABI (sioq_file_header_t.layout_abi) */
 typedef enum {
@@ -560,10 +580,24 @@ static inline bool sioq_tier_supported_by_version(uint32_t tier, uint16_t max_ve
         case SIOQ_TIER_FP6_E3M2:
         case SIOQ_TIER_AFFINE_Q8_G64:
         case SIOQ_TIER_HSQ4:
+        case SIOQ_TIER_SLAB_TRELLIS_I8:
             return max_version_major >= SIOQ_VERSION_MAJOR_V9;
         default:
             return false;
     }
+}
+
+/* Utility: minor-version-aware tier gate (v0.9.6 readers fail closed on v0.9.7 tier 19). */
+static inline bool sioq_tier_supported_by_version_minor(uint32_t tier,
+                                                        uint16_t max_version_major,
+                                                        uint16_t max_version_minor) {
+    if (!sioq_tier_supported_by_version(tier, max_version_major)) return false;
+    if (tier == (uint32_t)SIOQ_TIER_SLAB_TRELLIS_I8 &&
+        max_version_major == SIOQ_VERSION_MAJOR_V9 &&
+        max_version_minor < 7u) {
+        return false;
+    }
+    return true;
 }
 
 /* Utility: returns true if a codebook ID is active for trellis tiers (POP25, CPT_I8, CPT_FP8). */
@@ -1055,6 +1089,60 @@ sioq_status_t sioq_hi_companion_validate(const void *buf,
 bool          sioq_expert_sens_validate(const void *blob,
                                         size_t blob_bytes,
                                         sioq_expert_sens_header_t *out_hdr);
+
+/* =========================================================================
+ * SiOQ v0.9.7 Optional AUX_BLOB Subtype 4 ("SIQKVMN1", KV Channel Means)
+ * -------------------------------------------------------------------------
+ * Optional (SIOQ_AUX_FLAG_REQUIRED = 0) per-layer, per-KV-head channel mean
+ * vectors mu_k[L][H_kv][D] and/or mu_v[L][H_kv][D] (FP16 or FP32) sealed by
+ * CRC32C over both the 64-byte header and payload.
+ * ========================================================================= */
+#define SIOQ_KV_MEAN_MAGIC           0x314E4D564B514953ULL /* "SIQKVMN1" LE */
+#define SIOQ_KV_MEAN_HEADER_VERSION  1u
+#define SIOQ_KV_MEAN_DTYPE_FP16      1u /* IEEE-754 binary16 (2 B/elem) */
+#define SIOQ_KV_MEAN_DTYPE_FP32      2u /* IEEE-754 binary32 (4 B/elem) */
+#define SIOQ_KV_MEAN_FLAG_HAS_MU_K   (1u << 0)
+#define SIOQ_KV_MEAN_FLAG_HAS_MU_V   (1u << 1)
+#define SIOQ_KV_MEAN_FLAGS_KNOWN     (SIOQ_KV_MEAN_FLAG_HAS_MU_K | SIOQ_KV_MEAN_FLAG_HAS_MU_V)
+
+typedef struct __attribute__((packed)) {
+    uint64_t magic;              /* SIOQ_KV_MEAN_MAGIC ("SIQKVMN1") */
+    uint32_t version;            /* SIOQ_KV_MEAN_HEADER_VERSION (1) */
+    uint32_t dtype;              /* SIOQ_KV_MEAN_DTYPE_FP16 (1) or SIOQ_KV_MEAN_DTYPE_FP32 (2) */
+    uint32_t num_layers;         /* L (> 0) */
+    uint32_t num_kv_heads;       /* H_kv (> 0) */
+    uint32_t head_dim;           /* D (> 0) */
+    uint32_t flags;              /* SIOQ_KV_MEAN_FLAG_HAS_MU_K / HAS_MU_V */
+    uint64_t data_offset;        /* >= 64, 64B-aligned byte offset to payload */
+    uint32_t payload_crc32;      /* CRC32C over payload [data_offset .. data_offset + payload_bytes) */
+    uint32_t header_crc32;       /* CRC32C over 64 B header with this field zeroed */
+    uint8_t  reserved[16];       /* Zero-filled -> exact 64 bytes */
+} sioq_kv_channel_mean_header_t;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(sioq_kv_channel_mean_header_t) == 64u, "sioq_kv_channel_mean_header_t must be 64 bytes");
+#endif
+
+sioq_status_t sioq_kv_channel_mean_pack(uint32_t dtype,
+                                        uint32_t num_layers,
+                                        uint32_t num_kv_heads,
+                                        uint32_t head_dim,
+                                        const void *mu_k,
+                                        const void *mu_v,
+                                        void *out_blob,
+                                        size_t out_cap,
+                                        size_t *out_bytes);
+
+bool          sioq_kv_channel_mean_validate(const void *blob,
+                                            size_t blob_bytes,
+                                            sioq_kv_channel_mean_header_t *out_hdr);
+
+/* Fail-closed validator for SIOQ_TIER_SLAB_TRELLIS_I8 (19) 16-byte slab descriptor table */
+sioq_status_t sioq_slab_trellis_validate(const sioq_slab_desc_t *slabs,
+                                         uint32_t num_slabs,
+                                         uint32_t rows,
+                                         uint32_t cols,
+                                         uint64_t data_bytes);
 
 #ifdef __cplusplus
 }

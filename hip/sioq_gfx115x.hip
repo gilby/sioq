@@ -3444,3 +3444,205 @@ hipError_t sioq_gfx115x_cpt_i8_decode_stripe32_rate(
     }
     return hipGetLastError();
 }
+
+/* =========================================================================
+ * SiOQ v0.9.7 CVQ W4: Activation-Folded Sparse ReLU^2 down_proj Row-Compacting
+ *                     CPT-I8 Trellis Kernel (HIP gfx115x, d_sdot4, 0-ULP)
+ * ========================================================================= */
+template <uint32_t NW, uint32_t P0, uint32_t P1, uint32_t P2, uint32_t P3>
+__global__ void __launch_bounds__(128) k_sioq_cpt_i8_sparse_down_gfx115x(
+    const float    *__restrict__ pre_act,
+    const uint32_t *__restrict__ w_codes,
+    const uint16_t *__restrict__ neuron_scale_f16,
+    float          *__restrict__ out_y,
+    uint32_t M, uint32_t inter, uint32_t hidden, uint32_t flags) {
+    const uint32_t kb = blockIdx.x;
+    const uint32_t m  = blockIdx.y;
+    const uint32_t nb = hidden >> 7u;
+    if (m >= M || kb >= nb) return;
+
+    const uint32_t t = threadIdx.x;
+    const bool row_contig  = (flags & 1u) != 0u;
+    const bool apply_relu2 = (flags & 2u) != 0u;
+    constexpr uint32_t TOTAL_BITS = NW * 32u;
+    constexpr uint32_t STEP4 = P0 + P1 + P2 + P3;
+    constexpr uint32_t P[4] = { P0, P1, P2, P3 };
+    constexpr uint32_t SG_WORDS = NW * 32u;
+
+    __shared__ float    lds_max[128];
+    __shared__ uint32_t lds_act_idx[160];
+    __shared__ int8_t   lds_act_q[160];
+    __shared__ uint32_t lds_w_cnt[4];
+    __shared__ int8_t   lds_w_T[128][32];
+    __shared__ int8_t   lds_aq_tile[32];
+
+    const float *xrow = pre_act + (size_t)m * inter;
+
+    float local_max = 0.0f;
+    for (uint32_t i = t; i < inter; i += 128u) {
+        const float raw = xrow[i];
+        if (raw > 0.0f) {
+            const float av = apply_relu2 ? (raw * raw) : raw;
+            if (av > 0.0f) {
+                const float v = fabsf(av * d_f16_bits_to_f32(neuron_scale_f16[i]));
+                if (v > local_max) local_max = v;
+            }
+        }
+    }
+    lds_max[t] = local_max;
+    __syncthreads();
+    for (uint32_t stride = 64u; stride > 0u; stride >>= 1u) {
+        if (t < stride && lds_max[t + stride] > lds_max[t]) {
+            lds_max[t] = lds_max[t + stride];
+        }
+        __syncthreads();
+    }
+    const float amax = lds_max[0];
+    if (!(amax > 1e-12f)) {
+        out_y[(size_t)m * hidden + kb * 128u + t] = 0.0f;
+        return;
+    }
+
+    const float a_scale = amax / 127.0f;
+    const float inv_sc  = 127.0f / amax;
+    int32_t acc_i32 = 0;
+
+    /* 128-thread parallel wave-ballot prefix-sum compaction (deterministic ascending order) */
+    const uint32_t w_sz   = (uint32_t)warpSize;
+    const uint32_t w_id   = t / w_sz;
+    const uint32_t w_lane = t % w_sz;
+    const uint32_t n_w    = 128u / w_sz;
+    uint32_t cursor = 0u;
+    uint32_t n_pend = 0u;
+    while (cursor < inter || n_pend > 0u) {
+        while (n_pend < 32u && cursor < inter) {
+            const uint32_t i = cursor + t;
+            bool is_act = false;
+            int8_t qv = 0;
+            if (i < inter) {
+                const float raw = xrow[i];
+                if (raw > 0.0f) {
+                    const float av = apply_relu2 ? (raw * raw) : raw;
+                    if (av > 0.0f) {
+                        is_act = true;
+                        const float v = av * d_f16_bits_to_f32(neuron_scale_f16[i]);
+                        int q = (int)rintf(v * inv_sc);
+                        if (q > 127) q = 127;
+                        if (q < -127) q = -127;
+                        qv = (int8_t)q;
+                    }
+                }
+            }
+            const uint64_t mask = __ballot(is_act);
+            const uint64_t lower = (w_lane == 0u) ? 0ULL : ((1ULL << w_lane) - 1ULL);
+            const uint32_t lane_off = (uint32_t)__popcll(mask & lower);
+            const uint32_t w_tot    = (uint32_t)__popcll(mask);
+            if (w_lane == 0u) lds_w_cnt[w_id] = w_tot;
+            __syncthreads();
+            uint32_t w_base = 0u;
+            uint32_t chunk_tot = 0u;
+            for (uint32_t w = 0u; w < n_w; ++w) {
+                if (w < w_id) w_base += lds_w_cnt[w];
+                chunk_tot += lds_w_cnt[w];
+            }
+            if (is_act) {
+                const uint32_t dst = n_pend + w_base + lane_off;
+                lds_act_idx[dst] = i;
+                lds_act_q[dst]   = qv;
+            }
+            n_pend += chunk_tot;
+            cursor += 128u;
+            __syncthreads();
+        }
+        if (n_pend == 0u) break;
+
+        uint32_t consumed = 0u;
+        while (consumed < n_pend && (n_pend - consumed >= 32u || cursor >= inter)) {
+            const uint32_t n_buf = ((n_pend - consumed) < 32u) ? (n_pend - consumed) : 32u;
+            if (t < 32u) lds_aq_tile[t] = (t < n_buf) ? lds_act_q[consumed + t] : 0;
+
+            const uint32_t u_row = t >> 2u;
+            const uint32_t q_blk = t & 3u;
+            if (u_row < n_buf) {
+                const uint32_t row = lds_act_idx[consumed + u_row];
+                uint32_t w[NW];
+                if (row_contig) {
+                    const uint32_t *rp = w_codes + ((size_t)row * nb + kb) * NW;
+                    #pragma unroll
+                    for (uint32_t k = 0u; k < NW; ++k) w[k] = rp[k];
+                } else {
+                    const uint32_t sg_row = row >> 5u;
+                    const uint32_t st_lane = row & 31u;
+                    d_sioq_hip_load_stripe_words<NW>(w_codes + ((size_t)sg_row * nb + kb) * SG_WORDS, st_lane, w);
+                }
+                const uint32_t g0 = q_blk * 8u;
+                #pragma unroll
+                for (uint32_t gd = 0u; gd < 8u; ++gd) {
+                    uint32_t base_eb = (g0 + gd) * STEP4;
+                    const uint32_t h0 = (g0 + gd) * 4u;
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        base_eb += P[j];
+                        const uint32_t bp = TOTAL_BITS - base_eb;
+                        const uint32_t wi = bp >> 5u;
+                        const uint32_t bo = bp & 31u;
+                        uint32_t val = w[wi] >> bo;
+                        if (bo > 16u) {
+                            const uint32_t wi1 = (wi + 1u < NW) ? (wi + 1u) : 0u;
+                            val |= w[wi1] << (32u - bo);
+                        }
+                        lds_w_T[h0 + j][u_row] = d_sioq_cpt_eval_i8((uint16_t)(val & 0xFFFFu));
+                    }
+                }
+            } else {
+                const uint32_t h0 = q_blk * 32u;
+                #pragma unroll
+                for (uint32_t j = 0u; j < 32u; ++j) lds_w_T[h0 + j][u_row] = 0;
+            }
+            __syncthreads();
+
+            const uint32_t *aq4 = (const uint32_t *)lds_aq_tile;
+            const uint32_t *wq4 = (const uint32_t *)lds_w_T[t];
+            #pragma unroll
+            for (uint32_t g = 0u; g < 8u; ++g) {
+                acc_i32 = d_sdot4(aq4[g], wq4[g], acc_i32);
+            }
+            __syncthreads();
+            consumed += n_buf;
+        }
+        const uint32_t rem = n_pend - consumed;
+        if (rem > 0u) {
+            if (t < rem) {
+                lds_act_idx[t] = lds_act_idx[consumed + t];
+                lds_act_q[t]   = lds_act_q[consumed + t];
+            }
+            __syncthreads();
+        }
+        n_pend = rem;
+    }
+
+    out_y[(size_t)m * hidden + kb * 128u + t] = (float)acc_i32 * a_scale;
+}
+
+hipError_t sioq_gfx115x_cpt_i8_sparse_down(
+    const float *pre_act, const uint32_t *w_codes, const uint16_t *neuron_scale_f16,
+    float *out_y, uint32_t M, uint32_t inter, uint32_t hidden,
+    uint32_t rate_q4, uint32_t flags, hipStream_t stream) {
+    if (!pre_act || !w_codes || !neuron_scale_f16 || !out_y || M == 0u || inter == 0u || (hidden & 127u) != 0u)
+        return hipErrorInvalidValue;
+    if ((flags & 1u) == 0u && (inter & 31u) != 0u)
+        return hipErrorInvalidValue;
+    dim3 grid(hidden >> 7u, M);
+    switch (rate_q4) {
+        case  8u: hipLaunchKernelGGL((k_sioq_cpt_i8_sparse_down_gfx115x< 8u, 2u, 2u, 2u, 2u>), grid, 128, 0, stream, pre_act, w_codes, neuron_scale_f16, out_y, M, inter, hidden, flags); break;
+        case  9u: hipLaunchKernelGGL((k_sioq_cpt_i8_sparse_down_gfx115x< 9u, 2u, 2u, 2u, 3u>), grid, 128, 0, stream, pre_act, w_codes, neuron_scale_f16, out_y, M, inter, hidden, flags); break;
+        case 10u: hipLaunchKernelGGL((k_sioq_cpt_i8_sparse_down_gfx115x<10u, 2u, 3u, 2u, 3u>), grid, 128, 0, stream, pre_act, w_codes, neuron_scale_f16, out_y, M, inter, hidden, flags); break;
+        case 11u: hipLaunchKernelGGL((k_sioq_cpt_i8_sparse_down_gfx115x<11u, 2u, 3u, 3u, 3u>), grid, 128, 0, stream, pre_act, w_codes, neuron_scale_f16, out_y, M, inter, hidden, flags); break;
+        case 12u: hipLaunchKernelGGL((k_sioq_cpt_i8_sparse_down_gfx115x<12u, 3u, 3u, 3u, 3u>), grid, 128, 0, stream, pre_act, w_codes, neuron_scale_f16, out_y, M, inter, hidden, flags); break;
+        case 13u: hipLaunchKernelGGL((k_sioq_cpt_i8_sparse_down_gfx115x<13u, 3u, 3u, 3u, 4u>), grid, 128, 0, stream, pre_act, w_codes, neuron_scale_f16, out_y, M, inter, hidden, flags); break;
+        case 14u: hipLaunchKernelGGL((k_sioq_cpt_i8_sparse_down_gfx115x<14u, 3u, 4u, 3u, 4u>), grid, 128, 0, stream, pre_act, w_codes, neuron_scale_f16, out_y, M, inter, hidden, flags); break;
+        case 16u: hipLaunchKernelGGL((k_sioq_cpt_i8_sparse_down_gfx115x<16u, 4u, 4u, 4u, 4u>), grid, 128, 0, stream, pre_act, w_codes, neuron_scale_f16, out_y, M, inter, hidden, flags); break;
+        default: return hipErrorInvalidValue;
+    }
+    return hipGetLastError();
+}

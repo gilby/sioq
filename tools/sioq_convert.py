@@ -81,6 +81,7 @@ SIOQ_TFLAG_MSE_CLIPPED = 1 << 1
 SIOQ_TFLAG_SHARED_MOE_SEED = 1 << 2
 SIOQ_TFLAG_CURVETQ_NOROT = 1 << 3
 SIOQ_TFLAG_SINQ_NORM = 1 << 4
+SIOQ_TFLAG_ROW_CONTIG_RING = 1 << 5
 
 SIOQ_TIER_NATIVE_BF16 = 0
 SIOQ_TIER_NATIVE_FP16 = 1
@@ -101,13 +102,34 @@ SIOQ_TIER_AFFINE_Q8_G64 = 15
 SIOQ_TIER_FP4_HEAD = 16
 SIOQ_TIER_HI8 = 17
 SIOQ_TIER_HSQ4 = 18
-# 19 unassigned
+SIOQ_TIER_SLAB_TRELLIS_I8 = 19
 SIOQ_TIER_FP6_E2M3 = 20
 SIOQ_TIER_AFFINE_Q4_G64 = 21
 SIOQ_TIER_AFFINE_Q6_G64 = 22
 SIOQ_TIER_HI6 = 23
 SIOQ_TIER_HI4 = 24
 SIOQ_TIER_AUX_BLOB = 25
+
+SIOQ_AUX_SUBTYPE_NONE = 0
+SIOQ_AUX_SUBTYPE_DRAFT_VOCAB_MAP = 1
+SIOQ_AUX_SUBTYPE_PLE_TABLE = 2
+SIOQ_AUX_SUBTYPE_EXPERT_SENSITIVITY = 3
+SIOQ_AUX_SUBTYPE_KV_CHANNEL_MEAN = 4
+SIOQ_AUX_FLAG_REQUIRED = 1 << 0
+
+SIOQ_PLE_ENC_BF16 = 0
+SIOQ_PLE_ENC_FP16 = 1
+SIOQ_PLE_ENC_NF4_ROW = 2
+SIOQ_PLE_ENC_I8_ROW = 3
+SIOQ_PLE_MAGIC = 0x31454C50514F4953  # "SIOQPLE1" LE
+SIOQ_PLE_HEADER_VERSION = 1
+
+SIOQ_KV_MEAN_MAGIC = 0x314E4D564B514953  # "SIQKVMN1" LE
+SIOQ_KV_MEAN_HEADER_VERSION = 1
+SIOQ_KV_MEAN_DTYPE_FP16 = 1
+SIOQ_KV_MEAN_DTYPE_FP32 = 2
+SIOQ_KV_MEAN_FLAG_HAS_MU_K = 1 << 0
+SIOQ_KV_MEAN_FLAG_HAS_MU_V = 1 << 1
 
 SIOQ_ABI_DEFAULT = 0
 SIOQ_ABI_APPLE_NAX = 1
@@ -216,6 +238,223 @@ class SioqExpertTierEntry(ctypes.Structure):
 assert ctypes.sizeof(SioqExpertTierEntry) == 32, f"Expected 32B expert entry, got {ctypes.sizeof(SioqExpertTierEntry)}"
 
 
+class SioqSlabDesc(ctypes.Structure):
+    _layout_ = "ms"
+    _pack_ = 1
+    _fields_ = [
+        ("rate_q4", ctypes.c_uint16),
+        ("codebook", ctypes.c_uint16),
+        ("data_bytes", ctypes.c_uint32),
+        ("data_rel_off", ctypes.c_uint64),
+    ]
+
+
+assert ctypes.sizeof(SioqSlabDesc) == 16, f"Expected 16B slab desc, got {ctypes.sizeof(SioqSlabDesc)}"
+
+
+def sioq_ple_row_bytes(enc: int, row_dim: int) -> int:
+    if row_dim <= 0:
+        return 0
+    if enc in (SIOQ_PLE_ENC_BF16, SIOQ_PLE_ENC_FP16):
+        return 0 if row_dim > (0xFFFFFFFF // 2) else row_dim * 2
+    if enc == SIOQ_PLE_ENC_NF4_ROW:
+        return 0 if (row_dim & 1) != 0 else (2 + (row_dim >> 1))
+    if enc == SIOQ_PLE_ENC_I8_ROW:
+        return 0 if row_dim > (0xFFFFFFFF - 2) else (2 + row_dim)
+    return 0
+
+
+def _py_crc32c(data: bytes, init_crc: int = 0) -> int:
+    crc = (~init_crc) & 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            mask = -(crc & 1) & 0xFFFFFFFF
+            crc = (crc >> 1) ^ (0x82F63B78 & mask)
+    return (~crc) & 0xFFFFFFFF
+
+
+def _f32_to_bf16_rne(x: float) -> int:
+    u = struct.unpack("<I", struct.pack("<f", float(x)))[0]
+    if (u & 0x7FFFFFFF) > 0x7F800000:
+        return ((u >> 16) | 0x0040) & 0xFFFF
+    lsb = (u >> 16) & 1
+    u = (u + 0x7FFF + lsb) & 0xFFFFFFFF
+    return (u >> 16) & 0xFFFF
+
+
+def _bf16_to_f32(b: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", (b & 0xFFFF) << 16))[0]
+
+
+def ple_i8_encode_row(row_f32: Sequence[float]) -> bytes:
+    """Encode a 1D float row into SIOQ_PLE_ENC_I8_ROW (2 + dim bytes: LE BF16 absmax + int8 [-127..127])."""
+    dim = len(row_f32)
+    if dim == 0:
+        raise ValueError("row_f32 must be non-empty")
+    amax = 0.0
+    vals: List[float] = []
+    for v in row_f32:
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError("ple_i8_encode_row rejects non-finite input")
+        vals.append(fv)
+        av = abs(fv)
+        if av > amax:
+            amax = av
+    scale_bf16 = _f32_to_bf16_rne(amax) if amax > 0.0 else 0
+    if (scale_bf16 & 0x7F80) == 0x7F80:
+        raise OverflowError("BF16 scale overflow")
+    scale_f32 = _bf16_to_f32(scale_bf16)
+    inv_step = (127.0 / scale_f32) if scale_f32 > 0.0 else 0.0
+    out = bytearray(2 + dim)
+    struct.pack_into("<H", out, 0, scale_bf16)
+    for i, fv in enumerate(vals):
+        if inv_step > 0.0:
+            q = int(round(fv * inv_step))
+            q = -127 if q < -127 else (127 if q > 127 else q)
+        else:
+            q = 0
+        out[2 + i] = q & 0xFF
+    return bytes(out)
+
+
+def ple_i8_decode_row(enc_row: bytes, row_dim: int) -> List[float]:
+    """Decode a SIOQ_PLE_ENC_I8_ROW record back to float32 values; rejects NaN/Inf BF16 scales fail-closed."""
+    if row_dim <= 0 or len(enc_row) < 2 + row_dim:
+        raise ValueError("Invalid SIOQ_PLE_ENC_I8_ROW buffer length")
+    scale_bf16 = struct.unpack_from("<H", enc_row, 0)[0]
+    if (scale_bf16 & 0x7F80) == 0x7F80:
+        raise ValueError("SIOQ_PLE_ENC_I8_ROW scale is NaN or Inf")
+    step = _bf16_to_f32(scale_bf16) / 127.0
+    return [step * struct.unpack_from("<b", enc_row, 2 + i)[0] for i in range(row_dim)]
+
+
+def pack_kv_channel_mean_blob(
+    dtype: int,
+    num_layers: int,
+    num_kv_heads: int,
+    head_dim: int,
+    mu_k: Optional[bytes] = None,
+    mu_v: Optional[bytes] = None,
+) -> bytes:
+    """Pack a CRC32C-sealed SIQKVMN1 optional AUX_BLOB (SIOQ_AUX_SUBTYPE_KV_CHANNEL_MEAN = 4)."""
+    if dtype == SIOQ_KV_MEAN_DTYPE_FP16:
+        elem_b = 2
+    elif dtype == SIOQ_KV_MEAN_DTYPE_FP32:
+        elem_b = 4
+    else:
+        raise ValueError(f"Unsupported KV mean dtype: {dtype}")
+    if num_layers <= 0 or num_kv_heads <= 0 or head_dim <= 0 or (mu_k is None and mu_v is None):
+        raise ValueError("Invalid KV channel mean geometry or empty vectors")
+    one_b = num_layers * num_kv_heads * head_dim * elem_b
+    flags = 0
+    chunks: List[bytes] = []
+    if mu_k is not None:
+        if len(mu_k) != one_b:
+            raise ValueError("mu_k byte length mismatch")
+        flags |= SIOQ_KV_MEAN_FLAG_HAS_MU_K
+        chunks.append(mu_k)
+    if mu_v is not None:
+        if len(mu_v) != one_b:
+            raise ValueError("mu_v byte length mismatch")
+        flags |= SIOQ_KV_MEAN_FLAG_HAS_MU_V
+        chunks.append(mu_v)
+    payload = b"".join(chunks)
+    if dtype == SIOQ_KV_MEAN_DTYPE_FP16:
+        for off in range(0, len(payload), 2):
+            h = struct.unpack_from("<H", payload, off)[0]
+            if (h & 0x7C00) == 0x7C00:
+                raise ValueError("Non-finite FP16 value in KV channel mean payload")
+    else:
+        for off in range(0, len(payload), 4):
+            u = struct.unpack_from("<I", payload, off)[0]
+            if (u & 0x7F800000) == 0x7F800000:
+                raise ValueError("Non-finite FP32 value in KV channel mean payload")
+    payload_crc = _py_crc32c(payload, 0)
+    hdr0 = struct.pack(
+        "<QIIIIIIQII16s",
+        SIOQ_KV_MEAN_MAGIC,
+        SIOQ_KV_MEAN_HEADER_VERSION,
+        dtype,
+        num_layers,
+        num_kv_heads,
+        head_dim,
+        flags,
+        64,
+        payload_crc,
+        0,
+        b"\x00" * 16,
+    )
+    hdr_crc = _py_crc32c(hdr0, 0)
+    hdr = struct.pack(
+        "<QIIIIIIQII16s",
+        SIOQ_KV_MEAN_MAGIC,
+        SIOQ_KV_MEAN_HEADER_VERSION,
+        dtype,
+        num_layers,
+        num_kv_heads,
+        head_dim,
+        flags,
+        64,
+        payload_crc,
+        hdr_crc,
+        b"\x00" * 16,
+    )
+    return hdr + payload
+
+
+def validate_kv_channel_mean_blob(blob: bytes) -> Dict[str, int]:
+    """Fail-closed validator for SIQKVMN1 AUX_BLOB payloads; returns parsed header fields."""
+    if len(blob) < 64:
+        raise ValueError("Truncated SIQKVMN1 header")
+    (
+        magic, version, dtype, num_layers, num_kv_heads, head_dim,
+        flags, data_offset, payload_crc, header_crc, _res,
+    ) = struct.unpack_from("<QIIIIIIQII16s", blob, 0)
+    if magic != SIOQ_KV_MEAN_MAGIC or version != SIOQ_KV_MEAN_HEADER_VERSION:
+        raise ValueError("Bad SIQKVMN1 magic or version")
+    zeroed = bytearray(blob[:64])
+    struct.pack_into("<I", zeroed, 44, 0)
+    if _py_crc32c(bytes(zeroed), 0) != header_crc:
+        raise ValueError("SIQKVMN1 header CRC32C mismatch")
+    if dtype == SIOQ_KV_MEAN_DTYPE_FP16:
+        elem_b = 2
+    elif dtype == SIOQ_KV_MEAN_DTYPE_FP32:
+        elem_b = 4
+    else:
+        raise ValueError("Unsupported SIQKVMN1 dtype")
+    known_flags = SIOQ_KV_MEAN_FLAG_HAS_MU_K | SIOQ_KV_MEAN_FLAG_HAS_MU_V
+    if num_layers == 0 or num_kv_heads == 0 or head_dim == 0 or (flags & ~known_flags) != 0 or (flags & known_flags) == 0:
+        raise ValueError("Invalid SIQKVMN1 dimensions or flags")
+    if data_offset < 64 or (data_offset & 63) != 0 or data_offset > len(blob):
+        raise ValueError("Invalid SIQKVMN1 data_offset")
+    n_vecs = (1 if (flags & SIOQ_KV_MEAN_FLAG_HAS_MU_K) else 0) + (1 if (flags & SIOQ_KV_MEAN_FLAG_HAS_MU_V) else 0)
+    payload_bytes = num_layers * num_kv_heads * head_dim * elem_b * n_vecs
+    if payload_bytes > len(blob) - data_offset:
+        raise ValueError("Truncated SIQKVMN1 payload")
+    payload = blob[data_offset : data_offset + payload_bytes]
+    if _py_crc32c(payload, 0) != payload_crc:
+        raise ValueError("SIQKVMN1 payload CRC32C mismatch")
+    if dtype == SIOQ_KV_MEAN_DTYPE_FP16:
+        for off in range(0, len(payload), 2):
+            if (struct.unpack_from("<H", payload, off)[0] & 0x7C00) == 0x7C00:
+                raise ValueError("Non-finite FP16 value in SIQKVMN1 payload")
+    else:
+        for off in range(0, len(payload), 4):
+            if (struct.unpack_from("<I", payload, off)[0] & 0x7F800000) == 0x7F800000:
+                raise ValueError("Non-finite FP32 value in SIQKVMN1 payload")
+    return {
+        "dtype": dtype,
+        "num_layers": num_layers,
+        "num_kv_heads": num_kv_heads,
+        "head_dim": head_dim,
+        "flags": flags,
+        "data_offset": data_offset,
+        "payload_bytes": payload_bytes,
+    }
+
+
 class SioqTensorDesc(ctypes.Structure):
     _layout_ = "ms"
     _pack_ = 1
@@ -278,6 +517,10 @@ class SioqHessianCfg(ctypes.Structure):
         ("scale_mode", ctypes.c_int),
         ("no_rotation", ctypes.c_bool),
         ("diag_h_out", ctypes.POINTER(ctypes.c_double)),
+        ("use_rot_blocks", ctypes.c_bool),
+        ("rot_in_log2", ctypes.c_uint8),
+        ("rot_out_log2", ctypes.c_uint8),
+        ("row_contig_ring", ctypes.c_bool),
     ]
 
 

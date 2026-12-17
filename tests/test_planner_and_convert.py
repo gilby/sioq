@@ -1511,6 +1511,64 @@ class TestV09UnifiedPackerSageAndRepack(unittest.TestCase):
             finally:
                 lib.sioq_reader_close(rdr)
 
+    def test_v097_slab_ple_i8_and_kv_channel_mean_python_c_parity(self) -> None:
+        import ctypes
+        import struct
+        import sioq_convert as conv
+        import sioq_export as exp_mod
+
+        # 1. Verify SioqSlabDesc 16B packed layout & static-graph exporter fail-closed on tier 19
+        self.assertEqual(ctypes.sizeof(conv.SioqSlabDesc), 16)
+        self.assertEqual(conv.SIOQ_TIER_SLAB_TRELLIS_I8, 19)
+        self.assertIn(conv.SIOQ_TIER_SLAB_TRELLIS_I8, exp_mod.FAMILY_T_TIERS)
+        self.assertEqual(conv.SIOQ_TFLAG_ROW_CONTIG_RING, 1 << 5)
+
+        # 2. Cross-check Python vs C libsioq.dylib for SIOQ_PLE_ENC_I8_ROW = 3
+        self.assertEqual(conv.sioq_ple_row_bytes(conv.SIOQ_PLE_ENC_I8_ROW, 128), 130)
+        self.assertEqual(conv.sioq_ple_row_bytes(conv.SIOQ_PLE_ENC_I8_ROW, 127), 129)
+        rng = random.Random(20260907)
+        row = [rng.gauss(0.0, 0.4) for _ in range(128)]
+        py_enc = conv.ple_i8_encode_row(row)
+        py_dec = conv.ple_i8_decode_row(py_enc, 128)
+        self.assertEqual(len(py_enc), 130)
+
+        lib = conv.load_libsioq()
+        lib.sioq_ple_i8_encode_row.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_uint32, ctypes.c_char_p]
+        lib.sioq_ple_i8_encode_row.restype = ctypes.c_int
+        lib.sioq_ple_i8_decode_row.argtypes = [ctypes.c_char_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_float)]
+        lib.sioq_ple_i8_decode_row.restype = ctypes.c_int
+        c_in = (ctypes.c_float * 128)(*row)
+        c_enc = ctypes.create_string_buffer(130)
+        self.assertEqual(lib.sioq_ple_i8_encode_row(c_in, 128, c_enc), 0)
+        self.assertEqual(c_enc.raw, py_enc)
+        c_dec = (ctypes.c_float * 128)()
+        self.assertEqual(lib.sioq_ple_i8_decode_row(py_enc, 128, c_dec), 0)
+        for a, b in zip(py_dec, c_dec):
+            self.assertAlmostEqual(a, b, places=6)
+
+        with self.assertRaises(ValueError):
+            conv.ple_i8_decode_row(b"\xc1\x7f" + b"\x00" * 128, 128)
+
+        # 3. Cross-check Python vs C libsioq.dylib for SIOQ_AUX_SUBTYPE_KV_CHANNEL_MEAN = 4 ("SIQKVMN1")
+        L, H, D = 2, 2, 8
+        mu_k = struct.pack(f"<{L * H * D}f", *[rng.gauss(0.0, 0.3) for _ in range(L * H * D)])
+        mu_v = struct.pack(f"<{L * H * D}f", *[rng.gauss(0.0, 0.2) for _ in range(L * H * D)])
+        blob = conv.pack_kv_channel_mean_blob(conv.SIOQ_KV_MEAN_DTYPE_FP32, L, H, D, mu_k, mu_v)
+        meta = conv.validate_kv_channel_mean_blob(blob)
+        self.assertEqual(meta["num_layers"], L)
+        self.assertEqual(meta["num_kv_heads"], H)
+        self.assertEqual(meta["head_dim"], D)
+
+        lib.sioq_kv_channel_mean_validate.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+        lib.sioq_kv_channel_mean_validate.restype = ctypes.c_bool
+        self.assertTrue(lib.sioq_kv_channel_mean_validate(blob, len(blob), None))
+
+        bad_blob = bytearray(blob)
+        bad_blob[64] ^= 0x01
+        self.assertFalse(lib.sioq_kv_channel_mean_validate(bytes(bad_blob), len(bad_blob), None))
+        with self.assertRaises(ValueError):
+            conv.validate_kv_channel_mean_blob(bytes(bad_blob))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

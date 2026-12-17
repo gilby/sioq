@@ -170,16 +170,33 @@ class TestSpecSync(unittest.TestCase):
         hdr_scales = parse_c_enum(self.hdr_text, "sioq_scale_mode_t")
         hdr_cbs = parse_c_enum(self.hdr_text, "sioq_codebook_t")
 
-        self.assertEqual(set(hdr_tiers.keys()), set(range(26)) - {19})
+        self.assertEqual(set(hdr_tiers.keys()), set(range(26)))
         self.assertEqual(set(hdr_scales.keys()), set(range(18)))
         self.assertEqual(set(hdr_cbs.keys()), {0, 1, 2, 8})
         hdr_acts = parse_c_enum(self.hdr_text, "sioq_act_mode_t")
         self.assertEqual(set(hdr_acts.keys()), set(range(4)))
+        hdr_aux_sub = parse_c_enum(self.hdr_text, "sioq_aux_subtype_t")
+        self.assertEqual(set(hdr_aux_sub.keys()), set(range(5)))
+        hdr_ple_enc = parse_c_enum(self.hdr_text, "sioq_ple_enc_t")
+        self.assertEqual(set(hdr_ple_enc.keys()), set(range(4)))
+
         zig_acts = parse_zig_enum(self.zig_text, "ActMode")
         self.assertEqual(
             {k: v.removeprefix("SIOQ_ACT_").lower() for k, v in hdr_acts.items()},
             zig_acts,
             "zig/sioq_loader.zig ActMode enum != sioq_format.h",
+        )
+        zig_aux_sub = parse_zig_enum(self.zig_text, "AuxSubtype")
+        self.assertEqual(
+            {k: v.removeprefix("SIOQ_AUX_SUBTYPE_").lower() for k, v in hdr_aux_sub.items()},
+            zig_aux_sub,
+            "zig/sioq_loader.zig AuxSubtype enum != sioq_format.h",
+        )
+        zig_ple_enc = parse_zig_enum(self.zig_text, "PleEncoding")
+        self.assertEqual(
+            {k: v.removeprefix("SIOQ_PLE_ENC_").lower() for k, v in hdr_ple_enc.items()},
+            zig_ple_enc,
+            "zig/sioq_loader.zig PleEncoding enum != sioq_format.h",
         )
         for aid, aname in hdr_acts.items():
             self.assertRegex(
@@ -187,6 +204,37 @@ class TestSpecSync(unittest.TestCase):
                 re.compile(rf"^{re.escape(aname)}\s*=\s*{aid}\b", re.M),
                 f"tools/sioq_convert.py missing or mismatched act_mode {aname} = {aid}",
             )
+        for sid, sname in hdr_aux_sub.items():
+            self.assertRegex(
+                self.conv_text,
+                re.compile(rf"^{re.escape(sname)}\s*=\s*{sid}\b", re.M),
+                f"tools/sioq_convert.py missing or mismatched aux_subtype {sname} = {sid}",
+            )
+        for pid, pname in hdr_ple_enc.items():
+            self.assertRegex(
+                self.conv_text,
+                re.compile(rf"^{re.escape(pname)}\s*=\s*{pid}\b", re.M),
+                f"tools/sioq_convert.py missing or mismatched ple_enc {pname} = {pid}",
+            )
+        # Tensor flags parity across header, Python, and Zig
+        for m in re.finditer(r"^#define\s+(SIOQ_TFLAG_[A-Z0-9_]+)\s+\(1u?\s*<<\s*(\d+)\)", self.hdr_text, re.M):
+            tname, tbit = m.group(1), int(m.group(2))
+            self.assertRegex(
+                self.conv_text,
+                re.compile(rf"^{re.escape(tname)}\s*=\s*1\s*<<\s*{tbit}\b", re.M),
+                f"tools/sioq_convert.py missing or mismatched {tname} = 1 << {tbit}",
+            )
+            zig_tname = tname.removeprefix("SIOQ_TFLAG_")
+            self.assertRegex(
+                self.zig_text,
+                re.compile(rf"pub const {re.escape(zig_tname)}: u8 = 1 << {tbit};", re.M),
+                f"zig/sioq_loader.zig missing or mismatched TensorFlags.{zig_tname} = 1 << {tbit}",
+            )
+        # Verify v0.9.7 structs/constants documented in SPEC.md
+        self.assertIn("sioq_slab_desc_t", self.spec_text)
+        self.assertIn("SIOQ_PLE_ENC_I8_ROW", self.spec_text)
+        self.assertIn("SIOQ_AUX_SUBTYPE_KV_CHANNEL_MEAN", self.spec_text)
+        self.assertIn("sioq_kv_channel_mean_header_t", self.spec_text)
 
         # 1. SPEC.md §2.1 / §2.2 / §2.3 exact 1:1 registry parity
         spec_tiers = parse_spec_table_id_const(self.spec_text, "### 2.1 Tensor Tier Registry", "SIOQ_TIER_")

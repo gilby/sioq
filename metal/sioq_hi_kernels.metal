@@ -4512,3 +4512,199 @@ template [[host_name("k_sioq_cpt_i8_decode_stripe32_r10")]] [[kernel]] void k_si
 template [[host_name("k_sioq_cpt_i8_decode_stripe32_r12")]] [[kernel]] void k_sioq_cpt_i8_decode_stripe32_mr<12u, 3u, 3u, 3u, 3u>(const device int8_t*, const device float*, const device uint32_t*, const device uint8_t*, device float*, constant SioqV09GemmArgs&, uint3, uint, uint);
 template [[host_name("k_sioq_cpt_i8_decode_stripe32_r14")]] [[kernel]] void k_sioq_cpt_i8_decode_stripe32_mr<14u, 3u, 4u, 3u, 4u>(const device int8_t*, const device float*, const device uint32_t*, const device uint8_t*, device float*, constant SioqV09GemmArgs&, uint3, uint, uint);
 template [[host_name("k_sioq_cpt_i8_decode_stripe32_r16")]] [[kernel]] void k_sioq_cpt_i8_decode_stripe32_mr<16u, 4u, 4u, 4u, 4u>(const device int8_t*, const device float*, const device uint32_t*, const device uint8_t*, device float*, constant SioqV09GemmArgs&, uint3, uint, uint);
+
+/* =========================================================================
+ * SiOQ v0.9.7 CVQ W4: Activation-Folded Sparse ReLU^2 down_proj Row-Compacting
+ *                     CPT-I8 Trellis Kernel (Metal NAX / SIMD, 0-ULP Class A)
+ * -------------------------------------------------------------------------
+ * Neuron-major W_down_T [inter x hidden] (a.N = hidden, a.K = inter, a.M = M).
+ *   - a.rate_q4 bit 0: 1 = SIOQ_TFLAG_ROW_CONTIG_RING, 0 = stripe32
+ *   - a.rate_q4 bit 1: 1 = apply ReLU^2(x) = max(x,0)^2, 0 = pre-ReLU^2 act
+ * Stage 1: Deterministic ascending active-row scan + per-neuron scale fold + INT8 quant
+ * Stage 2: Compacted 32-active-row CPT-I8 ring128 decode into transposed tg_w_T[128][32]
+ * Stage 3: Dense INT8xINT8->INT32 char4 accumulate (0-ULP bit-exact vs dense CPU ref)
+ * ========================================================================= */
+template <uint NW, uint P0, uint P1, uint P2, uint P3>
+[[kernel]] void k_sioq_cpt_i8_sparse_down_nax(
+    const device float*    pre_act          [[buffer(0)]],
+    const device uint32_t* w_codes          [[buffer(1)]],
+    const device half*     neuron_scale_f16 [[buffer(2)]],
+    device float*          out_y            [[buffer(3)]],
+    constant SioqV09GemmArgs& a             [[buffer(4)]],
+    uint3 tgid                              [[threadgroup_position_in_grid]],
+    uint  sg                                [[simdgroup_index_in_threadgroup]],
+    uint  lane                              [[thread_index_in_simdgroup]]) {
+  const uint kb = tgid.x;
+  const uint m  = tgid.y;
+  const uint H  = a.N;
+  const uint I  = a.K;
+  const uint nb = H >> 7u;
+  if (m >= a.M || kb >= nb) return;
+
+  const uint t = sg * 32u + lane;
+  const bool row_contig  = (a.rate_q4 & 1u) != 0u;
+  const bool apply_relu2 = (a.rate_q4 & 2u) != 0u;
+  constexpr uint TOTAL_BITS = NW * 32u;
+  constexpr uint STEP4 = P0 + P1 + P2 + P3;
+  constexpr uint P[4] = { P0, P1, P2, P3 };
+  constexpr uint SG_WORDS = NW * 32u;
+
+  threadgroup int8_t   tg_lut[64];
+  threadgroup float    tg_max[128];
+  threadgroup uint32_t tg_act_idx[160];
+  threadgroup int8_t   tg_act_q[160];
+  threadgroup uint32_t tg_sg_cnt[4];
+  threadgroup int8_t   tg_w_T[128][32];
+
+  if (t < 64u) tg_lut[t] = SIOQ_V093_CPT_LUT_I8[t];
+
+  const device float* xrow = pre_act + size_t(m) * I;
+
+  /* Pass 1: Parallel per-token amax over activation-folded active neurons */
+  float local_max = 0.0f;
+  for (uint i = t; i < I; i += 128u) {
+    const float raw = xrow[i];
+    if (raw > 0.0f) {
+      const float av = apply_relu2 ? (raw * raw) : raw;
+      if (av > 0.0f) {
+        const float v = metal::fabs(av * float(neuron_scale_f16[i]));
+        if (v > local_max) local_max = v;
+      }
+    }
+  }
+  tg_max[t] = local_max;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+    if (t < stride && tg_max[t + stride] > tg_max[t]) {
+      tg_max[t] = tg_max[t + stride];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const float amax = tg_max[0];
+  if (!(amax > 1e-12f)) {
+    out_y[size_t(m) * H + kb * 128u + t] = 0.0f;
+    return;
+  }
+
+  const float a_scale = amax / 127.0f;
+  const float inv_sc  = 127.0f / amax;
+  int32_t acc_i32 = 0;
+
+  /* Pass 2: 128-thread parallel SIMD prefix-sum compaction (deterministic ascending order) */
+  uint cursor = 0u;
+  uint n_pend = 0u;
+  while (cursor < I || n_pend > 0u) {
+    while (n_pend < 32u && cursor < I) {
+      const uint i = cursor + t;
+      bool is_act = false;
+      int8_t qv = 0;
+      if (i < I) {
+        const float raw = xrow[i];
+        if (raw > 0.0f) {
+          const float av = apply_relu2 ? (raw * raw) : raw;
+          if (av > 0.0f) {
+            is_act = true;
+            const float v = av * float(neuron_scale_f16[i]);
+            qv = int8_t(metal::clamp(metal::rint(v * inv_sc), -127.0f, 127.0f));
+          }
+        }
+      }
+      const uint f_u = is_act ? 1u : 0u;
+      const uint lane_off = simd_prefix_exclusive_sum(f_u);
+      const uint sg_tot   = simd_sum(f_u);
+      if (lane == 0u) tg_sg_cnt[sg] = sg_tot;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      uint sg_base = 0u;
+      for (uint s = 0u; s < sg; ++s) sg_base += tg_sg_cnt[s];
+      const uint chunk_tot = tg_sg_cnt[0] + tg_sg_cnt[1] + tg_sg_cnt[2] + tg_sg_cnt[3];
+      if (is_act) {
+        const uint dst = n_pend + sg_base + lane_off;
+        tg_act_idx[dst] = i;
+        tg_act_q[dst]   = qv;
+      }
+      n_pend += chunk_tot;
+      cursor += 128u;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (n_pend == 0u) break;
+
+    uint consumed = 0u;
+    while (consumed < n_pend && (n_pend - consumed >= 32u || cursor >= I)) {
+      const uint n_buf = metal::min(32u, n_pend - consumed);
+
+      /* Compacted parallel decode: 4 threads per active row (each unpacks 32 weights) */
+      const uint u_row = t >> 2u;
+      const uint q_blk = t & 3u;
+      if (u_row < n_buf) {
+        const uint row = tg_act_idx[consumed + u_row];
+        uint32_t w[NW];
+        if (row_contig) {
+          const device uint32_t* rp = w_codes + (size_t(row) * nb + kb) * NW;
+          HINT_UNROLL
+          for (uint k = 0u; k < NW; ++k) w[k] = rp[k];
+        } else {
+          const uint sg_row = row >> 5u;
+          const uint w_lane = row & 31u;
+          sioq_v097_load_stripe_words<NW>(w_codes + (size_t(sg_row) * nb + kb) * SG_WORDS, w_lane, w);
+        }
+        const uint g0 = q_blk * 8u;
+        HINT_UNROLL
+        for (uint gd = 0u; gd < 8u; ++gd) {
+          uint base_eb = (g0 + gd) * STEP4;
+          const uint h0 = (g0 + gd) * 4u;
+          HINT_UNROLL
+          for (uint j = 0u; j < 4u; ++j) {
+            base_eb += P[j];
+            const uint bp = TOTAL_BITS - base_eb;
+            const uint wi = bp >> 5u;
+            const uint bo = bp & 31u;
+            uint val = w[wi] >> bo;
+            if (bo > 16u) {
+              const uint wi1 = (wi + 1u < NW) ? (wi + 1u) : 0u;
+              val |= w[wi1] << (32u - bo);
+            }
+            tg_w_T[h0 + j][u_row] = tg_lut[sioq_v093_cpt_idx(uint16_t(val & 0xFFFFu))];
+          }
+        }
+      } else {
+        const uint h0 = q_blk * 32u;
+        HINT_UNROLL
+        for (uint j = 0u; j < 32u; ++j) tg_w_T[h0 + j][u_row] = 0;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      /* Dense INT8xINT8->INT32 accumulation for hidden channel h = kb*128 + t */
+      const threadgroup char4* wq4 = (const threadgroup char4*)tg_w_T[t];
+      HINT_UNROLL
+      for (uint g = 0u; g < 8u; ++g) {
+        const uint u0 = g * 4u;
+        const int32_t a0 = (u0 + 0u < n_buf) ? int32_t(tg_act_q[consumed + u0 + 0u]) : 0;
+        const int32_t a1 = (u0 + 1u < n_buf) ? int32_t(tg_act_q[consumed + u0 + 1u]) : 0;
+        const int32_t a2 = (u0 + 2u < n_buf) ? int32_t(tg_act_q[consumed + u0 + 2u]) : 0;
+        const int32_t a3 = (u0 + 3u < n_buf) ? int32_t(tg_act_q[consumed + u0 + 3u]) : 0;
+        const char4 wv = wq4[g];
+        acc_i32 += a0 * int32_t(wv.x) + a1 * int32_t(wv.y)
+                 + a2 * int32_t(wv.z) + a3 * int32_t(wv.w);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      consumed += n_buf;
+    }
+    const uint rem = n_pend - consumed;
+    if (rem > 0u) {
+      if (t < rem) {
+        tg_act_idx[t] = tg_act_idx[consumed + t];
+        tg_act_q[t]   = tg_act_q[consumed + t];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    n_pend = rem;
+  }
+
+  out_y[size_t(m) * H + kb * 128u + t] = float(acc_i32) * a_scale;
+}
+
+template [[host_name("k_sioq_cpt_i8_sparse_down_nax_r8")]]  [[kernel]] void k_sioq_cpt_i8_sparse_down_nax< 8u, 2u, 2u, 2u, 2u>(const device float*, const device uint32_t*, const device half*, device float*, constant SioqV09GemmArgs&, uint3, uint, uint);
+template [[host_name("k_sioq_cpt_i8_sparse_down_nax_r10")]] [[kernel]] void k_sioq_cpt_i8_sparse_down_nax<10u, 2u, 3u, 2u, 3u>(const device float*, const device uint32_t*, const device half*, device float*, constant SioqV09GemmArgs&, uint3, uint, uint);
+template [[host_name("k_sioq_cpt_i8_sparse_down_nax_r12")]] [[kernel]] void k_sioq_cpt_i8_sparse_down_nax<12u, 3u, 3u, 3u, 3u>(const device float*, const device uint32_t*, const device half*, device float*, constant SioqV09GemmArgs&, uint3, uint, uint);
+template [[host_name("k_sioq_cpt_i8_sparse_down_nax_r14")]] [[kernel]] void k_sioq_cpt_i8_sparse_down_nax<14u, 3u, 4u, 3u, 4u>(const device float*, const device uint32_t*, const device half*, device float*, constant SioqV09GemmArgs&, uint3, uint, uint);
+template [[host_name("k_sioq_cpt_i8_sparse_down_nax_r16")]] [[kernel]] void k_sioq_cpt_i8_sparse_down_nax<16u, 4u, 4u, 4u, 4u>(const device float*, const device uint32_t*, const device half*, device float*, constant SioqV09GemmArgs&, uint3, uint, uint);

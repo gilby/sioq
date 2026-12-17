@@ -1194,8 +1194,578 @@ static void test_v096_hardening_adversarial(void) {
     free(prq_c); free(prq_s); free(q8_c); free(q8_sb);
 }
 
+static double snr_db_f32(const float *ref, const float *est, size_t n) {
+    double sig = 0.0, err = 0.0;
+    for (size_t i = 0u; i < n; ++i) {
+        const double a = (double)ref[i];
+        const double d = a - (double)est[i];
+        sig += a * a;
+        err += d * d;
+    }
+    return (err > 1e-30 && sig > 0.0) ? (10.0 * log10(sig / err)) : 99.0;
+}
+
+/* =========================================================================
+ * v0.9.7 CVQ W4: Sparse ReLU^2 down_proj Row-Compacting Trellis & 1-Sided FWHT
+ * ========================================================================= */
+static void test_v097_cvq_w4_sparse_relu2_and_1sided(void) {
+    uint64_t rng = 0x2026090704ULL;
+
+    /* 1. Bijective stripe32 <-> SIOQ_TFLAG_ROW_CONTIG_RING roundtrip across rates */
+    const sioq_rate_q4_t rates[5] = { SIOQ_RATE_200, SIOQ_RATE_250, SIOQ_RATE_300, SIOQ_RATE_350, SIOQ_RATE_400 };
+    for (size_t ri = 0u; ri < 5u; ++ri) {
+        const uint32_t R = 128u, C = 256u;
+        const size_t bytes = (size_t)(R >> 5u) * (size_t)(C >> 7u) * sioq_ring128_group_bytes(rates[ri]);
+        uint8_t *orig = (uint8_t *)malloc(bytes);
+        uint8_t *rc   = (uint8_t *)malloc(bytes);
+        uint8_t *back = (uint8_t *)malloc(bytes);
+        CHECK(orig && rc && back, "w4 ring contig alloc");
+        for (size_t i = 0u; i < bytes; ++i) orig[i] = (uint8_t)(rng_next(&rng) & 0xFFu);
+        CHECK(sioq_ring128_stripe32_to_row_contig(orig, R, C, rates[ri], rc) == SIOQ_OK, "stripe32->rc");
+        CHECK(sioq_ring128_row_contig_to_stripe32(rc, R, C, rates[ri], back) == SIOQ_OK, "rc->stripe32");
+        CHECK(memcmp(orig, back, bytes) == 0, "stripe32<->rc must be bit-exact (rate=%u)", (unsigned)rates[ri]);
+        free(orig); free(rc); free(back);
+    }
+
+    /* 2. 1-sided output-only rotation (rot_in_log2=0, rot_out_log2=7 under SIOQ_ROT_HWIDE)
+     *    in BOTH g128_ex and 2-sided Hessian LDLQ (sioq_hessian_quantize_matrix_ex) */
+    {
+        const uint32_t R = 128u, C = 256u;
+        float *W = (float *)malloc((size_t)R * C * sizeof(float));
+        float *W_dec1 = (float *)malloc((size_t)R * C * sizeof(float));
+        float *W_dec2 = (float *)malloc((size_t)R * C * sizeof(float));
+        double *H_in  = (double *)calloc((size_t)C * C, sizeof(double));
+        double *H_out = (double *)calloc((size_t)R * R, sizeof(double));
+        for (size_t i = 0u; i < (size_t)R * C; ++i) W[i] = rng_gauss(&rng) * 0.1f;
+        for (uint32_t c = 0u; c < C; ++c) H_in[(size_t)c * C + c] = 1.0 + 0.01 * (double)(c & 15u);
+        for (uint32_t r = 0u; r < R; ++r) H_out[(size_t)r * R + r] = 1.0 + 0.02 * (double)(r & 7u);
+
+        sioq_trellis_cfg_t tcfg = {
+            .rate_q4 = SIOQ_RATE_300, .state_bits = 12u, .codebook = SIOQ_CB_CPT_I8,
+            .open_chain = false, .max_closures = 2u, .scale_override = 0.0f
+        };
+        const size_t cbytes = (size_t)(R >> 5u) * (size_t)(C >> 7u) * sioq_ring128_group_bytes(tcfg.rate_q4);
+        const size_t sbytes = sioq_trellis_g128_scale_bytes(R, C, SIOQ_SCALE_TRELLIS_ROW_U4_G128);
+        uint8_t *codes1 = (uint8_t *)malloc(cbytes);
+        uint8_t *sc1    = (uint8_t *)malloc(sbytes);
+        uint8_t *codes2 = (uint8_t *)malloc(cbytes);
+        uint8_t *sc2    = (uint8_t *)malloc(sbytes);
+
+        sioq_trellis_stats_t st1;
+        CHECK(sioq_trellis_encode_matrix_g128_ex(
+                  W, NULL, R, C, &tcfg, SIOQ_SCALE_TRELLIS_ROW_U4_G128,
+                  SIOQ_ROT_HWIDE, 0u, 7u, 0x1111ULL, 0x2222ULL, true,
+                  codes1, sc1, &st1) == SIOQ_OK, "1-sided g128_ex row_contig encode");
+        CHECK(sioq_trellis_decode_matrix_g128_ex(
+                  codes1, sc1, R, C, &tcfg, SIOQ_SCALE_TRELLIS_ROW_U4_G128,
+                  SIOQ_ROT_HWIDE, 0u, 7u, 0x1111ULL, 0x2222ULL, true,
+                  W_dec1) == SIOQ_OK, "1-sided g128_ex row_contig decode");
+        const double snr1 = snr_db_f32(W, W_dec1, (size_t)R * C);
+        CHECK(snr1 > 14.0, "1-sided g128_ex SNR %.2f dB too low", snr1);
+
+        sioq_hessian_cfg_t hcfg = {
+            .damp_ratio = 0.01f, .use_block_ldl = true, .num_passes = 2u,
+            .scale_mode = SIOQ_SCALE_TRELLIS_ROW_U4_G128, .no_rotation = false,
+            .diag_h_out = NULL, .use_rot_blocks = true, .rot_in_log2 = 0u,
+            .rot_out_log2 = 7u, .row_contig_ring = true
+        };
+        sioq_hessian_stats_t hst;
+        CHECK(sioq_hessian_quantize_matrix_ex(
+                  W, H_in, H_out, R, C, &tcfg, &hcfg, 0x1111ULL, 0x2222ULL,
+                  codes2, sc2, NULL, &hst) == SIOQ_OK, "1-sided Hessian LDLQ row_contig encode");
+        CHECK(sioq_trellis_decode_matrix_g128_ex(
+                  codes2, sc2, R, C, &tcfg, SIOQ_SCALE_TRELLIS_ROW_U4_G128,
+                  SIOQ_ROT_HWIDE, 0u, 7u, 0x1111ULL, 0x2222ULL, true,
+                  W_dec2) == SIOQ_OK, "1-sided Hessian LDLQ row_contig decode");
+        const double snr2 = snr_db_f32(W, W_dec2, (size_t)R * C);
+        CHECK(snr2 > 14.0, "1-sided Hessian LDLQ SNR %.2f dB too low", snr2);
+
+        free(W); free(W_dec1); free(W_dec2); free(H_in); free(H_out);
+        free(codes1); free(sc1); free(codes2); free(sc2);
+    }
+
+    /* 3. 0-ULP bit-exact parity of sioq_cpt_i8_sparse_down_f32 vs dense CPU sioq_trellis_decode + ReLU^2
+     *    at 50%, 85%, 93%, and 100% (all-zero) sparsity (both FP32 folded & Class-A INT8 modes,
+     *    both row_contig_ring and stripe32, and with 1-sided output-only inverse FWHT-128!) */
+    {
+        const uint32_t M = 4u, I = 128u, H = 256u;
+        const uint32_t nb = H >> 7u;
+        sioq_trellis_cfg_t tcfg = {
+            .rate_q4 = SIOQ_RATE_300, .state_bits = 12u, .codebook = SIOQ_CB_CPT_I8,
+            .open_chain = false, .max_closures = 2u, .scale_override = 0.0f
+        };
+        const uint32_t nw = (uint32_t)tcfg.rate_q4;
+        const size_t code_bytes = (size_t)(I >> 5u) * (size_t)nb * sioq_ring128_group_bytes(tcfg.rate_q4);
+
+        float *W_raw = (float *)malloc((size_t)I * H * sizeof(float));
+        uint16_t *n_sc_f16 = (uint16_t *)malloc((size_t)I * sizeof(uint16_t));
+        uint8_t *w_rc  = (uint8_t *)malloc(code_bytes);
+        uint8_t *w_str = (uint8_t *)malloc(code_bytes);
+        float *lut12   = (float *)malloc(4096u * sizeof(float));
+        float *W_i8_f  = (float *)malloc((size_t)I * H * sizeof(float));
+        int8_t *W_i8   = (int8_t *)malloc((size_t)I * H);
+        sioq_codebook_fill_lut12(SIOQ_CB_CPT_I8, lut12);
+
+        for (uint32_t i = 0u; i < I; ++i) {
+            float ss = 0.0f;
+            for (uint32_t h = 0u; h < H; ++h) {
+                float v = rng_gauss(&rng) * 0.08f;
+                W_raw[(size_t)i * H + h] = v;
+                ss += v * v;
+            }
+            const float sc = sqrtf(ss / (float)H) / 36.0f + 1e-4f;
+            n_sc_f16[i] = sioq_f32_to_f16(sc);
+            const float sc_q = sioq_f16_to_f32(n_sc_f16[i]);
+            for (uint32_t kb = 0u; kb < nb; ++kb) {
+                uint32_t rw[20u];
+                uint16_t seed = 0u;
+                bool closed = false;
+                CHECK(sioq_trellis_encode_128(W_raw + (size_t)i * H + (size_t)kb * 128u,
+                                              &tcfg, lut12, sc_q, rw, &seed, &closed) == SIOQ_OK, "enc sparse ring");
+                memcpy(w_rc + ((size_t)i * nb + kb) * (size_t)nw * sizeof(uint32_t),
+                       rw, (size_t)nw * sizeof(uint32_t));
+                /* Dense reference decode via sioq_trellis_decode_128 (unit scale -> exact int8 codes) */
+                CHECK(sioq_trellis_decode_128(rw, 0u, &tcfg, lut12, 1.0f,
+                                              W_i8_f + (size_t)i * H + (size_t)kb * 128u) == SIOQ_OK, "dec dense ring");
+                for (uint32_t j = 0u; j < 128u; ++j) {
+                    W_i8[(size_t)i * H + (size_t)kb * 128u + j] = (int8_t)rintf(W_i8_f[(size_t)i * H + (size_t)kb * 128u + j]);
+                }
+            }
+        }
+        CHECK(sioq_ring128_row_contig_to_stripe32(w_rc, I, H, tcfg.rate_q4, w_str) == SIOQ_OK, "rc->stripe32");
+
+        const float sparsities[4] = { 0.50f, 0.85f, 0.93f, 1.00f };
+        float *pre_act     = (float *)malloc((size_t)M * I * sizeof(float));
+        float *y_dense_fp  = (float *)malloc((size_t)M * H * sizeof(float));
+        float *y_dense_i8  = (float *)malloc((size_t)M * H * sizeof(float));
+        float *y_sparse_rc = (float *)malloc((size_t)M * H * sizeof(float));
+        float *y_sparse_st = (float *)malloc((size_t)M * H * sizeof(float));
+        float *signs_out   = (float *)malloc((size_t)H * sizeof(float));
+        const uint64_t seed_out = 0x55667788ULL;
+        sioq_gen_signs(seed_out, H, signs_out);
+
+        for (size_t si = 0u; si < 4u; ++si) {
+            const float sp = sparsities[si];
+            for (uint32_t m = 0u; m < M; ++m) {
+                for (uint32_t i = 0u; i < I; ++i) {
+                    if (sp >= 1.0f) {
+                        pre_act[(size_t)m * I + i] = -fabsf(rng_gauss(&rng)) - 0.01f; /* 100% inactive after ReLU^2 */
+                    } else {
+                        const float u = (float)((double)(rng_next(&rng) >> 11u) * (1.0 / 9007199254740992.0));
+                        pre_act[(size_t)m * I + i] = (u < sp) ? (-fabsf(rng_gauss(&rng))) : (fabsf(rng_gauss(&rng)) + 0.05f);
+                    }
+                }
+            }
+
+            /* Dense CPU reference (sioq_trellis_decode + ReLU^2 + 1-sided inverse FWHT-128) */
+            for (uint32_t m = 0u; m < M; ++m) {
+                float *ydf = y_dense_fp + (size_t)m * H;
+                float *ydi = y_dense_i8 + (size_t)m * H;
+                memset(ydf, 0, (size_t)H * sizeof(float));
+                memset(ydi, 0, (size_t)H * sizeof(float));
+                float amax = 0.0f;
+                float scaled_all[128];
+                for (uint32_t i = 0u; i < I; ++i) {
+                    const float raw = pre_act[(size_t)m * I + i];
+                    const float r2  = (raw > 0.0f) ? (raw * raw) : 0.0f;
+                    const float v   = r2 * sioq_f16_to_f32(n_sc_f16[i]);
+                    scaled_all[i] = v;
+                    if (fabsf(v) > amax) amax = fabsf(v);
+                    if (r2 > 0.0f) {
+                        for (uint32_t h = 0u; h < H; ++h) {
+                            ydf[h] += v * W_i8_f[(size_t)i * H + h];
+                        }
+                    }
+                }
+                if (amax > 1e-12f) {
+                    const float a_scale = amax / 127.0f;
+                    const float inv_sc  = 127.0f / amax;
+                    int8_t aq[128];
+                    for (uint32_t i = 0u; i < I; ++i) {
+                        int q = (int)rintf(scaled_all[i] * inv_sc);
+                        if (q > 127) q = 127;
+                        if (q < -127) q = -127;
+                        aq[i] = (int8_t)q;
+                    }
+                    for (uint32_t h = 0u; h < H; ++h) {
+                        int32_t acc = 0;
+                        for (uint32_t i = 0u; i < I; ++i) acc += (int32_t)aq[i] * (int32_t)W_i8[(size_t)i * H + h];
+                        ydi[h] = (float)acc * a_scale;
+                    }
+                }
+                for (uint32_t kb = 0u; kb < nb; ++kb) {
+                    sioq_fwht128_1d(ydf + (size_t)kb * 128u);
+                    sioq_fwht128_1d(ydi + (size_t)kb * 128u);
+                }
+                for (uint32_t h = 0u; h < H; ++h) {
+                    const float vf = ydf[h] * signs_out[h];
+                    const float vi = ydi[h] * signs_out[h];
+                    ydf[h] = (vf == 0.0f) ? 0.0f : vf;
+                    ydi[h] = (vi == 0.0f) ? 0.0f : vi;
+                }
+            }
+
+            /* 3a. Exact FP32 activation-folded sparse (row_contig + stripe32): 0-ULP memcmp == 0! */
+            uint64_t act_cnt = 0ULL;
+            CHECK(sioq_cpt_i8_sparse_down_f32(pre_act, w_rc, n_sc_f16, M, I, H, tcfg.rate_q4, tcfg.state_bits,
+                                              true, true, false, true, seed_out, y_sparse_rc, &act_cnt) == SIOQ_OK,
+                  "sparse FP32 rc (sp=%.2f)", sp);
+            CHECK(sioq_cpt_i8_sparse_down_f32(pre_act, w_str, n_sc_f16, M, I, H, tcfg.rate_q4, tcfg.state_bits,
+                                              false, true, false, true, seed_out, y_sparse_st, NULL) == SIOQ_OK,
+                  "sparse FP32 stripe32 (sp=%.2f)", sp);
+            CHECK(memcmp(y_dense_fp, y_sparse_rc, (size_t)M * H * sizeof(float)) == 0,
+                  "0-ULP FP32 row_contig mismatch at sparsity %.0f%%", sp * 100.0f);
+            CHECK(memcmp(y_dense_fp, y_sparse_st, (size_t)M * H * sizeof(float)) == 0,
+                  "0-ULP FP32 stripe32 mismatch at sparsity %.0f%%", sp * 100.0f);
+            if (sp >= 1.0f) {
+                CHECK(act_cnt == 0ULL, "100%% sparsity must have 0 active neurons");
+            }
+
+            /* 3b. Class-A INT8xINT8->INT32 sparse (row_contig + stripe32): 0-ULP memcmp == 0! */
+            CHECK(sioq_cpt_i8_sparse_down_f32(pre_act, w_rc, n_sc_f16, M, I, H, tcfg.rate_q4, tcfg.state_bits,
+                                              true, true, true, true, seed_out, y_sparse_rc, NULL) == SIOQ_OK,
+                  "sparse INT8 rc (sp=%.2f)", sp);
+            CHECK(sioq_cpt_i8_sparse_down_f32(pre_act, w_str, n_sc_f16, M, I, H, tcfg.rate_q4, tcfg.state_bits,
+                                              false, true, true, true, seed_out, y_sparse_st, NULL) == SIOQ_OK,
+                  "sparse INT8 stripe32 (sp=%.2f)", sp);
+            CHECK(memcmp(y_dense_i8, y_sparse_rc, (size_t)M * H * sizeof(float)) == 0,
+                  "0-ULP INT8 row_contig mismatch at sparsity %.0f%%", sp * 100.0f);
+            CHECK(memcmp(y_dense_i8, y_sparse_st, (size_t)M * H * sizeof(float)) == 0,
+                  "0-ULP INT8 stripe32 mismatch at sparsity %.0f%%", sp * 100.0f);
+        }
+
+        free(W_raw); free(n_sc_f16); free(w_rc); free(w_str); free(lut12);
+        free(W_i8_f); free(W_i8); free(pre_act); free(y_dense_fp); free(y_dense_i8);
+        free(y_sparse_rc); free(y_sparse_st); free(signs_out);
+    }
+
+    printf("[PASS] v0.9.7 CVQ W4: ROW_CONTIG_RING, 1-sided FWHT (g128 & 2-sided LDLQ), 0-ULP sparse ReLU^2 @ 50/85/93/100%%\n");
+}
+
+/* =========================================================================
+ * v0.9.7 CVQ W5: SIOQ_TIER_SLAB_TRELLIS_I8 (19) Encode/Decode, Repack & Fuzz
+ * ========================================================================= */
+static void test_v097_cvq_w5_slab_trellis_i8(void) {
+    uint64_t rng = 0x2026090705ULL;
+    const uint32_t R = 512u, C = 256u; /* 4 slabs of 128 neurons */
+    const uint32_t S = R >> 7u;
+    const uint16_t rates[4] = { SIOQ_RATE_200, SIOQ_RATE_250, SIOQ_RATE_300, SIOQ_RATE_400 };
+    const uint16_t cbs[4]   = { SIOQ_CB_CPT_I8, SIOQ_CB_CPT_I8, SIOQ_CB_POP25, SIOQ_CB_CPT_I8 };
+
+    float *W     = (float *)malloc((size_t)R * C * sizeof(float));
+    float *W_dec = (float *)malloc((size_t)R * C * sizeof(float));
+    for (size_t i = 0u; i < (size_t)R * C; ++i) W[i] = rng_gauss(&rng) * 0.1f;
+
+    const size_t data_bytes = sioq_slab_trellis_total_data_bytes(R, C, rates);
+    CHECK(data_bytes > 0u, "slab total_data_bytes must be > 0");
+    const size_t sc_bytes = sioq_trellis_g128_scale_bytes(R, C, SIOQ_SCALE_TRELLIS_ROW_U4_G128);
+    uint8_t *data   = (uint8_t *)malloc(data_bytes);
+    uint8_t *scales = (uint8_t *)malloc(sc_bytes);
+    sioq_slab_desc_t slabs[4];
+    sioq_trellis_stats_t st;
+
+    CHECK(sioq_slab_trellis_encode(W, R, C, rates, cbs, 12u, SIOQ_SCALE_TRELLIS_ROW_U4_G128,
+                                   SIOQ_ROT_H128, 7u, 7u, 0xAAAAULL, 0xBBBBULL, false,
+                                   data, data_bytes, scales, slabs, &st) == SIOQ_OK, "slab encode");
+    CHECK(sioq_slab_trellis_validate(slabs, S, R, C, (uint64_t)data_bytes) == SIOQ_OK, "slab validate");
+    CHECK(sioq_slab_trellis_decode(data, data_bytes, scales, slabs, S, R, C, 12u,
+                                   SIOQ_SCALE_TRELLIS_ROW_U4_G128, SIOQ_ROT_H128, 7u, 7u,
+                                   0xAAAAULL, 0xBBBBULL, false, W_dec) == SIOQ_OK, "slab decode");
+    const double snr = snr_db_f32(W, W_dec, (size_t)R * C);
+    CHECK(snr > 12.5, "SLAB_TRELLIS_I8 heterogeneous SNR %.2f dB too low", snr);
+
+    /* Container roundtrip + cross-ABI repack + invariant weights_sha256 + fail-closed v0.8 reader */
+    const char *dir_can = "/tmp/sioq_v097_slab_can";
+    const char *dir_nax = "/tmp/sioq_v097_slab_nax";
+    const char *dir_sm  = "/tmp/sioq_v097_slab_sm12x";
+    if (system("rm -rf /tmp/sioq_v097_slab_can /tmp/sioq_v097_slab_nax /tmp/sioq_v097_slab_sm12x") != 0) {}
+
+    sioq_writer_t *w = NULL;
+    CHECK(sioq_writer_open(dir_can, SIOQ_PROFILE_P1_TRELLIS, 0ULL, &w) == SIOQ_OK, "slab writer open");
+    CHECK(sioq_writer_set_layout_abi(w, SIOQ_ABI_CANONICAL, 4096u) == SIOQ_OK, "slab set canonical");
+    sioq_tensor_desc_t td;
+    memset(&td, 0, sizeof(td));
+    snprintf(td.name, sizeof(td.name), "layers.0.mlp.up_proj");
+    td.tier = SIOQ_TIER_SLAB_TRELLIS_I8;
+    td.act_mode = SIOQ_ACT_I8_BLK128;
+    td.rotation = SIOQ_ROT_H128;
+    td.scale_mode = SIOQ_SCALE_TRELLIS_ROW_U4_G128;
+    td.codebook = SIOQ_CB_CPT_I8;
+    td.rate_q4 = 0u;
+    td.state_bits = 12u;
+    td.rows = R;
+    td.cols = C;
+    td.num_experts = 1u;
+    td.rot_seed_left = 0xAAAAULL;
+    td.rot_seed_right = 0xBBBBULL;
+    CHECK(sioq_writer_add_tensor(w, &td, data, data_bytes, scales, sc_bytes, slabs, sizeof(slabs)) == SIOQ_OK,
+          "slab writer add");
+    CHECK(sioq_writer_finalize(w) == SIOQ_OK, "slab writer finalize");
+    sioq_writer_close(w);
+
+    sioq_reader_t *r_can = NULL;
+    CHECK(sioq_reader_open(dir_can, &r_can) == SIOQ_OK, "slab reader open canonical");
+    CHECK(sioq_reader_verify_all(r_can) == SIOQ_OK, "slab verify canonical");
+    uint8_t sha_can[32], sha_nax[32], sha_sm[32];
+    CHECK(sioq_compute_weights_sha256(r_can, sha_can) == SIOQ_OK, "slab sha canonical");
+
+    /* v0.8 reader must fail closed with SIOQ_ERR_UNSUPPORTED on tier 19 */
+    sioq_reader_t *r_v8 = NULL;
+    CHECK(sioq_reader_open_ex(dir_can, SIOQ_VERSION_MAJOR_V8, SIOQ_AUX_KNOWN_MASK_V8, &r_v8) == SIOQ_ERR_UNSUPPORTED,
+          "v0.8 reader must reject SLAB_TRELLIS_I8");
+
+    /* Repack canonical -> Apple NAX -> NV SM12x and verify invariant weights_sha256 & 0-ULP decode */
+    CHECK(sioq_repack_abi(dir_can, dir_nax, SIOQ_ABI_APPLE_NAX, 16384u, 0ULL) == SIOQ_OK, "slab repack NAX");
+    CHECK(sioq_repack_abi(dir_nax, dir_sm, SIOQ_ABI_NV_SM12X, 4096u, 0ULL) == SIOQ_OK, "slab repack SM12x");
+
+    sioq_reader_t *r_nax = NULL, *r_sm = NULL;
+    CHECK(sioq_reader_open(dir_nax, &r_nax) == SIOQ_OK, "open NAX");
+    CHECK(sioq_reader_open(dir_sm, &r_sm) == SIOQ_OK, "open SM12x");
+    CHECK(sioq_compute_weights_sha256(r_nax, sha_nax) == SIOQ_OK && memcmp(sha_can, sha_nax, 32u) == 0,
+          "slab weights_sha256 drift on NAX");
+    CHECK(sioq_compute_weights_sha256(r_sm, sha_sm) == SIOQ_OK && memcmp(sha_can, sha_sm, 32u) == 0,
+          "slab weights_sha256 drift on SM12x");
+
+    const sioq_tensor_desc_t *d_sm = sioq_reader_find_tensor(r_sm, "layers.0.mlp.up_proj");
+    const void *v_d = NULL, *v_s = NULL, *v_a = NULL;
+    CHECK(d_sm != NULL && sioq_reader_tensor_views(r_sm, d_sm, &v_d, &v_s, &v_a) == SIOQ_OK, "slab views SM12x");
+    float *W_sm = (float *)malloc((size_t)R * C * sizeof(float));
+    CHECK(sioq_slab_trellis_decode((const uint8_t *)v_d, (size_t)d_sm->data_bytes, (const uint8_t *)v_s,
+                                   (const sioq_slab_desc_t *)v_a, S, R, C, 12u,
+                                   SIOQ_SCALE_TRELLIS_ROW_U4_G128, SIOQ_ROT_H128, 7u, 7u,
+                                   0xAAAAULL, 0xBBBBULL, false, W_sm) == SIOQ_OK, "slab decode SM12x");
+    CHECK(memcmp(W_dec, W_sm, (size_t)R * C * sizeof(float)) == 0, "slab repack decode must be 0-ULP identical");
+    free(W_sm);
+    sioq_reader_close(r_sm);
+    sioq_reader_close(r_nax);
+    sioq_reader_close(r_can);
+    if (system("rm -rf /tmp/sioq_v097_slab_can /tmp/sioq_v097_slab_nax /tmp/sioq_v097_slab_sm12x") != 0) {}
+
+    /* Negative-path fuzzing of malformed sioq_slab_desc_t */
+    sioq_slab_desc_t bad[4];
+    const uint16_t bad_rates[6] = { 0u, 7u, 15u, 17u, 20u, 65535u };
+    for (size_t i = 0u; i < 6u; ++i) {
+        memcpy(bad, slabs, sizeof(bad));
+        bad[1].rate_q4 = bad_rates[i];
+        CHECK(sioq_slab_trellis_validate(bad, S, R, C, (uint64_t)data_bytes) == SIOQ_ERR_UNSUPPORTED,
+              "slab validate must reject rate_q4=%u", bad_rates[i]);
+    }
+    const uint16_t bad_cbs[3] = { SIOQ_CB_NONE, 3u, 9u };
+    for (size_t i = 0u; i < 3u; ++i) {
+        memcpy(bad, slabs, sizeof(bad));
+        bad[2].codebook = bad_cbs[i];
+        CHECK(sioq_slab_trellis_validate(bad, S, R, C, (uint64_t)data_bytes) == SIOQ_ERR_UNSUPPORTED,
+              "slab validate must reject codebook=%u", bad_cbs[i]);
+    }
+    /* Unaligned offset, overlap, wrong data_bytes, wrap-around overflow, truncation */
+    memcpy(bad, slabs, sizeof(bad));
+    bad[1].data_rel_off += 64ULL;
+    CHECK(sioq_slab_trellis_validate(bad, S, R, C, (uint64_t)data_bytes + 128ULL) == SIOQ_ERR_INVALID_ARG,
+          "must reject non-128B-aligned slab offset");
+    memcpy(bad, slabs, sizeof(bad));
+    bad[1].data_rel_off = slabs[0].data_rel_off + 128ULL; /* overlaps slab 0 */
+    CHECK(sioq_slab_trellis_validate(bad, S, R, C, (uint64_t)data_bytes) == SIOQ_ERR_INVALID_ARG,
+          "must reject overlapping slabs");
+    memcpy(bad, slabs, sizeof(bad));
+    bad[0].data_bytes -= 128u;
+    CHECK(sioq_slab_trellis_validate(bad, S, R, C, (uint64_t)data_bytes) == SIOQ_ERR_INVALID_ARG,
+          "must reject mismatched slab data_bytes");
+    memcpy(bad, slabs, sizeof(bad));
+    bad[3].data_rel_off = (~0ULL) - 127ULL; /* uint64 wrap-around attempt */
+    CHECK(sioq_slab_trellis_validate(bad, S, R, C, (uint64_t)data_bytes) == SIOQ_ERR_INVALID_ARG,
+          "must reject wrap-around offset");
+    CHECK(sioq_slab_trellis_validate(slabs, S, R, C, (uint64_t)data_bytes - 1ULL) == SIOQ_ERR_INVALID_ARG,
+          "must reject truncated data_bytes");
+    CHECK(sioq_slab_trellis_validate(slabs, S - 1u, R, C, (uint64_t)data_bytes) == SIOQ_ERR_INVALID_ARG,
+          "must reject wrong num_slabs");
+
+    printf("[PASS] v0.9.7 CVQ W5: SIOQ_TIER_SLAB_TRELLIS_I8 (19) SNR=%.2f dB, cross-ABI repack & SHA-256 parity, malformed fuzz\n", snr);
+    free(W); free(W_dec); free(data); free(scales);
+}
+
+/* =========================================================================
+ * v0.9.7 Curvature W5 (SIOQ_PLE_ENC_I8_ROW=3) & W6 (KV_CHANNEL_MEAN=4)
+ * ========================================================================= */
+static void test_v097_curvature_w5_ple_i8_and_w6_kv_mean(void) {
+    uint64_t rng = 0x2026090706ULL;
+
+    /* 1. Curvature W5: SIOQ_PLE_ENC_I8_ROW = 3 (2 + row_dim bytes) */
+    CHECK(sioq_ple_row_bytes(SIOQ_PLE_ENC_I8_ROW, 128u) == 130u, "i8_row(128) != 130");
+    CHECK(sioq_ple_row_bytes(SIOQ_PLE_ENC_I8_ROW, 127u) == 129u, "i8_row(127) != 129 (odd dim allowed)");
+    CHECK(sioq_ple_row_bytes(SIOQ_PLE_ENC_I8_ROW, 2048u) == 2050u, "i8_row(2048) != 2050");
+    CHECK(sioq_ple_row_bytes(SIOQ_PLE_ENC_I8_ROW, 0u) == 0u, "i8_row(0) must be 0");
+    CHECK(sioq_ple_row_bytes(SIOQ_PLE_ENC_I8_ROW, UINT32_MAX) == 0u, "i8_row(UINT32_MAX) overflow guard");
+
+    const uint64_t n_rows = 8ULL;
+    const uint32_t dim = 128u;
+    const uint32_t stride = sioq_ple_row_bytes(SIOQ_PLE_ENC_I8_ROW, dim);
+    const size_t ple_blob_sz = 64u + (size_t)n_rows * stride;
+    uint8_t *ple_blob = (uint8_t *)calloc(1u, ple_blob_sz);
+    float *ple_ref = (float *)malloc((size_t)n_rows * dim * sizeof(float));
+    sioq_ple_table_header_t ple_hdr;
+    CHECK(sioq_ple_table_init_header(&ple_hdr, SIOQ_PLE_ENC_I8_ROW, n_rows, dim, stride, 64ULL) == SIOQ_OK,
+          "init i8_row PLE header");
+    memcpy(ple_blob, &ple_hdr, sizeof(ple_hdr));
+    for (uint64_t r = 0ULL; r < n_rows; ++r) {
+        for (uint32_t j = 0u; j < dim; ++j) {
+            ple_ref[r * dim + j] = (r == 0ULL) ? 0.0f : (rng_gauss(&rng) * 0.5f);
+        }
+        CHECK(sioq_ple_i8_encode_row(ple_ref + r * dim, dim, ple_blob + 64u + r * stride) == SIOQ_OK,
+              "encode i8_row %llu", (unsigned long long)r);
+    }
+    CHECK(sioq_ple_table_validate(ple_blob, ple_blob_sz, &ple_hdr), "validate i8_row PLE table");
+    CHECK(ple_hdr.encoding == (uint32_t)SIOQ_PLE_ENC_I8_ROW, "PLE encoding mismatch");
+
+    float dec_row[128];
+    uint16_t dec_bf16[128];
+    /* Row 0 is all-zero -> exact zero */
+    CHECK(sioq_ple_table_lookup_f32(ple_blob, ple_blob_sz, 0ULL, dec_row) == SIOQ_OK, "lookup zero i8_row");
+    for (uint32_t j = 0u; j < dim; ++j) CHECK(dec_row[j] == 0.0f, "zero i8_row non-zero at %u", j);
+    /* Non-zero rows achieve > 44 dB SQNR */
+    double min_sqnr = 1e9;
+    for (uint64_t r = 1ULL; r < n_rows; ++r) {
+        CHECK(sioq_ple_table_lookup_f32(ple_blob, ple_blob_sz, r, dec_row) == SIOQ_OK, "lookup i8_row");
+        CHECK(sioq_ple_i8_decode_row_bf16(ple_blob + 64u + r * stride, dim, dec_bf16) == SIOQ_OK, "decode i8_row bf16");
+        const double q = snr_db_f32(ple_ref + r * dim, dec_row, dim);
+        if (q < min_sqnr) min_sqnr = q;
+    }
+    CHECK(min_sqnr > 42.0, "PLE_ENC_I8_ROW min SQNR %.2f dB < 42 dB", min_sqnr);
+
+    /* Reject NaN/Inf on encode and decode */
+    {
+        float bad_in[4] = { 1.0f, NAN, 0.0f, -1.0f };
+        uint8_t bad_enc[6] = { 0 };
+        CHECK(sioq_ple_i8_encode_row(bad_in, 4u, bad_enc) == SIOQ_ERR_INVALID_ARG, "i8_row encode NaN");
+        bad_in[1] = INFINITY;
+        CHECK(sioq_ple_i8_encode_row(bad_in, 4u, bad_enc) == SIOQ_ERR_INVALID_ARG, "i8_row encode Inf");
+        bad_enc[0] = 0x80u; bad_enc[1] = 0x7Fu; /* +Inf BF16 */
+        CHECK(sioq_ple_i8_decode_row(bad_enc, 4u, bad_in) == SIOQ_ERR_INVALID_ARG, "i8_row decode +Inf scale");
+        bad_enc[0] = 0xC1u; bad_enc[1] = 0x7Fu; /* NaN BF16 */
+        CHECK(sioq_ple_i8_decode_row(bad_enc, 4u, bad_in) == SIOQ_ERR_INVALID_ARG, "i8_row decode NaN scale");
+        CHECK(sioq_ple_i8_decode_row_bf16(bad_enc, 4u, dec_bf16) == SIOQ_ERR_INVALID_ARG, "i8_row bf16 NaN scale");
+    }
+
+    /* 2. Curvature W6: Optional SIOQ_AUX_SUBTYPE_KV_CHANNEL_MEAN = 4 ("SIQKVMN1") */
+    const uint32_t L = 2u, H_kv = 4u, D = 16u;
+    const size_t n_el = (size_t)L * H_kv * D;
+    float *mu_k_f32 = (float *)malloc(n_el * sizeof(float));
+    float *mu_v_f32 = (float *)malloc(n_el * sizeof(float));
+    uint16_t *mu_k_f16 = (uint16_t *)malloc(n_el * sizeof(uint16_t));
+    for (size_t i = 0u; i < n_el; ++i) {
+        mu_k_f32[i] = rng_gauss(&rng) * 0.25f; /* signed (pos & neg) DC means */
+        mu_v_f32[i] = rng_gauss(&rng) * 0.15f;
+        mu_k_f16[i] = sioq_f32_to_f16(mu_k_f32[i]);
+    }
+
+    const size_t kv_cap = 64u + 2u * n_el * sizeof(float);
+    uint8_t *kv_blob = (uint8_t *)malloc(kv_cap);
+    size_t kv_sz = 0u;
+    CHECK(sioq_kv_channel_mean_pack(SIOQ_KV_MEAN_DTYPE_FP32, L, H_kv, D,
+                                    mu_k_f32, mu_v_f32, kv_blob, kv_cap, &kv_sz) == SIOQ_OK, "pack SIQKVMN1 FP32");
+    CHECK(kv_sz == kv_cap, "SIQKVMN1 FP32 size mismatch");
+    sioq_kv_channel_mean_header_t kv_hdr;
+    CHECK(sioq_kv_channel_mean_validate(kv_blob, kv_sz, &kv_hdr), "validate SIQKVMN1 FP32");
+    CHECK(kv_hdr.num_layers == L && kv_hdr.num_kv_heads == H_kv && kv_hdr.head_dim == D &&
+          kv_hdr.flags == (SIOQ_KV_MEAN_FLAG_HAS_MU_K | SIOQ_KV_MEAN_FLAG_HAS_MU_V), "SIQKVMN1 header fields");
+
+    /* Also test FP16 K-only */
+    uint8_t *kv_f16_blob = (uint8_t *)malloc(64u + n_el * 2u);
+    size_t kv_f16_sz = 0u;
+    CHECK(sioq_kv_channel_mean_pack(SIOQ_KV_MEAN_DTYPE_FP16, L, H_kv, D,
+                                    mu_k_f16, NULL, kv_f16_blob, 64u + n_el * 2u, &kv_f16_sz) == SIOQ_OK,
+          "pack SIQKVMN1 FP16 K-only");
+    CHECK(sioq_kv_channel_mean_validate(kv_f16_blob, kv_f16_sz, &kv_hdr), "validate SIQKVMN1 FP16 K-only");
+    CHECK(kv_hdr.flags == SIOQ_KV_MEAN_FLAG_HAS_MU_K, "K-only flag");
+
+    /* Negative tests on SIQKVMN1: payload tamper, header tamper, truncation, NaN payload, unknown flag */
+    kv_blob[64u] ^= 0x01u;
+    CHECK(!sioq_kv_channel_mean_validate(kv_blob, kv_sz, NULL), "must reject payload CRC mismatch");
+    kv_blob[64u] ^= 0x01u;
+    CHECK(!sioq_kv_channel_mean_validate(kv_blob, kv_sz - 4u, NULL), "must reject truncated payload");
+    {
+        float saved = mu_k_f32[0];
+        mu_k_f32[0] = NAN;
+        CHECK(sioq_kv_channel_mean_pack(SIOQ_KV_MEAN_DTYPE_FP32, L, H_kv, D,
+                                        mu_k_f32, mu_v_f32, kv_blob, kv_cap, &kv_sz) == SIOQ_ERR_INVALID_ARG,
+              "pack must reject NaN mu_k");
+        mu_k_f32[0] = saved;
+        /* Re-pack valid for container test */
+        CHECK(sioq_kv_channel_mean_pack(SIOQ_KV_MEAN_DTYPE_FP32, L, H_kv, D,
+                                        mu_k_f32, mu_v_f32, kv_blob, kv_cap, &kv_sz) == SIOQ_OK, "repack valid");
+    }
+
+    /* Container roundtrip: base container vs base + optional KV_CHANNEL_MEAN -> identical weights_sha256,
+     * AND older reader mask (SIOQ_AUX_KNOWN_MASK_V092) safely skips optional subtype 4! */
+    const char *dir_base = "/tmp/sioq_v097_aux_base";
+    const char *dir_with = "/tmp/sioq_v097_aux_with_kvmean";
+    if (system("rm -rf /tmp/sioq_v097_aux_base /tmp/sioq_v097_aux_with_kvmean") != 0) {}
+
+    int8_t dummy_w[32u * 128u] = { 1, -2, 3 };
+    uint16_t dummy_s[32u];
+    for (uint32_t i = 0u; i < 32u; ++i) dummy_s[i] = 0x3C00u;
+    sioq_tensor_desc_t td_w, td_ple, td_kv;
+    memset(&td_w, 0, sizeof(td_w));
+    snprintf(td_w.name, sizeof(td_w.name), "layers.0.attn.q_proj");
+    td_w.tier = SIOQ_TIER_HI8; td_w.act_mode = SIOQ_ACT_I8_ROT; td_w.rotation = SIOQ_ROT_NONE;
+    td_w.scale_mode = SIOQ_SCALE_HI_ROW_F16; td_w.codebook = SIOQ_CB_NONE;
+    td_w.rows = 32u; td_w.cols = 128u; td_w.num_experts = 1u;
+
+    memset(&td_ple, 0, sizeof(td_ple));
+    snprintf(td_ple.name, sizeof(td_ple.name), "aux.ple_i8_row");
+    td_ple.tier = SIOQ_TIER_AUX_BLOB; td_ple.rows = (uint32_t)n_rows; td_ple.cols = dim;
+    sioq_desc_set_aux_meta(&td_ple, SIOQ_AUX_SUBTYPE_PLE_TABLE, 1u, SIOQ_AUX_FLAG_REQUIRED);
+    sioq_desc_set_ple_enc(&td_ple, SIOQ_PLE_ENC_I8_ROW);
+
+    memset(&td_kv, 0, sizeof(td_kv));
+    snprintf(td_kv.name, sizeof(td_kv.name), "aux.kv_channel_mean");
+    td_kv.tier = SIOQ_TIER_AUX_BLOB; td_kv.rows = L * H_kv; td_kv.cols = D;
+    sioq_desc_set_aux_meta(&td_kv, SIOQ_AUX_SUBTYPE_KV_CHANNEL_MEAN, 1u, 0u); /* OPTIONAL! */
+
+    sioq_writer_t *w1 = NULL, *w2 = NULL;
+    CHECK(sioq_writer_open(dir_base, SIOQ_PROFILE_P3_INT8_EXACT, 0ULL, &w1) == SIOQ_OK, "w1 open");
+    CHECK(sioq_writer_add_tensor(w1, &td_w, dummy_w, sizeof(dummy_w), dummy_s, sizeof(dummy_s), NULL, 0u) == SIOQ_OK, "w1 add w");
+    CHECK(sioq_writer_add_tensor(w1, &td_ple, ple_blob, ple_blob_sz, NULL, 0u, NULL, 0u) == SIOQ_OK, "w1 add ple");
+    CHECK(sioq_writer_finalize(w1) == SIOQ_OK, "w1 fin");
+    sioq_writer_close(w1);
+
+    CHECK(sioq_writer_open(dir_with, SIOQ_PROFILE_P3_INT8_EXACT, 0ULL, &w2) == SIOQ_OK, "w2 open");
+    CHECK(sioq_writer_add_tensor(w2, &td_w, dummy_w, sizeof(dummy_w), dummy_s, sizeof(dummy_s), NULL, 0u) == SIOQ_OK, "w2 add w");
+    CHECK(sioq_writer_add_tensor(w2, &td_ple, ple_blob, ple_blob_sz, NULL, 0u, NULL, 0u) == SIOQ_OK, "w2 add ple");
+    CHECK(sioq_writer_add_tensor(w2, &td_kv, kv_blob, kv_sz, NULL, 0u, NULL, 0u) == SIOQ_OK, "w2 add kv_mean");
+    CHECK(sioq_writer_finalize(w2) == SIOQ_OK, "w2 fin");
+    sioq_writer_close(w2);
+
+    sioq_reader_t *rb = NULL, *rw = NULL, *rold = NULL;
+    CHECK(sioq_reader_open(dir_base, &rb) == SIOQ_OK, "open base");
+    CHECK(sioq_reader_open(dir_with, &rw) == SIOQ_OK, "open with kv_mean");
+    /* Simulated v0.9.2 reader (does not know subtype 4) opens cleanly because required==0! */
+    CHECK(sioq_reader_open_ex(dir_with, SIOQ_VERSION_MAJOR_V9, SIOQ_AUX_KNOWN_MASK_V092, &rold) == SIOQ_OK,
+          "older reader must safely skip optional KV_CHANNEL_MEAN");
+    uint8_t sha_b[32], sha_w[32];
+    CHECK(sioq_compute_weights_sha256(rb, sha_b) == SIOQ_OK, "sha base");
+    CHECK(sioq_compute_weights_sha256(rw, sha_w) == SIOQ_OK, "sha with");
+    CHECK(memcmp(sha_b, sha_w, 32u) == 0, "optional KV_CHANNEL_MEAN must not change weights_sha256");
+
+    const sioq_tensor_desc_t *rple = sioq_reader_find_tensor(rw, "aux.ple_i8_row");
+    const sioq_tensor_desc_t *rkv  = sioq_reader_find_tensor(rw, "aux.kv_channel_mean");
+    CHECK(rple != NULL && sioq_desc_ple_enc(rple) == SIOQ_PLE_ENC_I8_ROW, "ple_enc I8_ROW preserved");
+    CHECK(rkv != NULL && sioq_desc_aux_subtype(rkv) == SIOQ_AUX_SUBTYPE_KV_CHANNEL_MEAN && !sioq_desc_aux_is_required(rkv),
+          "kv_channel_mean aux metadata preserved");
+
+    sioq_reader_close(rold);
+    sioq_reader_close(rw);
+    sioq_reader_close(rb);
+    if (system("rm -rf /tmp/sioq_v097_aux_base /tmp/sioq_v097_aux_with_kvmean") != 0) {}
+
+    free(ple_blob); free(ple_ref);
+    free(mu_k_f32); free(mu_v_f32); free(mu_k_f16);
+    free(kv_blob); free(kv_f16_blob);
+    printf("[PASS] v0.9.7 Curvature W5+W6: PLE_ENC_I8_ROW (min SQNR %.2f dB) & optional SIQKVMN1 KV_CHANNEL_MEAN roundtrip\n",
+           min_sqnr);
+}
+
 int main(void) {
-    printf("=== SiOQ v0.9.6 Codecs, Tier-0 Encoders, Presets, BLK128, Trellis G128 & W7 Test Suite ===\n");
+    printf("=== SiOQ v0.9.7 Codecs, Tier-0 Encoders, Presets, BLK128, Trellis G128, W4/W5/W6 Test Suite ===\n");
     test_hsq4_codecs_and_container();
     test_cpt_curvetq_and_rm13();
     test_prq_and_l0_bf16_top3();
@@ -1204,10 +1774,13 @@ int main(void) {
     test_v095_blk128_2sided_ldlq_and_trellis_g128();
     test_v096_w7_primitives();
     test_v096_hardening_adversarial();
+    test_v097_cvq_w4_sparse_relu2_and_1sided();
+    test_v097_cvq_w5_slab_trellis_i8();
+    test_v097_curvature_w5_ple_i8_and_w6_kv_mean();
     if (g_failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_failures);
         return 1;
     }
-    printf("=== ALL v0.9.6 CODEC, PRESET, BLK128, TRELLIS G128 & W7 TESTS PASSED ===\n");
+    printf("=== ALL v0.9.7 CODEC, PRESET, BLK128, TRELLIS G128, SLAB, PLE_I8 & KV_MEAN TESTS PASSED ===\n");
     return 0;
 }

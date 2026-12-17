@@ -133,9 +133,13 @@ typedef struct {
     float             damp_ratio;      /* diagonal damping fraction of mean(diag(H)), default 0.01f */
     bool              use_block_ldl;   /* true = LDL^T block feedback (QTIP/GPTQ style) */
     uint32_t          num_passes;      /* 0 or 1 = legacy 1-pass; >=2 = monotone Gauss-Seidel N-pass LDLQ */
-    sioq_scale_mode_t scale_mode;      /* 0 or TILE128_FP16 = legacy; TRELLIS_ROW_U4_G128 (17) or G128_F16 (18) */
+    sioq_scale_mode_t scale_mode;      /* 0 or TILE128_FP16 = legacy; TRELLIS_ROW_U4_G128 (17) or G128_F16 (16) */
     bool              no_rotation;     /* false = ROT_H128 (default); true = ROT_NONE (CurveTQ) */
     const double     *diag_h_out;      /* optional [rows] diagonal output-channel weights when H_out == NULL */
+    bool              use_rot_blocks;  /* v0.9.7 W4: honor explicit rot_in_log2/rot_out_log2 (supports 1-sided FWHT) */
+    uint8_t           rot_in_log2;     /* v0.9.7 W4: 0 (identity) or 7 (FWHT-128) on cols axis */
+    uint8_t           rot_out_log2;    /* v0.9.7 W4: 0 (identity) or 7 (FWHT-128) on rows axis */
+    bool              row_contig_ring; /* v0.9.7 W4: emit SIOQ_TFLAG_ROW_CONTIG_RING layout instead of stripe32 */
 } sioq_hessian_cfg_t;
 
 typedef struct {
@@ -240,6 +244,115 @@ sioq_status_t sioq_trellis_decode_matrix_g128(const uint8_t *striped,
                                               uint64_t rot_seed_left,
                                               uint64_t rot_seed_right,
                                               float *out_W);
+
+/* =========================================================================
+ * SIOQ v0.9.7 CVQ W4: Sparse ReLU^2 down_proj Row-Contiguous Trellis & 1-Sided FWHT
+ *   - SIOQ_TFLAG_ROW_CONTIG_RING (1 << 5): neuron-major contiguous ring128 layout
+ *   - 1-sided output-only rotation under SIOQ_ROT_HWIDE (rot_in_log2=0, rot_out_log2=7)
+ *   - Activation-folded sparse row-compacting down_proj reference (0-ULP vs dense)
+ * ========================================================================= */
+sioq_status_t sioq_ring128_stripe32_to_row_contig(const uint8_t *striped,
+                                                  uint32_t rows, uint32_t cols,
+                                                  sioq_rate_q4_t rate_q4,
+                                                  uint8_t *out_row_contig);
+
+sioq_status_t sioq_ring128_row_contig_to_stripe32(const uint8_t *row_contig,
+                                                  uint32_t rows, uint32_t cols,
+                                                  sioq_rate_q4_t rate_q4,
+                                                  uint8_t *out_striped);
+
+sioq_status_t sioq_trellis_encode_matrix_g128_ex(const float *W,
+                                                 const float *h_diag,
+                                                 uint32_t rows, uint32_t cols,
+                                                 const sioq_trellis_cfg_t *cfg,
+                                                 sioq_scale_mode_t scale_mode,
+                                                 sioq_rotation_t rot_mode,
+                                                 uint8_t rot_in_log2,
+                                                 uint8_t rot_out_log2,
+                                                 uint64_t rot_seed_left,
+                                                 uint64_t rot_seed_right,
+                                                 bool row_contig_ring,
+                                                 uint8_t *out_codes,
+                                                 uint8_t *out_scales,
+                                                 sioq_trellis_stats_t *out_stats);
+
+sioq_status_t sioq_trellis_decode_matrix_g128_ex(const uint8_t *codes,
+                                                 const uint8_t *scales,
+                                                 uint32_t rows, uint32_t cols,
+                                                 const sioq_trellis_cfg_t *cfg,
+                                                 sioq_scale_mode_t scale_mode,
+                                                 sioq_rotation_t rot_mode,
+                                                 uint8_t rot_in_log2,
+                                                 uint8_t rot_out_log2,
+                                                 uint64_t rot_seed_left,
+                                                 uint64_t rot_seed_right,
+                                                 bool row_contig_ring,
+                                                 float *out_W);
+
+/* Activation-folded sparse ReLU^2 down_proj reference (neuron-major W_down_T [inter x hidden]).
+ *   - pre_act:          [M x inter] input activations (if apply_relu2=true, applies max(x,0)^2;
+ *                       if false, assumes pre-computed ReLU^2 activations >= 0).
+ *   - w_codes:          CPT-I8 ring128 payload ([inter x hidden], row_contig_ring or stripe32).
+ *   - neuron_scale_f16: [inter] per-neuron FP16 scales folded into active neurons once.
+ *   - use_int8_act:     false = exact FP32 activation-folded ascending-row accumulation;
+ *                       true  = Class A 0-ULP INT8xINT8->INT32 matching NAX/SM12x/GFX115x GPU kernels.
+ *   - rot_out_h128:     if true, applies 1-sided inverse FWHT-128 with rot_seed_out to out_y[m, 0..H-1].
+ *   - out_active_total: optional total active neuron count across all M tokens. */
+sioq_status_t sioq_cpt_i8_sparse_down_f32(const float *pre_act,
+                                          const uint8_t *w_codes,
+                                          const uint16_t *neuron_scale_f16,
+                                          uint32_t M,
+                                          uint32_t inter,
+                                          uint32_t hidden,
+                                          sioq_rate_q4_t rate_q4,
+                                          uint16_t state_bits,
+                                          bool row_contig_ring,
+                                          bool apply_relu2,
+                                          bool use_int8_act,
+                                          bool rot_out_h128,
+                                          uint64_t rot_seed_out,
+                                          float *out_y,
+                                          uint64_t *out_active_total);
+
+/* =========================================================================
+ * SIOQ v0.9.7 CVQ W5: 128-Neuron Variable-Rate Slab Trellis (SIOQ_TIER_SLAB_TRELLIS_I8 = 19)
+ * ========================================================================= */
+size_t sioq_slab_trellis_total_data_bytes(uint32_t rows, uint32_t cols,
+                                          const uint16_t *slab_rates_q4);
+
+sioq_status_t sioq_slab_trellis_encode(const float *W,
+                                       uint32_t rows, uint32_t cols,
+                                       const uint16_t *slab_rates_q4,
+                                       const uint16_t *slab_codebooks,
+                                       uint16_t state_bits,
+                                       sioq_scale_mode_t scale_mode,
+                                       sioq_rotation_t rot_mode,
+                                       uint8_t rot_in_log2,
+                                       uint8_t rot_out_log2,
+                                       uint64_t rot_seed_left,
+                                       uint64_t rot_seed_right,
+                                       bool row_contig_ring,
+                                       uint8_t *out_data,
+                                       size_t out_data_cap,
+                                       uint8_t *out_scales,
+                                       sioq_slab_desc_t *out_slabs,
+                                       sioq_trellis_stats_t *out_stats);
+
+sioq_status_t sioq_slab_trellis_decode(const uint8_t *data,
+                                       size_t data_bytes,
+                                       const uint8_t *scales,
+                                       const sioq_slab_desc_t *slabs,
+                                       uint32_t num_slabs,
+                                       uint32_t rows, uint32_t cols,
+                                       uint16_t state_bits,
+                                       sioq_scale_mode_t scale_mode,
+                                       sioq_rotation_t rot_mode,
+                                       uint8_t rot_in_log2,
+                                       uint8_t rot_out_log2,
+                                       uint64_t rot_seed_left,
+                                       uint64_t rot_seed_right,
+                                       bool row_contig_ring,
+                                       float *out_W);
 
 /* =========================================================================
  * SIOQ v0.9.3: Tier 0 Zero-Wire-Change Encoder Upgrades (0% Runtime Cost)

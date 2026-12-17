@@ -388,7 +388,8 @@ sioq_status_t sioq_hessian_quantize_matrix(const float *W,
     }
     if (hcfg && (hcfg->num_passes >= 2u ||
                  (hcfg->scale_mode != SIOQ_SCALE_NONE && hcfg->scale_mode != SIOQ_SCALE_TILE128_FP16) ||
-                 hcfg->no_rotation || hcfg->diag_h_out != NULL)) {
+                 hcfg->no_rotation || hcfg->diag_h_out != NULL ||
+                 hcfg->use_rot_blocks || hcfg->row_contig_ring)) {
         return sioq_hessian_quantize_matrix_ex(W, H_cols_x_cols, NULL, rows, cols, tcfg, hcfg,
                                                rot_seed_left, rot_seed_right, out_striped,
                                                (uint8_t *)out_tile_scales_f16, out_open_seeds, out_stats);
@@ -1631,6 +1632,16 @@ sioq_status_t sioq_hessian_quantize_matrix_ex(const float *W,
     const double damp_ratio = (hcfg && hcfg->damp_ratio > 0.0f) ? (double)hcfg->damp_ratio : 0.01;
     const bool use_block_ldl = hcfg ? hcfg->use_block_ldl : true;
     const bool no_rot = hcfg ? hcfg->no_rotation : false;
+    const bool use_rot_blocks = hcfg ? hcfg->use_rot_blocks : false;
+    const bool row_contig_ring = hcfg ? hcfg->row_contig_ring : false;
+    if (use_rot_blocks) {
+        if ((hcfg->rot_in_log2 != 0u && hcfg->rot_in_log2 != 7u) ||
+            (hcfg->rot_out_log2 != 0u && hcfg->rot_out_log2 != 7u)) {
+            return SIOQ_ERR_INVALID_ARG;
+        }
+    }
+    const bool rot_cols = use_rot_blocks ? (hcfg->rot_in_log2 == 7u)  : !no_rot;
+    const bool rot_rows = use_rot_blocks ? (hcfg->rot_out_log2 == 7u) : !no_rot;
     const double *diag_h_out = (hcfg && !H_out_rows_x_rows) ? hcfg->diag_h_out : NULL;
 
     const uint32_t tr_cnt = rows >> 7u;
@@ -1648,9 +1659,9 @@ sioq_status_t sioq_hessian_quantize_matrix_ex(const float *W,
     double *Lin       = (double *)malloc((size_t)cols * cols * sizeof(double));
     double *Hout_rot  = has_full_hout ? (double *)malloc((size_t)rows * rows * sizeof(double)) : NULL;
     double *Lout      = has_full_hout ? (double *)malloc((size_t)rows * rows * sizeof(double)) : NULL;
-    double *Hout_blk  = (has_diag_hout && !no_rot) ? (double *)calloc((size_t)tr_cnt * 128u * 128u, sizeof(double)) : NULL;
-    double *Lout_blk  = (has_diag_hout && !no_rot) ? (double *)calloc((size_t)tr_cnt * 128u * 128u, sizeof(double)) : NULL;
-    double *diag_out_clean = (has_diag_hout && no_rot) ? (double *)malloc((size_t)rows * sizeof(double)) : NULL;
+    double *Hout_blk  = (has_diag_hout && rot_rows) ? (double *)calloc((size_t)tr_cnt * 128u * 128u, sizeof(double)) : NULL;
+    double *Lout_blk  = (has_diag_hout && rot_rows) ? (double *)calloc((size_t)tr_cnt * 128u * 128u, sizeof(double)) : NULL;
+    double *diag_out_clean = (has_diag_hout && !rot_rows) ? (double *)malloc((size_t)rows * sizeof(double)) : NULL;
     double *E_rot     = (double *)calloc((size_t)rows * cols, sizeof(double));
     double *F_col     = has_full_hout ? (double *)calloc((size_t)rows * 128u, sizeof(double)) : NULL;
     double *R_tile    = (double *)malloc((size_t)(128u * 128u) * sizeof(double));
@@ -1666,8 +1677,8 @@ sioq_status_t sioq_hessian_quantize_matrix_ex(const float *W,
     if (!lut || !sL || !sR || !W_rot || !Hin_rot || !Lin || !E_rot ||
         !R_tile || !O_tile || !h_tile || !w_tile || !W_tgt || !cand_str || !cand_E ||
         (has_full_hout && (!Hout_rot || !Lout || !F_col)) ||
-        (has_diag_hout && !no_rot && (!Hout_blk || !Lout_blk)) ||
-        (has_diag_hout && no_rot && !diag_out_clean) ||
+        (has_diag_hout && rot_rows && (!Hout_blk || !Lout_blk)) ||
+        (has_diag_hout && !rot_rows && !diag_out_clean) ||
         (scale_mode == SIOQ_SCALE_TRELLIS_ROW_U4_G128 && !row_sup)) {
         free(lut); free(sL); free(sR); free(W_rot); free(Hin_rot); free(Lin);
         free(Hout_rot); free(Lout); free(Hout_blk); free(Lout_blk); free(diag_out_clean);
@@ -1687,26 +1698,12 @@ sioq_status_t sioq_hessian_quantize_matrix_ex(const float *W,
     }
     const float cb_rms = (cb_cnt > 0u && cb_sq > 0.0) ? (float)sqrt(cb_sq / (double)cb_cnt) : 1.0f;
 
-    if (no_rot) {
-        memcpy(W_rot, W, (size_t)rows * cols * sizeof(float));
-        memcpy(Hin_rot, H_in_cols_x_cols, (size_t)cols * cols * sizeof(double));
-        if (has_full_hout) memcpy(Hout_rot, H_out_rows_x_rows, (size_t)rows * rows * sizeof(double));
-        if (has_diag_hout) {
-            double dsum = 0.0;
-            uint32_t dcnt = 0u;
-            for (uint32_t r = 0u; r < rows; ++r) {
-                const double v = (isfinite(diag_h_out[r]) && diag_h_out[r] > 1e-30) ? diag_h_out[r] : 0.0;
-                diag_out_clean[r] = v;
-                if (v > 0.0) { dsum += v; dcnt++; }
-            }
-            const double dd = (dcnt > 0u) ? fmax(damp_ratio * (dsum / (double)dcnt), 1e-12) : 1.0;
-            for (uint32_t r = 0u; r < rows; ++r) diag_out_clean[r] += dd;
-        }
-    } else {
-        sioq_gen_signs(rot_seed_left, rows, sL);
-        sioq_gen_signs(rot_seed_right, cols, sR);
+    if (rot_rows) sioq_gen_signs(rot_seed_left, rows, sL);
+    if (rot_cols) sioq_gen_signs(rot_seed_right, cols, sR);
 
-        /* W_rot = Q_L * W * Q_R */
+    /* Forward rotate W (supports 0-sided, 1-sided output-only, 1-sided input-only, or 2-sided FWHT-128) */
+    memcpy(W_rot, W, (size_t)rows * cols * sizeof(float));
+    if (rot_rows && rot_cols) {
         for (uint32_t tr = 0u; tr < tr_cnt; ++tr) {
             for (uint32_t tc = 0u; tc < tc_cnt; ++tc) {
                 for (uint32_t r = 0u; r < 128u; ++r) {
@@ -1720,7 +1717,21 @@ sioq_status_t sioq_hessian_quantize_matrix_ex(const float *W,
                 }
             }
         }
-        /* Hin_rot = Q_R^T * H_in * Q_R */
+    } else if (rot_rows || rot_cols) {
+        sioq_status_t rst = sioq_fwht_2d_wide_forward(
+            W_rot, rows, cols, rot_cols ? 128u : 1u, rot_rows ? 128u : 1u,
+            rot_cols ? sR : NULL, rot_rows ? sL : NULL);
+        if (rst != SIOQ_OK) {
+            free(lut); free(sL); free(sR); free(W_rot); free(Hin_rot); free(Lin);
+            free(Hout_rot); free(Lout); free(Hout_blk); free(Lout_blk); free(diag_out_clean);
+            free(E_rot); free(F_col); free(R_tile); free(O_tile); free(h_tile);
+            free(w_tile); free(W_tgt); free(row_sup); free(cand_str); free(cand_E);
+            return rst;
+        }
+    }
+
+    /* Forward rotate H_in iff cols axis is rotated */
+    if (rot_cols) {
         for (uint32_t bi = 0u; bi < tc_cnt; ++bi) {
             for (uint32_t bj = 0u; bj < tc_cnt; ++bj) {
                 for (uint32_t r = 0u; r < 128u; ++r) {
@@ -1734,7 +1745,13 @@ sioq_status_t sioq_hessian_quantize_matrix_ex(const float *W,
                 }
             }
         }
-        if (has_full_hout) {
+    } else {
+        memcpy(Hin_rot, H_in_cols_x_cols, (size_t)cols * cols * sizeof(double));
+    }
+
+    /* Forward rotate H_out / diag_h_out iff rows axis is rotated */
+    if (has_full_hout) {
+        if (rot_rows) {
             for (uint32_t bi = 0u; bi < tr_cnt; ++bi) {
                 for (uint32_t bj = 0u; bj < tr_cnt; ++bj) {
                     for (uint32_t r = 0u; r < 128u; ++r) {
@@ -1748,8 +1765,11 @@ sioq_status_t sioq_hessian_quantize_matrix_ex(const float *W,
                     }
                 }
             }
-        } else if (has_diag_hout) {
-            /* Block-128 diagonal H_out_rot[tr] = Q_L[tr] * diag(d[tr]) * Q_L[tr]^T */
+        } else {
+            memcpy(Hout_rot, H_out_rows_x_rows, (size_t)rows * rows * sizeof(double));
+        }
+    } else if (has_diag_hout) {
+        if (rot_rows) {
             double dsum = 0.0;
             uint32_t dcnt = 0u;
             for (uint32_t r = 0u; r < rows; ++r) {
@@ -1766,6 +1786,16 @@ sioq_status_t sioq_hessian_quantize_matrix_ex(const float *W,
                 fwht128_2d_forward_f64(hb, sL + (size_t)tr * 128u, sL + (size_t)tr * 128u);
                 factor_spd_block(hb, 128u, 128u, Lout_blk + (size_t)tr * 128u * 128u);
             }
+        } else {
+            double dsum = 0.0;
+            uint32_t dcnt = 0u;
+            for (uint32_t r = 0u; r < rows; ++r) {
+                const double v = (isfinite(diag_h_out[r]) && diag_h_out[r] > 1e-30) ? diag_h_out[r] : 0.0;
+                diag_out_clean[r] = v;
+                if (v > 0.0) { dsum += v; dcnt++; }
+            }
+            const double dd = (dcnt > 0u) ? fmax(damp_ratio * (dsum / (double)dcnt), 1e-12) : 1.0;
+            for (uint32_t r = 0u; r < rows; ++r) diag_out_clean[r] += dd;
         }
     }
 
@@ -1939,12 +1969,12 @@ sioq_status_t sioq_hessian_quantize_matrix_ex(const float *W,
                                               Hout_rot + (size_t)r0 * rows, rows,
                                               M + (size_t)tc * 128u, cols,
                                               G_full, 128u, 0.0);
-                            } else if (has_diag_hout && !no_rot) {
+                            } else if (has_diag_hout && rot_rows) {
                                 dgemm_nn_wrap(128u, 128u, 128u,
                                               Hout_blk + (size_t)tr * 128u * 128u, 128u,
                                               M + (size_t)r0 * cols + (size_t)tc * 128u, cols,
                                               G_full, 128u, 0.0);
-                            } else if (has_diag_hout && no_rot) {
+                            } else if (has_diag_hout && !rot_rows) {
                                 for (uint32_t r = 0u; r < 128u; ++r) {
                                     const double dr = diag_out_clean[r0 + r];
                                     const double *mr = M + (size_t)(r0 + r) * cols + (size_t)tc * 128u;
@@ -1966,11 +1996,11 @@ sioq_status_t sioq_hessian_quantize_matrix_ex(const float *W,
                                 dgemm_nn_wrap(128u, 128u, 128u,
                                               Hout_rot + (size_t)r0 * rows + (size_t)r0, rows,
                                               tmp128, 128u, A_self, 128u, 0.0);
-                            } else if (has_diag_hout && !no_rot) {
+                            } else if (has_diag_hout && rot_rows) {
                                 dgemm_nn_wrap(128u, 128u, 128u,
                                               Hout_blk + (size_t)tr * 128u * 128u, 128u,
                                               tmp128, 128u, A_self, 128u, 0.0);
-                            } else if (has_diag_hout && no_rot) {
+                            } else if (has_diag_hout && !rot_rows) {
                                 for (uint32_t r = 0u; r < 128u; ++r) {
                                     const double dr = diag_out_clean[r0 + r];
                                     for (uint32_t c = 0u; c < 128u; ++c) {
@@ -1988,11 +2018,11 @@ sioq_status_t sioq_hessian_quantize_matrix_ex(const float *W,
                                 const double *U_a = Lout_diag + (size_t)tr * 128u * 128u;
                                 solve_left_lower(128u, 128u, U_a, 128u, R_tile, 128u);
                                 solve_left_lower_T(128u, 128u, U_a, 128u, R_tile, 128u);
-                            } else if (has_diag_hout && !no_rot) {
+                            } else if (has_diag_hout && rot_rows) {
                                 const double *U_a = Lout_blk + (size_t)tr * 128u * 128u;
                                 solve_left_lower(128u, 128u, U_a, 128u, R_tile, 128u);
                                 solve_left_lower_T(128u, 128u, U_a, 128u, R_tile, 128u);
-                            } else if (has_diag_hout && no_rot) {
+                            } else if (has_diag_hout && !rot_rows) {
                                 for (uint32_t r = 0u; r < 128u; ++r) {
                                     const double inv_dr = 1.0 / diag_out_clean[r0 + r];
                                     for (uint32_t c = 0u; c < 128u; ++c) R_tile[(size_t)r * 128u + c] *= inv_dr;
@@ -2026,11 +2056,11 @@ sioq_status_t sioq_hessian_quantize_matrix_ex(const float *W,
                                 dgemm_nn_wrap(128u, 128u, 128u,
                                               Hout_rot + (size_t)r0 * rows + (size_t)r0, rows,
                                               tmp128, 128u, A_self, 128u, 0.0);
-                            } else if (has_diag_hout && !no_rot) {
+                            } else if (has_diag_hout && rot_rows) {
                                 dgemm_nn_wrap(128u, 128u, 128u,
                                               Hout_blk + (size_t)tr * 128u * 128u, 128u,
                                               tmp128, 128u, A_self, 128u, 0.0);
-                            } else if (has_diag_hout && no_rot) {
+                            } else if (has_diag_hout && !rot_rows) {
                                 for (uint32_t r = 0u; r < 128u; ++r) {
                                     const double dr = diag_out_clean[r0 + r];
                                     for (uint32_t c = 0u; c < 128u; ++c) A_self[(size_t)r * 128u + c] = dr * tmp128[(size_t)r * 128u + c];
@@ -2096,7 +2126,7 @@ sioq_status_t sioq_hessian_quantize_matrix_ex(const float *W,
                     }
                 }
                 free(HEH); free(HWH);
-            } else if (has_diag_hout && no_rot) {
+            } else if (has_diag_hout && !rot_rows) {
                 for (uint32_t r = 0u; r < rows; ++r) {
                     const double dr = diag_out_clean[r];
                     for (uint32_t c = 0u; c < cols; ++c) {
@@ -2105,7 +2135,7 @@ sioq_status_t sioq_hessian_quantize_matrix_ex(const float *W,
                         tr_sig += dr * WH[idx] * W_d[idx];
                     }
                 }
-            } else if (has_diag_hout && !no_rot) {
+            } else if (has_diag_hout && rot_rows) {
                 double *HEH_b = (double *)malloc((size_t)(128u * cols) * sizeof(double));
                 double *HWH_b = (double *)malloc((size_t)(128u * cols) * sizeof(double));
                 if (HEH_b && HWH_b) {
@@ -2133,6 +2163,21 @@ sioq_status_t sioq_hessian_quantize_matrix_ex(const float *W,
         free(W_d); free(EH); free(WH);
     }
 
+    /* Optional v0.9.7 W4: convert emitted stripe32 payload to neuron-major row-contiguous ring128 */
+    if (st == SIOQ_OK && row_contig_ring) {
+        const size_t total_code_bytes = (size_t)(rows >> 5u) * (size_t)tc_cnt * sg_bytes;
+        uint8_t *rc_buf = (uint8_t *)malloc(total_code_bytes);
+        if (!rc_buf) {
+            st = SIOQ_ERR_OOM;
+        } else {
+            st = sioq_ring128_stripe32_to_row_contig(out_striped, rows, cols, tcfg->rate_q4, rc_buf);
+            if (st == SIOQ_OK) {
+                memcpy(out_striped, rc_buf, total_code_bytes);
+            }
+            free(rc_buf);
+        }
+    }
+
     free(lut); free(sL); free(sR); free(W_rot); free(Hin_rot); free(Lin);
     free(Hout_rot); free(Lout); free(Hout_blk); free(Lout_blk); free(diag_out_clean);
     free(E_rot); free(F_col); free(R_tile); free(O_tile); free(h_tile);
@@ -2154,7 +2199,8 @@ sioq_status_t sioq_hessian_quantize_matrix_2sided(const float *W,
                                                   sioq_hessian_stats_t *out_stats) {
     if (!H_out_rows_x_rows && !(hcfg && (hcfg->num_passes >= 2u ||
                                          (hcfg->scale_mode != SIOQ_SCALE_NONE && hcfg->scale_mode != SIOQ_SCALE_TILE128_FP16) ||
-                                         hcfg->no_rotation || hcfg->diag_h_out != NULL))) {
+                                         hcfg->no_rotation || hcfg->diag_h_out != NULL ||
+                                         hcfg->use_rot_blocks || hcfg->row_contig_ring))) {
         return sioq_hessian_quantize_matrix(W, H_in_cols_x_cols, rows, cols, tcfg, hcfg,
                                             rot_seed_left, rot_seed_right, out_striped,
                                             out_tile_scales_f16, out_open_seeds, out_stats);

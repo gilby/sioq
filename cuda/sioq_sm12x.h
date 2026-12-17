@@ -347,6 +347,21 @@ cudaError_t sioq_sm12x_cpt_i8_decode_stripe32_rate(
     uint32_t        scale_mode,
     cudaStream_t    stream);
 
+/* 25. v0.9.7 (CVQ W4): Activation-Folded Sparse ReLU^2 down_proj Row-Compacting CPT-I8 Kernel (0-ULP)
+ *     flags bit 0: 1 = SIOQ_TFLAG_ROW_CONTIG_RING, 0 = stripe32
+ *     flags bit 1: 1 = apply ReLU^2(x) = max(x,0)^2, 0 = pre-ReLU^2 activations */
+cudaError_t sioq_sm12x_cpt_i8_sparse_down(
+    const float    *pre_act,
+    const uint32_t *w_codes,
+    const uint16_t *neuron_scale_f16,
+    float          *out_y,
+    uint32_t        M,
+    uint32_t        inter,
+    uint32_t        hidden,
+    uint32_t        rate_q4,
+    uint32_t        flags,
+    cudaStream_t    stream);
+
 #ifdef __cplusplus
 }
 #endif

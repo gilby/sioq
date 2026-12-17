@@ -641,6 +641,27 @@ sioq_status_t sioq_writer_add_tensor(sioq_writer_t *w,
         !sioq_codebook_is_trellis(desc_template->codebook)) {
         return SIOQ_ERR_UNSUPPORTED;
     }
+    if (desc_template->tier == (uint32_t)SIOQ_TIER_SLAB_TRELLIS_I8) {
+        if (desc_template->rows == 0u || desc_template->cols == 0u ||
+            (desc_template->rows & 127u) != 0u || (desc_template->cols & 127u) != 0u ||
+            (desc_template->state_bits != 12u && desc_template->state_bits != 16u)) {
+            return SIOQ_ERR_INVALID_ARG;
+        }
+        if (desc_template->scale_mode != (uint32_t)SIOQ_SCALE_TILE128_FP16 &&
+            desc_template->scale_mode != (uint32_t)SIOQ_SCALE_TRELLIS_G128_F16 &&
+            desc_template->scale_mode != (uint32_t)SIOQ_SCALE_TRELLIS_ROW_U4_G128) {
+            return SIOQ_ERR_UNSUPPORTED;
+        }
+        const uint32_t num_slabs = desc_template->rows >> 7u;
+        const uint64_t need_aux = (uint64_t)num_slabs * (uint64_t)sizeof(sioq_slab_desc_t);
+        if (!aux || (uint64_t)aux_bytes != need_aux) {
+            return SIOQ_ERR_INVALID_ARG;
+        }
+        sioq_status_t vst = sioq_slab_trellis_validate(
+            (const sioq_slab_desc_t *)aux, num_slabs,
+            desc_template->rows, desc_template->cols, (uint64_t)data_bytes);
+        if (vst != SIOQ_OK) return vst;
+    }
     if (!sioq_scale_mode_is_valid(desc_template->scale_mode)) {
         return SIOQ_ERR_UNSUPPORTED;
     }
@@ -987,7 +1008,7 @@ static sioq_status_t validate_range(uint64_t offset, uint64_t bytes, uint64_t sh
 }
 
 sioq_status_t sioq_reader_open(const char *dir_path, sioq_reader_t **out_reader) {
-    return sioq_reader_open_ex(dir_path, SIOQ_VERSION_MAJOR_V9, SIOQ_AUX_KNOWN_MASK_V092, out_reader);
+    return sioq_reader_open_ex(dir_path, SIOQ_VERSION_MAJOR_V9, SIOQ_AUX_KNOWN_MASK_V097, out_reader);
 }
 
 sioq_status_t sioq_reader_open_ex(const char *dir_path,
@@ -1121,7 +1142,8 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
             sioq_reader_close(r);
             return SIOQ_ERR_UNSUPPORTED;
         }
-        if (d.tier == (uint32_t)SIOQ_TIER_TRELLIS_I8 &&
+        if ((d.tier == (uint32_t)SIOQ_TIER_TRELLIS_I8 ||
+             d.tier == (uint32_t)SIOQ_TIER_SLAB_TRELLIS_I8) &&
             (d.scale_mode == (uint32_t)SIOQ_SCALE_TRELLIS_G128_F16 ||
              d.scale_mode == (uint32_t)SIOQ_SCALE_TRELLIS_ROW_U4_G128)) {
             if (d.rows == 0u || d.cols == 0u || (d.cols & 127u) != 0u) {
@@ -1129,12 +1151,50 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
                 return SIOQ_ERR_INVALID_ARG;
             }
             const uint64_t nb = (uint64_t)(d.cols >> 7u);
-            const uint64_t need_sc = (d.scale_mode == (uint32_t)SIOQ_SCALE_TRELLIS_G128_F16)
-                ? ((uint64_t)d.rows * nb * 2ULL)
-                : ((uint64_t)d.rows * 2ULL + (uint64_t)d.rows * ((nb + 1ULL) >> 1u));
+            uint64_t need_sc = 0ULL;
+            if (d.scale_mode == (uint32_t)SIOQ_SCALE_TRELLIS_G128_F16) {
+                uint64_t tmp = 0ULL;
+                if (!sioq_mul_u64_checked((uint64_t)d.rows, nb, &tmp) ||
+                    !sioq_mul_u64_checked(tmp, 2ULL, &need_sc)) {
+                    sioq_reader_close(r);
+                    return SIOQ_ERR_OVERFLOW;
+                }
+            } else {
+                uint64_t sup_b = 0ULL, sub_b = 0ULL;
+                if (!sioq_mul_u64_checked((uint64_t)d.rows, 2ULL, &sup_b) ||
+                    !sioq_mul_u64_checked((uint64_t)d.rows, (nb + 1ULL) >> 1u, &sub_b) ||
+                    sup_b > (~0ULL) - sub_b) {
+                    sioq_reader_close(r);
+                    return SIOQ_ERR_OVERFLOW;
+                }
+                need_sc = sup_b + sub_b;
+            }
             if (d.scale_bytes < need_sc) {
                 sioq_reader_close(r);
                 return SIOQ_ERR_INVALID_ARG;
+            }
+        }
+        if (d.tier == (uint32_t)SIOQ_TIER_SLAB_TRELLIS_I8) {
+            if (d.rows == 0u || d.cols == 0u || (d.rows & 127u) != 0u || (d.cols & 127u) != 0u ||
+                (d.state_bits != 12u && d.state_bits != 16u)) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+            if (d.scale_mode == (uint32_t)SIOQ_SCALE_TILE128_FP16) {
+                uint64_t tiles = 0ULL, need_sc = 0ULL;
+                if (!sioq_mul_u64_checked((uint64_t)(d.rows >> 7u), (uint64_t)(d.cols >> 7u), &tiles) ||
+                    !sioq_mul_u64_checked(tiles, 2ULL, &need_sc)) {
+                    sioq_reader_close(r);
+                    return SIOQ_ERR_OVERFLOW;
+                }
+                if (d.scale_bytes < need_sc) {
+                    sioq_reader_close(r);
+                    return SIOQ_ERR_INVALID_ARG;
+                }
+            } else if (d.scale_mode != (uint32_t)SIOQ_SCALE_TRELLIS_G128_F16 &&
+                       d.scale_mode != (uint32_t)SIOQ_SCALE_TRELLIS_ROW_U4_G128) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_UNSUPPORTED;
             }
         }
         if (eff_max_major <= SIOQ_VERSION_MAJOR_V8 &&
@@ -1457,6 +1517,37 @@ sioq_status_t sioq_reader_open_ex(const char *dir_path,
                     sioq_reader_close(r);
                     return SIOQ_ERR_BAD_CRC;
                 }
+            }
+        }
+        /* v0.9.7: if a KV_CHANNEL_MEAN AUX_BLOB carries a "SIQKVMN1" header, validate it */
+        if (d.tier == (uint32_t)SIOQ_TIER_AUX_BLOB &&
+            d.reserved[8] == (uint8_t)SIOQ_AUX_SUBTYPE_KV_CHANNEL_MEAN &&
+            d.data_bytes >= (uint64_t)sizeof(sioq_kv_channel_mean_header_t)) {
+            const uint8_t *kv_ptr = (const uint8_t *)r->shards[d.shard_index].base + d.data_offset;
+            uint64_t kv_magic = 0ULL;
+            memcpy(&kv_magic, kv_ptr, sizeof(kv_magic));
+            if (kv_magic == SIOQ_KV_MEAN_MAGIC) {
+                sioq_kv_channel_mean_header_t kv_hdr;
+                if (!sioq_kv_channel_mean_validate(kv_ptr, (size_t)d.data_bytes, &kv_hdr)) {
+                    sioq_reader_close(r);
+                    return SIOQ_ERR_BAD_CRC;
+                }
+            }
+        }
+        /* v0.9.7 CVQ W5: validate 128-neuron variable-rate slab table in aux */
+        if (d.tier == (uint32_t)SIOQ_TIER_SLAB_TRELLIS_I8) {
+            const uint32_t num_slabs = d.rows >> 7u;
+            const uint64_t need_aux = (uint64_t)num_slabs * (uint64_t)sizeof(sioq_slab_desc_t);
+            if (d.aux_bytes != need_aux) {
+                sioq_reader_close(r);
+                return SIOQ_ERR_INVALID_ARG;
+            }
+            const sioq_slab_desc_t *slabs =
+                (const sioq_slab_desc_t *)((const uint8_t *)r->shards[d.shard_index].base + d.aux_offset);
+            sioq_status_t vst = sioq_slab_trellis_validate(slabs, num_slabs, d.rows, d.cols, d.data_bytes);
+            if (vst != SIOQ_OK) {
+                sioq_reader_close(r);
+                return vst;
             }
         }
         /* SIOQ v6: validate per-expert mixed-tier table in aux */
@@ -2567,11 +2658,16 @@ sioq_status_t sioq_scale_overlay_validate_against(const sioq_scale_overlay_t *ov
             }
         }
 
-        /* For composite HI4 / HSQ4 scales=[super_f16 | sub_u4/u2], enforce finite FP16 super-scales */
+        /* For composite HI4 / HSQ4 / ROW_U4_G128 scales=[super_f16 | sub_u4/u2], enforce finite FP16 super-scales */
         const void *ov_scales = (const uint8_t *)ov->base + e.data_offset;
-        if ((d->tier == (uint32_t)SIOQ_TIER_HI4 || d->tier == (uint32_t)SIOQ_TIER_HSQ4) &&
+        if ((d->tier == (uint32_t)SIOQ_TIER_HI4 ||
+             d->tier == (uint32_t)SIOQ_TIER_HSQ4 ||
+             ((d->tier == (uint32_t)SIOQ_TIER_TRELLIS_I8 || d->tier == (uint32_t)SIOQ_TIER_SLAB_TRELLIS_I8) &&
+              d->scale_mode == (uint32_t)SIOQ_SCALE_TRELLIS_ROW_U4_G128)) &&
             e.scale_dtype == (uint32_t)SIOQ_SCALE_DTYPE_RAW) {
             const uint64_t need_super = (d->tier == (uint32_t)SIOQ_TIER_HSQ4 ||
+                                         d->tier == (uint32_t)SIOQ_TIER_TRELLIS_I8 ||
+                                         d->tier == (uint32_t)SIOQ_TIER_SLAB_TRELLIS_I8 ||
                                          d->scale_mode == (uint32_t)SIOQ_SCALE_HI4_ROW_U4 ||
                                          d->scale_mode == (uint32_t)SIOQ_SCALE_HI_ROW_F16)
                                             ? ((uint64_t)d->rows * 2ULL)
@@ -2734,6 +2830,211 @@ bool sioq_expert_sens_validate(const void *blob,
         memcpy(&v, p + i * 4ULL, 4u);
         if (!fp32_is_finite_nonneg(v)) return false;
     }
+    if (out_hdr) *out_hdr = hdr;
+    return true;
+}
+
+/* =========================================================================
+ * SiOQ v0.9.7 CVQ W5: Fail-Closed SIOQ_TIER_SLAB_TRELLIS_I8 Validator
+ * ========================================================================= */
+
+sioq_status_t sioq_slab_trellis_validate(const sioq_slab_desc_t *slabs,
+                                         uint32_t num_slabs,
+                                         uint32_t rows,
+                                         uint32_t cols,
+                                         uint64_t data_bytes) {
+    if (!slabs || num_slabs == 0u || rows == 0u || cols == 0u ||
+        (rows & 127u) != 0u || (cols & 127u) != 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (num_slabs != (rows >> 7u)) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    const uint64_t nb = (uint64_t)(cols >> 7u);
+    uint64_t prev_end = 0ULL;
+    bool monotonic = true;
+
+    for (uint32_t s = 0u; s < num_slabs; ++s) {
+        sioq_slab_desc_t sd;
+        memcpy(&sd, &slabs[s], sizeof(sd));
+
+        if (sd.rate_q4 < 8u || sd.rate_q4 > 16u) {
+            return SIOQ_ERR_UNSUPPORTED;
+        }
+        const size_t grp_b = sioq_ring128_group_bytes((sioq_rate_q4_t)sd.rate_q4);
+        if (grp_b == 0u) {
+            return SIOQ_ERR_UNSUPPORTED;
+        }
+        if (!sioq_codebook_is_trellis((uint32_t)sd.codebook)) {
+            return SIOQ_ERR_UNSUPPORTED;
+        }
+        /* Exact byte length of one 128-row slab: 4 * nb * grp_b (identical for stripe32 & row_contig) */
+        uint64_t tmp = 0ULL, exp_bytes = 0ULL;
+        if (!sioq_mul_u64_checked(4ULL, nb, &tmp) ||
+            !sioq_mul_u64_checked(tmp, (uint64_t)grp_b, &exp_bytes) ||
+            exp_bytes > (uint64_t)UINT32_MAX) {
+            return SIOQ_ERR_OVERFLOW;
+        }
+        if ((uint64_t)sd.data_bytes != exp_bytes) {
+            return SIOQ_ERR_INVALID_ARG;
+        }
+        if ((sd.data_rel_off & (SIOQ_STRIPE_ALIGN - 1ULL)) != 0ULL) {
+            return SIOQ_ERR_INVALID_ARG;
+        }
+        if (sd.data_rel_off > data_bytes || (uint64_t)sd.data_bytes > data_bytes - sd.data_rel_off) {
+            return SIOQ_ERR_INVALID_ARG;
+        }
+        if (s > 0u && sd.data_rel_off < prev_end) {
+            monotonic = false;
+        }
+        prev_end = sd.data_rel_off + (uint64_t)sd.data_bytes;
+    }
+
+    /* If slabs are not strictly ascending non-overlapping, check pairwise non-overlap */
+    if (!monotonic) {
+        for (uint32_t i = 0u; i < num_slabs; ++i) {
+            sioq_slab_desc_t si;
+            memcpy(&si, &slabs[i], sizeof(si));
+            const uint64_t a0 = si.data_rel_off;
+            const uint64_t a1 = a0 + (uint64_t)si.data_bytes;
+            for (uint32_t j = 0u; j < i; ++j) {
+                sioq_slab_desc_t sj;
+                memcpy(&sj, &slabs[j], sizeof(sj));
+                const uint64_t b0 = sj.data_rel_off;
+                const uint64_t b1 = b0 + (uint64_t)sj.data_bytes;
+                if (a0 < b1 && b0 < a1) {
+                    return SIOQ_ERR_INVALID_ARG;
+                }
+            }
+        }
+    }
+    return SIOQ_OK;
+}
+
+/* =========================================================================
+ * SiOQ v0.9.7 Curvature W6: Optional KV Channel Mean AUX_BLOB ("SIQKVMN1")
+ * ========================================================================= */
+
+static bool kv_mean_payload_bytes(uint32_t dtype,
+                                  uint32_t num_layers,
+                                  uint32_t num_kv_heads,
+                                  uint32_t head_dim,
+                                  uint32_t flags,
+                                  uint64_t *out_one_bytes,
+                                  uint64_t *out_total_bytes) {
+    uint64_t elem_b = 0ULL;
+    if (dtype == SIOQ_KV_MEAN_DTYPE_FP16) elem_b = 2ULL;
+    else if (dtype == SIOQ_KV_MEAN_DTYPE_FP32) elem_b = 4ULL;
+    else return false;
+
+    if (num_layers == 0u || num_kv_heads == 0u || head_dim == 0u) return false;
+    if ((flags & ~SIOQ_KV_MEAN_FLAGS_KNOWN) != 0u || (flags & SIOQ_KV_MEAN_FLAGS_KNOWN) == 0u) {
+        return false;
+    }
+
+    uint64_t lh = 0ULL, lhd = 0ULL, one_b = 0ULL;
+    if (!sioq_mul_u64_checked((uint64_t)num_layers, (uint64_t)num_kv_heads, &lh) ||
+        !sioq_mul_u64_checked(lh, (uint64_t)head_dim, &lhd) ||
+        !sioq_mul_u64_checked(lhd, elem_b, &one_b)) {
+        return false;
+    }
+    const uint64_t n_vecs = ((flags & SIOQ_KV_MEAN_FLAG_HAS_MU_K) ? 1ULL : 0ULL) +
+                            ((flags & SIOQ_KV_MEAN_FLAG_HAS_MU_V) ? 1ULL : 0ULL);
+    uint64_t total_b = 0ULL;
+    if (!sioq_mul_u64_checked(one_b, n_vecs, &total_b)) return false;
+
+    if (out_one_bytes) *out_one_bytes = one_b;
+    if (out_total_bytes) *out_total_bytes = total_b;
+    return true;
+}
+
+sioq_status_t sioq_kv_channel_mean_pack(uint32_t dtype,
+                                        uint32_t num_layers,
+                                        uint32_t num_kv_heads,
+                                        uint32_t head_dim,
+                                        const void *mu_k,
+                                        const void *mu_v,
+                                        void *out_blob,
+                                        size_t out_cap,
+                                        size_t *out_bytes) {
+    if (!out_blob || (!mu_k && !mu_v)) return SIOQ_ERR_INVALID_ARG;
+    const uint32_t flags = (mu_k ? SIOQ_KV_MEAN_FLAG_HAS_MU_K : 0u) |
+                           (mu_v ? SIOQ_KV_MEAN_FLAG_HAS_MU_V : 0u);
+    uint64_t one_b = 0ULL, payload_b = 0ULL;
+    if (!kv_mean_payload_bytes(dtype, num_layers, num_kv_heads, head_dim, flags, &one_b, &payload_b)) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    const uint64_t data_off = (uint64_t)sizeof(sioq_kv_channel_mean_header_t); /* 64 B, 64B-aligned */
+    if (payload_b > (~0ULL) - data_off) return SIOQ_ERR_OVERFLOW;
+    const uint64_t total_b = data_off + payload_b;
+    if (total_b > (uint64_t)out_cap) return SIOQ_ERR_INVALID_ARG;
+
+    const sioq_scale_dtype_t sd = (dtype == SIOQ_KV_MEAN_DTYPE_FP16)
+                                      ? SIOQ_SCALE_DTYPE_FP16
+                                      : SIOQ_SCALE_DTYPE_FP32;
+    if (mu_k && !sioq_scale_buffer_is_finite(sd, mu_k, (size_t)one_b)) return SIOQ_ERR_INVALID_ARG;
+    if (mu_v && !sioq_scale_buffer_is_finite(sd, mu_v, (size_t)one_b)) return SIOQ_ERR_INVALID_ARG;
+
+    uint8_t *dst = (uint8_t *)out_blob;
+    uint8_t *p = dst + data_off;
+    if (mu_k) {
+        memcpy(p, mu_k, (size_t)one_b);
+        p += one_b;
+    }
+    if (mu_v) {
+        memcpy(p, mu_v, (size_t)one_b);
+    }
+
+    sioq_kv_channel_mean_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = SIOQ_KV_MEAN_MAGIC;
+    hdr.version = SIOQ_KV_MEAN_HEADER_VERSION;
+    hdr.dtype = dtype;
+    hdr.num_layers = num_layers;
+    hdr.num_kv_heads = num_kv_heads;
+    hdr.head_dim = head_dim;
+    hdr.flags = flags;
+    hdr.data_offset = data_off;
+    hdr.payload_crc32 = sioq_crc32c(dst + data_off, (size_t)payload_b, 0u);
+    hdr.header_crc32 = 0u;
+    hdr.header_crc32 = sioq_crc32c(&hdr, sizeof(hdr), 0u);
+    memcpy(dst, &hdr, sizeof(hdr));
+    if (out_bytes) *out_bytes = (size_t)total_b;
+    return SIOQ_OK;
+}
+
+bool sioq_kv_channel_mean_validate(const void *blob,
+                                   size_t blob_bytes,
+                                   sioq_kv_channel_mean_header_t *out_hdr) {
+    if (!blob || blob_bytes < sizeof(sioq_kv_channel_mean_header_t)) return false;
+    sioq_kv_channel_mean_header_t hdr;
+    memcpy(&hdr, blob, sizeof(hdr));
+    if (hdr.magic != SIOQ_KV_MEAN_MAGIC || hdr.version != SIOQ_KV_MEAN_HEADER_VERSION) return false;
+
+    const uint32_t stored_hdr_crc = hdr.header_crc32;
+    hdr.header_crc32 = 0u;
+    if (sioq_crc32c(&hdr, sizeof(hdr), 0u) != stored_hdr_crc) return false;
+    hdr.header_crc32 = stored_hdr_crc;
+
+    uint64_t one_b = 0ULL, payload_b = 0ULL;
+    if (!kv_mean_payload_bytes(hdr.dtype, hdr.num_layers, hdr.num_kv_heads, hdr.head_dim,
+                               hdr.flags, &one_b, &payload_b)) {
+        return false;
+    }
+    if (hdr.data_offset < (uint64_t)sizeof(hdr) || (hdr.data_offset & 63ULL) != 0ULL ||
+        hdr.data_offset > (uint64_t)blob_bytes) {
+        return false;
+    }
+    if (payload_b > (uint64_t)blob_bytes - hdr.data_offset) return false;
+
+    const uint8_t *payload = (const uint8_t *)blob + hdr.data_offset;
+    if (sioq_crc32c(payload, (size_t)payload_b, 0u) != hdr.payload_crc32) return false;
+
+    const sioq_scale_dtype_t sd = (hdr.dtype == SIOQ_KV_MEAN_DTYPE_FP16)
+                                      ? SIOQ_SCALE_DTYPE_FP16
+                                      : SIOQ_SCALE_DTYPE_FP32;
+    if (!sioq_scale_buffer_is_finite(sd, payload, (size_t)payload_b)) return false;
+
     if (out_hdr) *out_hdr = hdr;
     return true;
 }

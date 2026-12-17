@@ -328,6 +328,19 @@ sioq_status_t sioq_ple_nf4_decode_row_bf16(const uint8_t *enc_row,
                                            uint32_t dim,
                                            uint16_t *out_bf16);
 
+/* v0.9.7 Curvature W5: i8_row Host PLE Table Codec (2 + dim B/row: LE BF16 absmax + signed int8 [-127..127]) */
+sioq_status_t sioq_ple_i8_encode_row(const float *row_f32,
+                                     uint32_t dim,
+                                     uint8_t *out_row);
+
+sioq_status_t sioq_ple_i8_decode_row(const uint8_t *enc_row,
+                                     uint32_t dim,
+                                     float *out_f32);
+
+sioq_status_t sioq_ple_i8_decode_row_bf16(const uint8_t *enc_row,
+                                          uint32_t dim,
+                                          uint16_t *out_bf16);
+
 sioq_status_t sioq_ple_table_init_header(sioq_ple_table_header_t *hdr,
                                          sioq_ple_enc_t enc,
                                          uint64_t num_rows,
