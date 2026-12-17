@@ -592,6 +592,56 @@ sioq_status_t sioq_mxfp4_rm13_decode(const uint8_t   *w_e2m1,
                                      uint64_t         rot_seed,
                                      float           *out_W);
 
+/* =========================================================================
+ * P5 Offline Packer Upgrades:
+ *   - Symmetric INT8-g32 Dense Trunk Codec (SIOQ_TIER_HI8 + SIOQ_SCALE_G32_FP16_A8,
+ *     ROT_NONE, symmetric [-127..+127] with optional 8-cand scale search & FP64 imatrix-ALS)
+ *   - Lossless C12 12.25-bit BF16 Exponent-Mantissa Packing (0-ULP bit-exact, -23.4% bytes)
+ *   - NVFP4 8-Candidate Scale Search (1.0-1.5x) + FP64 imatrix-ALS
+ * ========================================================================= */
+
+sioq_status_t sioq_int8_g32_encode(const float  *W,
+                                   const double *imatrix_diag,
+                                   uint32_t      rows,
+                                   uint32_t      cols,
+                                   uint32_t      scale_search_cands,
+                                   uint32_t      als_iters,
+                                   int8_t       *out_codes,
+                                   uint16_t     *out_scales_f16);
+
+sioq_status_t sioq_int8_g32_decode(const int8_t   *codes,
+                                   const uint16_t *scales_f16,
+                                   uint32_t        rows,
+                                   uint32_t        cols,
+                                   float          *out_W);
+
+/* Lossless C12 12.25-bit BF16 Packing (0-ULP bit-exact for every uint16 BF16 pattern) */
+#define SIOQ_BF16_C12_MAGIC 0x32314353u /* "SC12" LE */
+
+size_t sioq_bf16_c12_max_bytes(size_t n_elems);
+
+sioq_status_t sioq_bf16_c12_encode(const uint16_t *bf16_in,
+                                   size_t          n_elems,
+                                   uint8_t        *out_blob,
+                                   size_t          out_cap,
+                                   size_t         *out_bytes);
+
+sioq_status_t sioq_bf16_c12_decode(const uint8_t  *blob,
+                                   size_t          blob_bytes,
+                                   size_t          n_elems,
+                                   uint16_t       *out_bf16);
+
+/* Wire-compatible OCP NVFP4 encoder with 8-candidate 1.0-1.5x scale search + FP64 imatrix-ALS */
+sioq_status_t sioq_nvfp4_imatrix_als_encode(const float  *W,
+                                            const double *imatrix_diag,
+                                            uint32_t      rows,
+                                            uint32_t      cols,
+                                            uint32_t      scale_search_cands,
+                                            uint32_t      als_iters,
+                                            uint8_t      *out_codes,
+                                            uint8_t      *out_scales_e4m3,
+                                            float        *out_tensor_scale);
+
 #ifdef __cplusplus
 }
 #endif

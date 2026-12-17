@@ -57,7 +57,8 @@ TESTS    := $(BUILD)/test_format_and_math \
             $(BUILD)/test_trellis_and_hessian \
             $(BUILD)/test_packers \
             $(BUILD)/test_scheduler \
-            $(BUILD)/test_tp2_parity
+            $(BUILD)/test_tp2_parity \
+            $(BUILD)/test_p5_packer
 
 BENCH    := $(BUILD)/bench_cpu_suite
 GPUBENCH := $(BUILD)/sioq_gpu_bench
@@ -141,6 +142,7 @@ test: $(TESTS) $(LIBDYLIB)
 	$(BUILD)/test_packers
 	$(BUILD)/test_scheduler
 	$(BUILD)/test_tp2_parity
+	$(BUILD)/test_p5_packer
 	@echo "=== Running SIOQ Spec <-> Header Sync CI Check ==="
 	python3 tests/test_spec_sync.py
 	@echo "=== Running SIOQ Python Planner & Converter Test Suite ==="

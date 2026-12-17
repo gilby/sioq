@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import array
 import ctypes
+import fnmatch
 import hashlib
 import json
 import math
@@ -131,6 +132,7 @@ SIOQ_SCALE_NONE = 0
 SIOQ_SCALE_TILE128_FP16 = 1
 SIOQ_SCALE_UE8M0_RAW = 2
 SIOQ_SCALE_L0_TOP3_EXP = 4
+SIOQ_SCALE_G32_FP16_A8 = 7
 SIOQ_SCALE_HSQ4_ROW_U4_G16 = 8
 SIOQ_SCALE_G16_E4M3_TENSOR = 9
 SIOQ_SCALE_G64_AFFINE_SB16 = 10
@@ -179,6 +181,7 @@ SUPPORTED_TIERS = (
     "CPT_I8_150", "CPT_I8_200", "CPT_I8_250", "CPT_I8_300",
     "CPT_FP8_150", "CPT_FP8_200", "CPT_FP8_250", "CPT_FP8_300",
     "CURVETQ_200", "CURVETQ_250", "CURVETQ_300",
+    "INT8_G32",
     "MXFP4", "NVFP4", "E2M3", "E3M2", "Q8_g64", "Q6_g64", "Q4_g64", "MXFP8", "BF16", "L0_BF16_TOP3",
 )
 
@@ -1542,20 +1545,465 @@ def _cpt_auto_rotation_via_c(
 
 
 # =============================================================================
+# P5 Offline Packer Codecs: INT8-g32 Dense Trunk, Lossless C12 BF16,
+# 8-Candidate Scale Search (1.0-1.5x), and FP64 imatrix-ALS
+# =============================================================================
+
+SIOQ_BF16_C12_MAGIC = 0x32314353  # "SC12" LE
+
+
+def pack_int8_g32(
+    vals: Sequence[float],
+    rows: int,
+    cols: int,
+    imatrix_diag: Optional[Sequence[float]] = None,
+    scale_search_cands: int = 1,
+    als_iters: int = 0,
+    lib: Optional[ctypes.CDLL] = None,
+) -> Tuple[bytes, bytes]:
+    """Pack [rows, cols] (cols % 32 == 0) into symmetric group-32 INT8 (8.50 bpw):
+    data = signed int8 [-127..+127], scales = per-32 IEEE-754 FP16 (amax/127.0, zero 7/8 bias).
+    Wire-compatible with SIOQ_TIER_HI8 (17) + SIOQ_SCALE_G32_FP16_A8 (7) + SIOQ_ROT_NONE (0).
+    """
+    if cols % 32 != 0:
+        raise ValueError(f"INT8_G32 requires cols % 32 == 0, got {cols}")
+    n_el = rows * cols
+    n_grp = cols // 32
+    if lib is not None and hasattr(lib, "sioq_int8_g32_encode"):
+        _owner, f_ptr = _as_f32_cptr(vals, n_el)
+        if imatrix_diag is not None and len(imatrix_diag) == cols:
+            d_arr = (ctypes.c_double * cols)(*[float(x) for x in imatrix_diag])
+            d_ptr = d_arr
+        else:
+            d_arr = None
+            d_ptr = None
+        codes = (ctypes.c_int8 * n_el)()
+        scales = (ctypes.c_uint16 * (rows * n_grp))()
+        fn = lib.sioq_int8_g32_encode
+        fn.argtypes = [
+            ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_double),
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_int8), ctypes.POINTER(ctypes.c_uint16),
+        ]
+        fn.restype = ctypes.c_int
+        rc = fn(f_ptr, d_ptr, rows, cols, int(scale_search_cands), int(als_iters), codes, scales)
+        if rc != 0:
+            raise RuntimeError(f"sioq_int8_g32_encode failed: {rc}")
+        return ctypes.string_at(codes, n_el), ctypes.string_at(scales, rows * n_grp * 2)
+
+    # Pure-Python stdlib fallback (bit-exact with C implementation)
+    codes_b = bytearray(n_el)
+    scales_b = bytearray(rows * n_grp * 2)
+    n_cands = max(1, min(16, int(scale_search_cands)))
+    n_als = max(0, min(16, int(als_iters)))
+    for r in range(rows):
+        row_base = r * cols
+        for g in range(n_grp):
+            k0 = row_base + g * 32
+            wg = vals[k0 : k0 + 32]
+            dg = imatrix_diag[g * 32 : g * 32 + 32] if (imatrix_diag is not None and len(imatrix_diag) == cols) else None
+            amax = max((abs(float(v)) for v in wg), default=0.0)
+            if amax <= 0.0:
+                struct.pack_into("<H", scales_b, (r * n_grp + g) * 2, 0)
+                continue
+            base_sc = amax / 127.0
+            best_h = f32_to_f16_bits(base_sc)
+            best_err = float("inf")
+            best_q = [0] * 32
+            for ci in range(n_cands):
+                m = 1.0 if n_cands == 1 else (1.0 + 0.5 * (ci / float(n_cands - 1)))
+                cand_h = f32_to_f16_bits(base_sc / m)
+                sc = f16_bits_to_f32(cand_h)
+                if sc <= 0.0:
+                    continue
+                err = 0.0
+                cand_q = [0] * 32
+                for i in range(32):
+                    qv = max(-127, min(127, int(round(float(wg[i]) / sc))))
+                    cand_q[i] = qv
+                    diff = float(wg[i]) - sc * qv
+                    hw = float(dg[i]) if dg is not None else 1.0
+                    err += hw * diff * diff
+                if err < best_err:
+                    best_err = err
+                    best_h = cand_h
+                    best_q = cand_q
+            for _ in range(n_als):
+                num = 0.0
+                den = 0.0
+                for i in range(32):
+                    hw = float(dg[i]) if dg is not None else 1.0
+                    num += hw * float(wg[i]) * best_q[i]
+                    den += hw * best_q[i] * best_q[i]
+                if den <= 1e-30 or num <= 0.0:
+                    break
+                new_h = f32_to_f16_bits(num / den)
+                sc = f16_bits_to_f32(new_h)
+                if sc <= 0.0:
+                    break
+                err = 0.0
+                cand_q = [0] * 32
+                for i in range(32):
+                    qv = max(-127, min(127, int(round(float(wg[i]) / sc))))
+                    cand_q[i] = qv
+                    diff = float(wg[i]) - sc * qv
+                    hw = float(dg[i]) if dg is not None else 1.0
+                    err += hw * diff * diff
+                if err < best_err - 1e-24:
+                    best_err = err
+                    best_h = new_h
+                    best_q = cand_q
+                else:
+                    break
+            struct.pack_into("<H", scales_b, (r * n_grp + g) * 2, best_h)
+            for i in range(32):
+                codes_b[k0 + i] = best_q[i] & 0xFF
+    return bytes(codes_b), bytes(scales_b)
+
+
+def dequant_int8_g32(codes: bytes, scales: bytes, rows: int, cols: int) -> List[float]:
+    n_grp = cols // 32
+    q_i8 = struct.unpack(f"<{rows * cols}b", codes)
+    s_u16 = struct.unpack(f"<{rows * n_grp}H", scales)
+    out = [0.0] * (rows * cols)
+    for r in range(rows):
+        for g in range(n_grp):
+            sc = f16_bits_to_f32(s_u16[r * n_grp + g])
+            k0 = r * cols + g * 32
+            for i in range(32):
+                out[k0 + i] = q_i8[k0 + i] * sc
+    return out
+
+
+def pack_bf16_c12(bf16_raw: bytes, lib: Optional[ctypes.CDLL] = None) -> bytes:
+    """Lossless C12 12.25-bit BF16 exponent-mantissa packing (gufo #2002).
+    Bit-exact 0-ULP roundtrip on all 65,536 BF16 bit patterns; -23.4% size on BF16 weights.
+    """
+    if len(bf16_raw) == 0 or (len(bf16_raw) % 2) != 0:
+        raise ValueError(f"pack_bf16_c12 expects non-empty even-length BF16 bytes, got {len(bf16_raw)}")
+    n_elems = len(bf16_raw) // 2
+    if lib is not None and hasattr(lib, "sioq_bf16_c12_encode"):
+        max_fn = lib.sioq_bf16_c12_max_bytes
+        max_fn.argtypes = [ctypes.c_size_t]
+        max_fn.restype = ctypes.c_size_t
+        cap = int(max_fn(n_elems))
+        in_arr = (ctypes.c_uint16 * n_elems).from_buffer_copy(bf16_raw)
+        out_buf = (ctypes.c_uint8 * cap)()
+        out_len = ctypes.c_size_t(0)
+        enc_fn = lib.sioq_bf16_c12_encode
+        enc_fn.argtypes = [
+            ctypes.POINTER(ctypes.c_uint16), ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        enc_fn.restype = ctypes.c_int
+        rc = enc_fn(in_arr, n_elems, out_buf, cap, ctypes.byref(out_len))
+        if rc != 0:
+            raise RuntimeError(f"sioq_bf16_c12_encode failed: {rc}")
+        return ctypes.string_at(out_buf, int(out_len.value))
+
+    u16s = struct.unpack(f"<{n_elems}H", bf16_raw)
+    n_blocks = (n_elems + 31) // 32
+    base_exps = bytearray(n_blocks)
+    delta4 = bytearray(n_blocks * 16)
+    sign_mant = bytearray(n_elems)
+    esc = bytearray()
+    for b in range(n_blocks):
+        i0 = b * 32
+        lim = min(32, n_elems - i0)
+        max_e = 0
+        for i in range(lim):
+            e = (u16s[i0 + i] >> 7) & 0xFF
+            if max_e < e < 255:
+                max_e = e
+        base_exps[b] = max_e
+        d4_off = b * 16
+        for i in range(lim):
+            w = u16s[i0 + i]
+            e = (w >> 7) & 0xFF
+            sign_mant[i0 + i] = ((w >> 8) & 0x80) | (w & 0x7F)
+            if e == 0:
+                nib = 14
+            elif e <= max_e and (max_e - e) <= 13:
+                nib = max_e - e
+            else:
+                nib = 15
+                esc.append(e)
+            if i & 1:
+                delta4[d4_off + (i >> 1)] |= (nib << 4)
+            else:
+                delta4[d4_off + (i >> 1)] |= nib
+    hdr = struct.pack("<IHHQ", SIOQ_BF16_C12_MAGIC, 1, 0, n_elems)
+    return hdr + bytes(base_exps) + bytes(delta4) + bytes(sign_mant) + struct.pack("<I", len(esc)) + bytes(esc)
+
+
+def unpack_bf16_c12(blob: bytes, n_elems: Optional[int] = None, lib: Optional[ctypes.CDLL] = None) -> bytes:
+    """Bit-exact 0-ULP decoder for C12 12.25-bit packed BF16 blobs."""
+    if len(blob) < 20:
+        raise ValueError("Truncated C12 blob")
+    magic, version, flags, hdr_n = struct.unpack_from("<IHHQ", blob, 0)
+    if magic != SIOQ_BF16_C12_MAGIC or version != 1 or flags != 0:
+        raise ValueError(f"Bad C12 header: magic=0x{magic:08x}, version={version}, flags={flags}")
+    if n_elems is not None and int(n_elems) != int(hdr_n):
+        raise ValueError(f"C12 element count mismatch: header={hdr_n}, expected={n_elems}")
+    ne = int(hdr_n)
+    if lib is not None and hasattr(lib, "sioq_bf16_c12_decode"):
+        in_arr = (ctypes.c_uint8 * len(blob)).from_buffer_copy(blob)
+        out_u16 = (ctypes.c_uint16 * ne)()
+        dec_fn = lib.sioq_bf16_c12_decode
+        dec_fn.argtypes = [
+            ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t,
+            ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint16),
+        ]
+        dec_fn.restype = ctypes.c_int
+        rc = dec_fn(in_arr, len(blob), ne, out_u16)
+        if rc != 0:
+            raise RuntimeError(f"sioq_bf16_c12_decode failed: {rc}")
+        return ctypes.string_at(out_u16, ne * 2)
+
+    n_blocks = (ne + 31) // 32
+    off_base = 16
+    off_d4 = off_base + n_blocks
+    off_sm = off_d4 + n_blocks * 16
+    off_ec = off_sm + ne
+    off_eb = off_ec + 4
+    if len(blob) < off_eb:
+        raise ValueError("Truncated C12 payload")
+    esc_count = struct.unpack_from("<I", blob, off_ec)[0]
+    if off_eb + esc_count > len(blob):
+        raise ValueError("Truncated C12 escape stream")
+    out_u16 = [0] * ne
+    esc_pos = 0
+    for b in range(n_blocks):
+        i0 = b * 32
+        lim = min(32, ne - i0)
+        max_e = blob[off_base + b]
+        d4_off = off_d4 + b * 16
+        for i in range(lim):
+            by = blob[d4_off + (i >> 1)]
+            nib = (by >> 4) if (i & 1) else (by & 0x0F)
+            if nib <= 13:
+                exp = max_e - nib
+            elif nib == 14:
+                exp = 0
+            else:
+                if esc_pos >= esc_count:
+                    raise ValueError("C12 escape stream underflow")
+                exp = blob[off_eb + esc_pos]
+                esc_pos += 1
+            sm = blob[off_sm + i0 + i]
+            out_u16[i0 + i] = ((sm & 0x80) << 8) | (exp << 7) | (sm & 0x7F)
+    if esc_pos != esc_count:
+        raise ValueError("C12 trailing escape bytes")
+    return struct.pack(f"<{ne}H", *out_u16)
+
+
+def _pack_nvfp4_imatrix_als_via_c(
+    lib: ctypes.CDLL,
+    vals: Sequence[float],
+    rows: int,
+    cols: int,
+    imatrix_diag: Optional[Sequence[float]] = None,
+    scale_search_cands: int = 8,
+    als_iters: int = 4,
+) -> Tuple[bytes, bytes, bytes]:
+    n_el = rows * cols
+    _owner, f_ptr = _as_f32_cptr(vals, n_el)
+    if imatrix_diag is not None and len(imatrix_diag) == cols:
+        d_arr = (ctypes.c_double * cols)(*[float(x) for x in imatrix_diag])
+        d_ptr = d_arr
+    else:
+        d_arr = None
+        d_ptr = None
+    c_len = rows * (cols // 2)
+    s_len = rows * (cols // 16)
+    codes = (ctypes.c_uint8 * c_len)()
+    scales = (ctypes.c_uint8 * s_len)()
+    t_scale = ctypes.c_float(1.0)
+    fn = lib.sioq_nvfp4_imatrix_als_encode
+    fn.argtypes = [
+        ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_double),
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    fn.restype = ctypes.c_int
+    rc = fn(f_ptr, d_ptr, rows, cols, int(scale_search_cands), int(als_iters), codes, scales, ctypes.byref(t_scale))
+    if rc != 0:
+        raise RuntimeError(f"sioq_nvfp4_imatrix_als_encode failed: {rc}")
+    scales_with_hdr = struct.pack("<f", float(t_scale.value)) + ctypes.string_at(scales, s_len)
+    return ctypes.string_at(codes, c_len), scales_with_hdr, b""
+
+
+def _pack_trellis_g128_als_via_c(
+    lib: ctypes.CDLL,
+    conv_mod: Any,
+    vals: Sequence[float],
+    rows: int,
+    cols: int,
+    rate_q4: int,
+    codebook: int,
+    scale_mode: int,
+    rot_mode: int,
+    seed_l: int,
+    seed_r: int,
+    state_bits: int = 12,
+    imatrix_diag: Optional[Sequence[float]] = None,
+    scale_search_cands: int = 8,
+    als_iters: int = 3,
+    strict_even_only: bool = True,
+) -> Tuple[bytes, bytes, Dict[str, float]]:
+    n_el = rows * cols
+    _owner, f_ptr = _as_f32_cptr(vals, n_el)
+    if imatrix_diag is not None and len(imatrix_diag) == cols:
+        d_arr = (ctypes.c_double * cols)(*[float(x) for x in imatrix_diag])
+        d_ptr = d_arr
+    else:
+        d_arr = None
+        d_ptr = None
+    grp_bytes = int(lib.sioq_ring128_group_bytes(rate_q4))
+    out_bytes = (rows // 32) * (cols // 128) * grp_bytes
+    sc_fn = lib.sioq_trellis_g128_scale_bytes
+    sc_fn.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int]
+    sc_fn.restype = ctypes.c_size_t
+    sc_bytes = int(sc_fn(rows, cols, scale_mode))
+    striped = (ctypes.c_uint8 * out_bytes)()
+    scales = (ctypes.c_uint8 * sc_bytes)()
+    cfg = conv_mod.SioqTrellisCfg(
+        rate_q4=rate_q4,
+        state_bits=state_bits,
+        codebook=codebook,
+        open_chain=False,
+        max_closures=3,
+        scale_override=0.0,
+    )
+    stats = conv_mod.SioqTrellisStats()
+    fn = lib.sioq_trellis_encode_matrix_g128_als
+    fn.argtypes = [
+        ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_double),
+        ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.POINTER(conv_mod.SioqTrellisCfg), ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_bool,
+        ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(conv_mod.SioqTrellisStats),
+    ]
+    fn.restype = ctypes.c_int
+    rc = fn(
+        f_ptr, d_ptr, rows, cols, ctypes.byref(cfg), scale_mode, rot_mode,
+        seed_l, seed_r, int(scale_search_cands), int(als_iters), bool(strict_even_only),
+        striped, scales, ctypes.byref(stats),
+    )
+    if rc != 0:
+        raise RuntimeError(f"sioq_trellis_encode_matrix_g128_als(rate_q4={rate_q4}, sm={scale_mode}) failed: {rc}")
+    return ctypes.string_at(striped, out_bytes), ctypes.string_at(scales, sc_bytes), {
+        "mse": float(stats.mse),
+        "snr_db": float(stats.snr_db),
+    }
+
+
+# =============================================================================
 # Sensitivity-Aware Tier Selection & Streaming Safetensors -> .sioq Packer
 # =============================================================================
 
-_SENSITIVE_RE = re.compile(
-    r"(?:norm|router|gate\.weight|sink|bias|embed_tokens|rotary|inv_freq|a_log|dt_bias|conv1d"
-    r"|attn_hyper_connection|mlp_hyper_connection|hyper_connection_mixer|in_proj_a|in_proj_b|model\.visual)",
-    re.IGNORECASE,
+# Fail-closed protected BF16 patterns (AngelSlim #418 + spark-quant-lab #1 + ling-32-flash-spark d4fc91c):
+# Always kept exact BF16 regardless of --dense-trunk-int8-g32, --rate-plan-json, or --role!
+# Note: explicitly matches moe.gate / mlp.gate / ffn.gate / block_sparse_moe.gate / dspark.gate routers
+# and bare *.gate / *.gate.weight WITHOUT matching gate_proj or gate_up_proj.
+PROTECTED_BF16_PATTERNS: Tuple[str, ...] = (
+    r"norm",
+    r"router",
+    r"(?:^|\.)(?:moe|mlp|ffn|block_sparse_moe|dspark)\.gate(?:\.weight)?$",
+    r"(?:^|\.)gate(?:\.weight)?$",
+    r"e_score_correction_bias",
+    r"eh_proj",
+    r"fc_hidden",
+    r"fc_embedding",
+    r"enorm",
+    r"hnorm",
+    r"sink",
+    r"bias",
+    r"embed_tokens",
+    r"rotary",
+    r"inv_freq",
+    r"a_log",
+    r"dt_bias",
+    r"conv1d",
+    r"attn_hyper_connection",
+    r"mlp_hyper_connection",
+    r"hyper_connection_mixer",
+    r"(?:^|\.)hc_",
+    r"in_proj_a",
+    r"in_proj_b",
+    r"model\.visual",
 )
+
+_SENSITIVE_RE = re.compile("|".join(f"(?:{p})" for p in PROTECTED_BF16_PATTERNS), re.IGNORECASE)
 _DRAFTER_ADAPTER_RE = re.compile(r"(?:fc_hidden|fc_embedding|eh_proj)", re.IGNORECASE)
 _SHARED_OR_OUT_RE = re.compile(r"(?:shared_expert|o_proj|out_proj)", re.IGNORECASE)
 _EXPERT_RE = re.compile(
-    r"(?:experts\.|switch_mlp\.|block_sparse_moe\.experts)",
+    r"(?:(?<!shared_)experts\.|switch_mlp\.|block_sparse_moe\.experts)",
     re.IGNORECASE,
 )
+# Dense trunk projections eligible for --dense-trunk-int8-g32 (inkling-2-small-tp2 a06e959: +0.0012 KLD).
+# Strictly excludes routed experts, moe.gate routers, dspark.eh_proj, norms, embeddings, and lm_head.
+_DENSE_TRUNK_INT8_G32_RE = re.compile(
+    r"(?:^|\.)(?:wq_a|q_a_proj|wkv(?:_[ab])?(?:_proj)?|kv_a_proj(?:_with_mqa)?|wq_b|q_b_proj|kv_b_proj|wk_b|wv_b"
+    r"|wo_a|wo_b|o_proj|q_proj|k_proj|v_proj|qkv_proj"
+    r"|shared_experts?\.(?:w[123]|gate_proj|up_proj|down_proj)"
+    r"|compressor\.(?:wkv|wgate)|indexer\.(?:wk|wq_b)|engram\.wkv)(?:\.weight)?$",
+    re.IGNORECASE,
+)
+
+
+def _matches_ignore_pattern(name: str, pattern: str) -> bool:
+    pat = pattern.strip()
+    if not pat:
+        return False
+    if any(ch in pat for ch in ("*", "?", "[")):
+        if fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(name.lower(), pat.lower()):
+            return True
+    if pat in name or pat.lower() in name.lower():
+        return True
+    try:
+        if re.search(pat, name, re.IGNORECASE):
+            return True
+    except re.error:
+        pass
+    return False
+
+
+def is_protected_bf16_tensor(
+    name: str,
+    shape: Sequence[int],
+    ignore_layers: Optional[Sequence[str]] = None,
+    role: str = "target",
+) -> bool:
+    """Fail-closed check (AngelSlim #418): returns True if tensor MUST remain exact BF16."""
+    if len(shape) < 2:
+        return True
+    if _SENSITIVE_RE.search(name):
+        return True
+    if role == "drafter" and _DRAFTER_ADAPTER_RE.search(name):
+        return True
+    if ignore_layers:
+        for pat in ignore_layers:
+            if _matches_ignore_pattern(name, pat):
+                return True
+    return False
+
+
+def validate_even_rate_q4(rate_q4: int, has_imatrix: bool = False) -> None:
+    """Hard Quantization Guardrail: strictly even rate_q4 only; never unweighted 1.00 bpw."""
+    if (rate_q4 & 1) != 0:
+        raise ValueError(
+            f"Hard guardrail violation: odd rate_q4={rate_q4} (e.g. 9, 11, 13) is forbidden; "
+            "use strictly even rate_q4 in {6, 8, 12} (or weighted 4/10)."
+        )
+    if rate_q4 == 4 and not has_imatrix:
+        raise ValueError(
+            "Hard guardrail violation: unweighted 1.00 bpw (rate_q4=4) is forbidden without imatrix/Hessian weights."
+        )
 
 
 def is_identity_dominant_matrix(vals: Sequence[float], rows: int, cols: int, threshold: float = 0.50) -> Tuple[bool, float]:
@@ -1598,17 +2046,20 @@ def classify_tensor_tier(
     rate_plan: Optional[Dict[str, Any]] = None,
     optimize: Optional[str] = None,
     role: str = "target",
+    dense_trunk_int8_g32: bool = False,
+    ignore_layers: Optional[Sequence[str]] = None,
 ) -> str:
-    """Enforce SiOQ v0.9.6 packaging & W2/W4 guardrails:
-    - 1D tensors, norms, routers, sinks, biases, embeddings, HC mixers, in_proj_a/b, vision -> BF16.
-    - Drafter role: fc_hidden / fc_embedding adapters -> BF16.
+    """Enforce SiOQ v0.9.6+ packaging, P5 dense-trunk INT8-g32 & AngelSlim #418 guardrails:
+    - 1D tensors, norms, moe.gate/mlp.gate routers, dspark.eh_proj, sinks, biases, embeddings,
+      HC mixers, in_proj_a/b, vision, and any `ignore_layers` match -> strictly exact BF16 (fail-closed!).
+    - `--dense-trunk-int8-g32`: routes dense trunk projections (wq_a, wkv, wq_b, wo_a, wo_b,
+      shared_expert, compressor, indexer, engram.wkv) to symmetric INT8-g32 while strictly
+      exempting routers, dspark.eh_proj, norms, embeddings, and lm_head.
     - lm_head -> >= 8 bpw floor in quality/both modes (HI8/MXFP8/Q8_g64; >= 6b otherwise).
     - shared_expert / o_proj / out_proj -> >= 6 bpw floor in quality/both modes.
     - Optional W2 `--rate-plan-json` per-tensor/per-projection overrides.
     """
-    if len(shape) < 2 or _SENSITIVE_RE.search(name):
-        return "BF16"
-    if role == "drafter" and _DRAFTER_ADAPTER_RE.search(name):
+    if is_protected_bf16_tensor(name, shape, ignore_layers=ignore_layers, role=role):
         return "BF16"
     rows = 1
     for d in shape[:-1]:
@@ -1639,13 +2090,25 @@ def classify_tensor_tier(
                     if kind and kind in lk_layer and isinstance(lk_layer[kind], dict) and lk_layer[kind].get("tier"):
                         target = str(lk_layer[kind]["tier"])
     if target is None:
-        target = expert_tier if _EXPERT_RE.search(name) else dense_tier
+        if dense_trunk_int8_g32 and "lm_head" in name.lower():
+            # --dense-trunk-int8-g32 strictly exempts lm_head (stays exact BF16).
+            target = "BF16"
+        elif (
+            dense_trunk_int8_g32
+            and not _EXPERT_RE.search(name)
+            and _DENSE_TRUNK_INT8_G32_RE.search(name)
+        ):
+            target = "INT8_G32"
+        else:
+            target = expert_tier if _EXPERT_RE.search(name) else dense_tier
 
     low_tiers = (
         "HI4_ROW_U4", "HI4_G128_U4", "HSQ4_UNIF_G8", "HSQ4_GAUSS_G16",
         "NVFP4", "MXFP4", "Q4_g64", "PRQ_I8", "PRQ_FP4",
     )
     if "lm_head" in name.lower():
+        if dense_trunk_int8_g32 and target == "INT8_G32":
+            target = "BF16"
         if optimize in ("quality", "both") and target not in ("BF16", "L0_BF16_TOP3", "HI8", "MXFP8", "Q8_g64"):
             target = "MXFP8" if target in ("E2M3", "E3M2", "NVFP4", "MXFP4") else ("Q8_g64" if target.startswith("Q") else "HI8")
         elif target in low_tiers or target.startswith(("POP25_", "CPT_", "CURVETQ_")):
@@ -1662,7 +2125,7 @@ def classify_tensor_tier(
         return "BF16"
     if target in ("Q4_g64", "Q6_g64", "Q8_g64") and (cols % 64 != 0):
         return "BF16"
-    if target in ("E2M3", "E3M2", "MXFP8", "MXFP4") and (cols % 32 != 0):
+    if target in ("E2M3", "E3M2", "MXFP8", "MXFP4", "INT8_G32") and (cols % 32 != 0):
         return "BF16"
     if target == "NVFP4" and (cols % 16 != 0):
         return "BF16"
@@ -1862,6 +2325,12 @@ def pack_safetensors_model_to_sioq(
     rate_plan_path: Optional[Union[str, Path]] = None,
     role: str = "target",
     target_sioq_path: Optional[Union[str, Path]] = None,
+    dense_trunk_int8_g32: bool = False,
+    ignore_layers: Optional[Sequence[str]] = None,
+    imatrix_als: bool = False,
+    scale_search_cands: int = 8,
+    als_iters: int = 3,
+    strict_even_rates: bool = False,
 ) -> Dict[str, Any]:
     """Stream one or more safetensors files into a page-aligned v0.9.5 .sioq container
     for target silicon ABI (`canonical`, `nax`, `sm12x`, `sm89`, `gfx115x`, ...) with
@@ -2004,6 +2473,8 @@ def pack_safetensors_model_to_sioq(
                 tier_name = classify_tensor_tier(
                     name, shape, d_tier, e_tier,
                     rate_plan=rate_plan_map, optimize=optimize, role=role,
+                    dense_trunk_int8_g32=dense_trunk_int8_g32,
+                    ignore_layers=ignore_layers,
                 )
                 # W4: Drafter automatic identity-dominant projection protection
                 if role == "drafter" and tier_name not in ("BF16", "L0_BF16_TOP3") and len(shape) == 2:
@@ -2121,6 +2592,8 @@ def pack_safetensors_model_to_sioq(
                             rate_q4 = POP25_RATE_Q4[tier_name]
                             seed_l = (rot_seed ^ 0xA5A5A5A5A5A5A5A5) | 1
                             h_diag = h_diag_map.get(name)
+                            if strict_even_rates:
+                                validate_even_rate_q4(rate_q4, has_imatrix=(h_diag is not None))
                             if h_diag is not None:
                                 used_hessian = True
                             h_in_key = f"{name}.H"
@@ -2133,6 +2606,14 @@ def pack_safetensors_model_to_sioq(
                                     state_bits=state_bits, num_passes=eff_hessian_passes,
                                     scale_mode=trellis_sm_enum, no_rotation=False,
                                     diag_h_out_f64=diag_h_out,
+                                )
+                            elif trellis_sm_enum != SIOQ_SCALE_TILE128_FP16 and imatrix_als:
+                                data_b, scale_b, _ = _pack_trellis_g128_als_via_c(
+                                    lib, conv, vals, rows, cols, rate_q4, SIOQ_CB_POP25,
+                                    trellis_sm_enum, SIOQ_ROT_H128, seed_l, rot_seed,
+                                    state_bits=state_bits, imatrix_diag=h_diag,
+                                    scale_search_cands=scale_search_cands, als_iters=als_iters,
+                                    strict_even_only=strict_even_rates,
                                 )
                             elif trellis_sm_enum != SIOQ_SCALE_TILE128_FP16:
                                 data_b, scale_b = _pack_trellis_g128_via_c(
@@ -2190,6 +2671,9 @@ def pack_safetensors_model_to_sioq(
                                 desc.reserved[0] = SIOQ_TFLAG_SHARED_MOE_SEED
                         elif tier_name in TRELLIS_V093_SPEC:
                             rate_q4, cb_id, default_norot = TRELLIS_V093_SPEC[tier_name]
+                            h_diag = h_diag_map.get(name)
+                            if strict_even_rates:
+                                validate_even_rate_q4(rate_q4, has_imatrix=(h_diag is not None))
                             if tier_name.startswith("CURVETQ_"):
                                 norot_ctq = (cpt_rotation != "h128")
                             elif cpt_rotation == "none":
@@ -2201,7 +2685,6 @@ def pack_safetensors_model_to_sioq(
                                 auto_rot, _, _ = _cpt_auto_rotation_via_c(lib, vals, rows, cols)
                                 norot_ctq = (auto_rot == SIOQ_ROT_NONE)
                             seed_l = (rot_seed ^ 0xA5A5A5A5A5A5A5A5) | 1
-                            h_diag = h_diag_map.get(name)
                             if h_diag is not None:
                                 used_hessian = True
                             h_in_key = f"{name}.H"
@@ -2216,6 +2699,15 @@ def pack_safetensors_model_to_sioq(
                                     state_bits=state_bits, num_passes=eff_hessian_passes,
                                     scale_mode=trellis_sm_enum, no_rotation=norot_ctq,
                                     diag_h_out_f64=diag_h_out,
+                                )
+                            elif trellis_sm_enum != SIOQ_SCALE_TILE128_FP16 and imatrix_als:
+                                data_b, scale_b, _ = _pack_trellis_g128_als_via_c(
+                                    lib, conv, vals, rows, cols, rate_q4, cb_id,
+                                    trellis_sm_enum, rot_t,
+                                    0 if norot_ctq else seed_l, 0 if norot_ctq else rot_seed,
+                                    state_bits=state_bits, imatrix_diag=h_diag,
+                                    scale_search_cands=scale_search_cands, als_iters=als_iters,
+                                    strict_even_only=strict_even_rates,
                                 )
                             elif trellis_sm_enum != SIOQ_SCALE_TILE128_FP16:
                                 data_b, scale_b = _pack_trellis_g128_via_c(
@@ -2238,8 +2730,24 @@ def pack_safetensors_model_to_sioq(
                             desc.state_bits = state_bits
                             desc.rot_seed_left = 0 if norot_ctq else seed_l
                             desc.rot_seed_right = 0 if norot_ctq else rot_seed
-                            tflags = (SIOQ_TFLAG_CURVETQ_NOROT if norot_ctq else 0) | (SIOQ_TFLAG_SHARED_MOE_SEED if is_expert else 0)
+                            tflags = (SIOQ_TFLAG_CURVETQ_NOROT if norot_ctq else 0) | (SIOQ_TFLAG_SHARED_MOE_SEED if (is_expert and not norot_ctq) else 0)
                             desc.reserved[0] = tflags
+                        elif tier_name == "INT8_G32":
+                            h_diag = h_diag_map.get(name)
+                            if h_diag is not None:
+                                used_hessian = True
+                            data_b, scale_b = pack_int8_g32(
+                                vals, rows, cols,
+                                imatrix_diag=h_diag,
+                                scale_search_cands=scale_search_cands if imatrix_als else 1,
+                                als_iters=als_iters if imatrix_als else 0,
+                                lib=lib,
+                            )
+                            desc.tier = SIOQ_TIER_HI8
+                            desc.act_mode = SIOQ_ACT_BF16
+                            desc.rotation = SIOQ_ROT_NONE
+                            desc.scale_mode = SIOQ_SCALE_G32_FP16_A8
+                            desc.rate_q4 = 34
                         elif tier_name == "MXFP4":
                             data_b, scale_b = pack_mxfp4(vals, rows, cols)
                             desc.tier = SIOQ_TIER_MXFP4
@@ -2247,7 +2755,16 @@ def pack_safetensors_model_to_sioq(
                             desc.rate_q4 = 17
                         elif tier_name == "NVFP4":
                             h_diag = h_diag_map.get(name)
-                            if optimize in ("quality", "both") or h_diag is not None:
+                            if imatrix_als:
+                                if h_diag is not None:
+                                    used_hessian = True
+                                data_b, scale_b, aux_b = _pack_nvfp4_imatrix_als_via_c(
+                                    lib, vals, rows, cols,
+                                    imatrix_diag=h_diag,
+                                    scale_search_cands=scale_search_cands,
+                                    als_iters=als_iters,
+                                )
+                            elif optimize in ("quality", "both") or h_diag is not None:
                                 if h_diag is not None:
                                     used_hessian = True
                                 data_b, scale_b, aux_b = _pack_nvfp4_osfp4_via_c(
@@ -2398,6 +2915,10 @@ def pack_safetensors_model_to_sioq(
         "shard_count": shard_count,
         "resumed_count": resumed_count,
         "staged_count": staged_count,
+        "dense_trunk_int8_g32": bool(dense_trunk_int8_g32),
+        "imatrix_als": bool(imatrix_als),
+        "strict_even_rates": bool(strict_even_rates),
+        "ignore_layers": list(ignore_layers) if ignore_layers else [],
     }
 
     if verify:
@@ -2419,9 +2940,23 @@ def pack_safetensors_model_to_sioq(
             hdr_sha = (ctypes.c_uint8 * 32)()
             if not lib.sioq_reader_weights_sha256(reader, hdr_sha) or bytes(hdr_sha) != wt_sha_bytes:
                 raise RuntimeError("Stamped weights_sha256 verification failed")
+            # AngelSlim #418 fail-closed post-pack manifest check: every protected / ignore_layers
+            # tensor MUST be stored as exact SIOQ_TIER_NATIVE_BF16 in the finalized container.
+            n_written = int(lib.sioq_reader_tensor_count(reader))
+            for ti in range(n_written):
+                dp = lib.sioq_reader_tensor_at(reader, ctypes.c_uint32(ti))
+                d_w = dp.contents
+                t_name = d_w.name.decode("utf-8", errors="replace").rstrip("\x00")
+                t_shape = [int(d_w.rows), int(d_w.cols)] if int(d_w.rows) > 1 else [int(d_w.cols)]
+                if is_protected_bf16_tensor(t_name, t_shape, ignore_layers=ignore_layers, role=role):
+                    if int(d_w.tier) != SIOQ_TIER_NATIVE_BF16:
+                        raise RuntimeError(
+                            f"AngelSlim #418 guardrail violation: protected/ignored tensor '{t_name}' "
+                            f"was quantized to tier={int(d_w.tier)} instead of BF16 (0)!"
+                        )
             result["verified"] = True
             result["shard_count"] = int(lib.sioq_reader_shard_count(reader))
-            result["verified_tensor_count"] = int(lib.sioq_reader_tensor_count(reader))
+            result["verified_tensor_count"] = n_written
         finally:
             lib.sioq_reader_close(reader)
 
@@ -2559,12 +3094,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--gpu", action="store_true", help="Use Metal/CUDA GPU 12b/16b Viterbi + LS refit encoder when available")
     parser.add_argument("--hessian-diag", default=None, help="Optional JSON mapping tensor names to per-input-channel diagonal Hessian E[x_j^2]")
     parser.add_argument("--heal-scales", default=None, help="Optional output path for post-pack .sioq-scales (SIOQSC01) calibration overlay")
+    parser.add_argument(
+        "--dense-trunk-int8-g32",
+        action="store_true",
+        help="P5: quantize dense trunk (wq_a, wkv, wq_b, wo_a, wo_b, shared_expert, engram.wkv) to symmetric INT8-g32 while keeping moe.gate, dspark.eh_proj, norms, embeddings, and lm_head exempt",
+    )
+    parser.add_argument(
+        "--ignore-layers",
+        default=None,
+        help="Comma-separated glob/regex/substring patterns locked to exact BF16 (AngelSlim #418 fail-closed enforcement)",
+    )
+    parser.add_argument(
+        "--imatrix-als",
+        action="store_true",
+        help="P5: enable 8-candidate scale search (1.0-1.5x) + strict FP64 imatrix-ALS on CPT/NVFP4/INT8_G32",
+    )
+    parser.add_argument(
+        "--scale-search-cands",
+        type=int,
+        default=8,
+        help="P5: number of scale-search candidates spanning 1.0-1.5x (default: 8 when --imatrix-als is set)",
+    )
+    parser.add_argument(
+        "--als-iters",
+        type=int,
+        default=3,
+        help="P5: number of FP64 imatrix-ALS iterations (default: 3)",
+    )
+    parser.add_argument(
+        "--strict-even-rates",
+        action="store_true",
+        help="P5 guardrail: reject odd rate_q4 (5,7,9,11,13) and unweighted 1.00 bpw (rate_q4=4)",
+    )
     parser.add_argument("--quiet", action="store_true", help="Suppress progress summary")
     args = parser.parse_args(argv)
 
     tools_dir = str(Path(__file__).resolve().parent)
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
+
+    ignore_list = [p.strip() for p in args.ignore_layers.split(",") if p.strip()] if args.ignore_layers else None
 
     pack_safetensors_model_to_sioq(
         input_path=args.input,
@@ -2595,6 +3164,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rate_plan_path=args.rate_plan_json,
         role=args.role,
         target_sioq_path=args.target_sioq,
+        dense_trunk_int8_g32=args.dense_trunk_int8_g32,
+        ignore_layers=ignore_list,
+        imatrix_als=args.imatrix_als,
+        scale_search_cands=args.scale_search_cands,
+        als_iters=args.als_iters,
+        strict_even_rates=args.strict_even_rates,
     )
     return 0
 

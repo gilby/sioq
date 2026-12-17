@@ -1569,6 +1569,206 @@ class TestV09UnifiedPackerSageAndRepack(unittest.TestCase):
         with self.assertRaises(ValueError):
             conv.validate_kv_channel_mean_blob(bytes(bad_blob))
 
+    def test_p5_int8_g32_c12_ignore_layers_als_and_fk3q_mckp(self) -> None:
+        import ctypes
+        import json
+        import struct
+        import sioq_pack_model as pack_mod
+        import sioq_sensitivity as sens_mod
+
+        rng = random.Random(20261217)
+
+        # 1. INT8-g32 Python vs C parity + AngelSlim #414 zero-bias check
+        rows, cols = 16, 128
+        w = [rng.gauss(0.0, 0.12) for _ in range(rows * cols)]
+        q_bytes, sc_bytes = pack_mod.pack_int8_g32(w, rows, cols)
+        self.assertEqual(len(q_bytes), rows * cols)
+        self.assertEqual(len(sc_bytes), rows * (cols // 32) * 2)
+        w_dec = pack_mod.dequant_int8_g32(q_bytes, sc_bytes, rows, cols)
+        snr = conv.compute_snr_db(w, w_dec)
+        self.assertGreater(snr, 42.0)
+        # Verify gain ratio ~ 1.0 (not 7/8 = 0.875)
+        dot_num = sum(a * b for a, b in zip(w, w_dec))
+        dot_den = sum(a * a for a in w)
+        self.assertLess(abs(dot_num / dot_den - 1.0), 0.005)
+
+        # 2. Lossless C12 BF16 (gufo #2002): bit-exact 0-ULP + -23.4% compression
+        # Build realistic LLM BF16 weights + edge cases (0, -0, subnormal, Inf, NaN)
+        edge_u16 = [0x0000, 0x8000, 0x0001, 0x007F, 0x7F80, 0xFF80, 0x7FC0, 0xFFFF]
+        llm_u16 = []
+        for _ in range(4096):
+            v = rng.gauss(0.0, 0.03)
+            b = struct.unpack("<I", struct.pack("<f", v))[0] >> 16
+            llm_u16.append(b)
+        test_u16 = edge_u16 + llm_u16
+        bf16_raw = struct.pack(f"<{len(test_u16)}H", *test_u16)
+        c12_blob = pack_mod.pack_bf16_c12(bf16_raw)
+        roundtrip = pack_mod.unpack_bf16_c12(c12_blob, len(test_u16))
+        self.assertEqual(roundtrip, bf16_raw)  # bit-exact 0-ULP
+        bpw_c12 = (len(c12_blob) * 8.0) / len(test_u16)
+        self.assertLess(bpw_c12, 12.50)
+        self.assertGreater(1.0 - (len(c12_blob) / len(bf16_raw)), 0.22)
+
+        # 3. End-to-end --dense-trunk-int8-g32 + AngelSlim #418 ignore_layers + imatrix-ALS + strict even rates
+        def mk_bf16_bytes(r: int, c: int) -> bytes:
+            out = bytearray(2 * r * c)
+            for idx in range(r * c):
+                u32 = struct.unpack("<I", struct.pack("<f", rng.gauss(0.0, 0.05)))[0]
+                struct.pack_into("<H", out, 2 * idx, (u32 >> 16) & 0xFFFF)
+            return bytes(out)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            sf = td_p / "dsv41_p5_mock.safetensors"
+            r_sm, c_sm = 16, 128
+            conv.write_mock_safetensors(
+                sf,
+                {
+                    "model.embed_tokens.weight": ("BF16", [r_sm, c_sm], mk_bf16_bytes(r_sm, c_sm)),
+                    "lm_head.weight": ("BF16", [r_sm, c_sm], mk_bf16_bytes(r_sm, c_sm)),
+                    "model.layers.0.input_layernorm.weight": ("BF16", [c_sm], mk_bf16_bytes(1, c_sm)),
+                    "model.layers.0.self_attn.wq_a.weight": ("BF16", [r_sm, c_sm], mk_bf16_bytes(r_sm, c_sm)),
+                    "model.layers.0.self_attn.wkv_a.weight": ("BF16", [r_sm, c_sm], mk_bf16_bytes(r_sm, c_sm)),
+                    "model.layers.0.self_attn.wq_b.weight": ("BF16", [r_sm, c_sm], mk_bf16_bytes(r_sm, c_sm)),
+                    "model.layers.0.self_attn.wo_b.weight": ("BF16", [r_sm, c_sm], mk_bf16_bytes(r_sm, c_sm)),
+                    "model.layers.0.mlp.shared_experts.w1.weight": ("BF16", [r_sm, c_sm], mk_bf16_bytes(r_sm, c_sm)),
+                    "model.layers.0.moe.gate.weight": ("BF16", [r_sm, c_sm], mk_bf16_bytes(r_sm, c_sm)),
+                    "model.layers.0.dspark.eh_proj.weight": ("BF16", [r_sm, c_sm], mk_bf16_bytes(r_sm, c_sm)),
+                    "model.layers.0.custom_keep.weight": ("BF16", [r_sm, c_sm], mk_bf16_bytes(r_sm, c_sm)),
+                    "model.layers.0.mlp.experts.0.w1.weight": ("BF16", [128, 128], mk_bf16_bytes(128, 128)),
+                    "model.layers.0.mlp.experts.1.w1.weight": ("BF16", [128, 128], mk_bf16_bytes(128, 128)),
+                },
+            )
+            # Hostile rate_plan trying to quantize protected router and dspark.eh_proj,
+            # plus an explicit CPT_FP8_150 (even rate_q4=6) expert to verify 8-cand+ALS end-to-end.
+            hostile_plan = td_p / "hostile_plan.json"
+            hostile_plan.write_text(json.dumps({
+                "tensors": {
+                    "model.layers.0.moe.gate.weight": "NVFP4",
+                    "model.layers.0.dspark.eh_proj.weight": "INT8_G32",
+                    "model.layers.0.custom_keep.weight": "NVFP4",
+                    "model.layers.0.mlp.experts.1.w1.weight": "CPT_FP8_150",
+                }
+            }))
+
+            out_dir = td_p / "out_p5"
+            res = pack_mod.pack_safetensors_model_to_sioq(
+                sf, out_dir,
+                abi="sm12x",
+                dense_tier="E2M3",
+                expert_tier="NVFP4",
+                trellis_scale="row-u4-g128",
+                dense_trunk_int8_g32=True,
+                ignore_layers=["custom_keep"],
+                rate_plan_path=hostile_plan,
+                imatrix_als=True,
+                scale_search_cands=8,
+                als_iters=3,
+                strict_even_rates=True,
+                verify=True,
+                quiet=True,
+            )
+            self.assertTrue(res["verified"])
+            self.assertTrue(res["dense_trunk_int8_g32"])
+            self.assertTrue(res["imatrix_als"])
+            by_name = {t["name"]: t["tier"] for t in res["tensors"]}
+            # Dense trunk projections -> INT8_G32
+            for dt in (
+                "model.layers.0.self_attn.wq_a.weight",
+                "model.layers.0.self_attn.wkv_a.weight",
+                "model.layers.0.self_attn.wq_b.weight",
+                "model.layers.0.self_attn.wo_b.weight",
+                "model.layers.0.mlp.shared_experts.w1.weight",
+            ):
+                self.assertEqual(by_name[dt], "INT8_G32", f"{dt} should be INT8_G32")
+            # AngelSlim #418 protected tensors MUST stay exact BF16
+            for prot in (
+                "model.embed_tokens.weight",
+                "lm_head.weight",
+                "model.layers.0.input_layernorm.weight",
+                "model.layers.0.moe.gate.weight",
+                "model.layers.0.dspark.eh_proj.weight",
+                "model.layers.0.custom_keep.weight",
+            ):
+                self.assertEqual(by_name[prot], "BF16", f"{prot} must stay BF16")
+            self.assertEqual(by_name["model.layers.0.mlp.experts.0.w1.weight"], "NVFP4")
+            self.assertEqual(by_name["model.layers.0.mlp.experts.1.w1.weight"], "CPT_FP8_150")
+
+            # Verify wire descriptors via C reader
+            lib = conv.load_libsioq()
+            rdr = ctypes.c_void_p()
+            self.assertEqual(lib.sioq_reader_open(str(out_dir).encode(), ctypes.byref(rdr)), 0)
+            try:
+                p_wqa = lib.sioq_reader_find_tensor(rdr, b"model.layers.0.self_attn.wq_a.weight")
+                self.assertTrue(bool(p_wqa))
+                self.assertEqual(int(p_wqa.contents.tier), pack_mod.SIOQ_TIER_HI8)
+                self.assertEqual(int(p_wqa.contents.scale_mode), pack_mod.SIOQ_SCALE_G32_FP16_A8)
+                self.assertEqual(int(p_wqa.contents.rotation), pack_mod.SIOQ_ROT_NONE)
+            finally:
+                lib.sioq_reader_close(rdr)
+
+            # Strict even-rate guardrail must reject odd rate_q4 (e.g. POP25_225 -> rate_q4=9)
+            odd_plan = td_p / "odd_plan.json"
+            odd_plan.write_text(json.dumps({
+                "tensors": {
+                    "model.layers.0.mlp.experts.0.w1.weight": "POP25_225",
+                }
+            }))
+            with self.assertRaises(ValueError):
+                pack_mod.pack_safetensors_model_to_sioq(
+                    sf, td_p / "out_odd",
+                    abi="sm12x",
+                    dense_tier="E2M3",
+                    expert_tier="NVFP4",
+                    rate_plan_path=odd_plan,
+                    strict_even_rates=True,
+                    verify=False,
+                    quiet=True,
+                )
+
+        # 4. DeepSeek-V4.1 dense trunk savings & FK3Q-v3 MixedK MCKP allocator
+        sav = sens_mod.compute_dsv41_dense_trunk_savings(include_c12_bf16=True)
+        sav_full = sens_mod.compute_dsv41_dense_trunk_savings(
+            include_c12_bf16=True, include_i8_head=True, include_wo_b_zerocopy=True,
+        )
+        self.assertGreater(sav["trunk_int8_g32_saved_gib"], 6.0)
+        self.assertGreater(sav["total_saved_gib"], 6.8)
+        self.assertGreater(sav_full["total_saved_gib"], 8.5)
+        self.assertIn("moe_gate_routers", sav["exempt_exact_bf16_tensors"])
+        self.assertIn("dspark_eh_proj", sav["exempt_exact_bf16_tensors"])
+
+        # Synthetic 40L x 16E sensitivity table for fast MCKP verification
+        nL, nE = 40, 16
+        layer_psi = [1.0 + 0.01 * l for l in range(nL)]
+        expert_sens = [
+            [1.0 + 4.0 * (e == 0) + 1.5 * (e == 1) + 0.5 * (e < 4) for e in range(nE)]
+            for _ in range(nL)
+        ]
+        plan_even = sens_mod.solve_mixedk_p5_plan(
+            layer_psi, expert_sens,
+            budget_gib=105.0 * (nE / 384.0),
+            allowed_rates_q4=(6, 8, 12),
+            fk3q_v3=True,
+            imatrix_als_sqnr=True,
+            dense_trunk_savings=sav,
+        )
+        self.assertEqual(plan_even["schema"], "sioq_mixedk_rate_plan_v2")
+        self.assertEqual(plan_even["allowed_rates_q4"], [6, 8, 12])
+        summ = plan_even["summary"]
+        self.assertLess(summ["weighted_dist_mixed"], summ["weighted_dist_uniform_cont"])
+        self.assertGreater(summ["weighted_dist_drop_vs_uniform_pct"], 5.0)
+        # Verify FK3Q-v3 concentrates more bits in L18..L36 phase transition than L4..L14
+        l_early = sum(summ["layer_mean_bpw"][4:14]) / 10.0
+        l_phase = summ["phase_transition_mean_bpw_L18_36"]
+        self.assertGreater(l_phase, l_early)
+        # Reject odd rates and unweighted 1.00 bpw
+        with self.assertRaises(ValueError):
+            sens_mod.solve_mixedk_p5_plan(layer_psi, expert_sens, budget_gib=5.0, allowed_rates_q4=(6, 9, 12))
+        with self.assertRaises(ValueError):
+            sens_mod.solve_mixedk_p5_plan(
+                layer_psi, expert_sens, budget_gib=5.0, allowed_rates_q4=(4, 6, 8), allow_weighted_1bpw=False
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

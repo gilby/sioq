@@ -396,6 +396,25 @@ sioq_status_t sioq_gha_optimize(const float *W,
                                 uint32_t *out_perm,
                                 float *out_signs);
 
+/* P5 Offline Packer Upgrade: CPT/POP25 Trellis G128 encoder with 8-candidate scale search
+ * (1.0-1.5x) + strict FP64 imatrix-ALS alternating least-squares refinement for ROW_U4_G128
+ * and G128_F16. When strict_even_only is true, rejects odd rate_q4 (e.g. 5,7,9,11,13)
+ * and rejects unweighted rate_q4 == 4 (1.00 bpw without imatrix_diag). */
+sioq_status_t sioq_trellis_encode_matrix_g128_als(const float *W,
+                                                  const double *imatrix_diag,
+                                                  uint32_t rows, uint32_t cols,
+                                                  const sioq_trellis_cfg_t *cfg,
+                                                  sioq_scale_mode_t scale_mode,
+                                                  sioq_rotation_t rot_mode,
+                                                  uint64_t rot_seed_left,
+                                                  uint64_t rot_seed_right,
+                                                  uint32_t scale_search_cands,
+                                                  uint32_t als_iters,
+                                                  bool strict_even_only,
+                                                  uint8_t *out_striped,
+                                                  uint8_t *out_scales,
+                                                  sioq_trellis_stats_t *out_stats);
+
 #ifdef __cplusplus
 }
 #endif

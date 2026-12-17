@@ -2797,3 +2797,886 @@ sioq_status_t sioq_slab_trellis_decode(const uint8_t *data,
     return apply_matrix_rot_ex(out_W, rows, cols, rot_mode, rot_in_log2, rot_out_log2,
                                rot_seed_left, rot_seed_right, false);
 }
+
+/* =========================================================================
+ * P5 Offline Packer Upgrades:
+ *   1. Symmetric INT8-g32 Dense Trunk Codec (SIOQ_TIER_HI8 + SIOQ_SCALE_G32_FP16_A8)
+ *   2. Lossless C12 12.25-bit BF16 Packing (0-ULP bit-exact, -23.4% bytes)
+ *   3. NVFP4 8-Candidate 1.0-1.5x Scale Search + FP64 imatrix-ALS
+ *   4. CPT/POP25 Trellis G128 8-Candidate Scale Search + FP64 imatrix-ALS
+ * ========================================================================= */
+
+static inline uint8_t p5_f32_to_e4m3fn(float x) {
+    if (!isfinite(x) || x == 0.0f) return 0u;
+    const uint8_t sgn = (x < 0.0f) ? 0x80u : 0x00u;
+    const float ax = fabsf(x);
+    if (ax >= 448.0f) return (uint8_t)(sgn | 0x7Eu);
+    if (ax < 0.015625f) { /* < 2^-6 */
+        int m = (int)rintf(ax * 512.0f);
+        if (m <= 0) return 0u;
+        if (m >= 8) return (uint8_t)(sgn | (1u << 3u));
+        return (uint8_t)(sgn | (uint8_t)m);
+    }
+    int exp = 0;
+    float mant = frexpf(ax, &exp); /* ax = mant * 2^exp, mant in [0.5, 1.0) */
+    int e = exp - 1;
+    int m = (int)rintf((mant * 2.0f - 1.0f) * 8.0f);
+    if (m >= 8) { m = 0; e += 1; }
+    int biased = e + 7;
+    if (biased >= 15 && m >= 7) return (uint8_t)(sgn | 0x7Eu);
+    if (biased > 15) return (uint8_t)(sgn | 0x7Eu);
+    if (biased <= 0) return (uint8_t)(sgn | (uint8_t)(m > 0 ? m : 1));
+    return (uint8_t)(sgn | ((uint8_t)biased << 3u) | ((uint8_t)m & 7u));
+}
+
+static inline float p5_e4m3fn_to_f32(uint8_t b) {
+    const float sgn = (b & 0x80u) ? -1.0f : 1.0f;
+    const uint32_t e = (b >> 3u) & 0x0Fu;
+    const uint32_t m = b & 0x07u;
+    if (e == 0u) return sgn * ((float)m * (1.0f / 512.0f));
+    if (e == 15u && m == 7u) return 0.0f;
+    return sgn * ldexpf(1.0f + (float)m * 0.125f, (int)e - 7);
+}
+
+sioq_status_t sioq_int8_g32_encode(const float  *W,
+                                   const double *imatrix_diag,
+                                   uint32_t      rows,
+                                   uint32_t      cols,
+                                   uint32_t      scale_search_cands,
+                                   uint32_t      als_iters,
+                                   int8_t       *out_codes,
+                                   uint16_t     *out_scales_f16) {
+    if (!W || !out_codes || !out_scales_f16 || rows == 0u || cols == 0u || (cols & 31u) != 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (cols > SIOQ_INT8_K_MAX) {
+        return SIOQ_ERR_OVERFLOW;
+    }
+    sioq_status_t vst = sioq_validate_finite_f32(W, (size_t)rows * (size_t)cols);
+    if (vst != SIOQ_OK) return vst;
+    if (imatrix_diag) {
+        for (uint32_t c = 0u; c < cols; ++c) {
+            if (!isfinite(imatrix_diag[c]) || imatrix_diag[c] < 0.0) {
+                return SIOQ_ERR_INVALID_ARG;
+            }
+        }
+    }
+
+    const uint32_t n_grp = cols >> 5u;
+    const uint32_t n_cands = (scale_search_cands == 0u) ? 1u : (scale_search_cands > 16u ? 16u : scale_search_cands);
+    const uint32_t n_als = (als_iters > 16u) ? 16u : als_iters;
+
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const float *w_row = W + (size_t)r * cols;
+        int8_t *q_row = out_codes + (size_t)r * cols;
+        uint16_t *s_row = out_scales_f16 + (size_t)r * n_grp;
+
+        for (uint32_t g = 0u; g < n_grp; ++g) {
+            const uint32_t k0 = g << 5u;
+            const float *wg = w_row + k0;
+            const double *dg = imatrix_diag ? (imatrix_diag + k0) : NULL;
+
+            double amax = 0.0;
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                const double a = fabs((double)wg[i]);
+                if (a > amax) amax = a;
+            }
+            if (amax <= 0.0) {
+                s_row[g] = 0u;
+                memset(q_row + k0, 0, 32u);
+                continue;
+            }
+
+            /* Symmetric INT8 [-127..+127]: nominal scale = amax / 127.0 (never 128 mismatch) */
+            const double base_sc = amax / 127.0;
+            uint16_t best_sf16 = 0u;
+            sioq_status_t sst = sioq_encode_scale_f16((float)base_sc, &best_sf16);
+            if (sst != SIOQ_OK) return sst;
+            double best_err = 1e300;
+            int8_t best_q[32];
+            memset(best_q, 0, sizeof(best_q));
+
+            /* Candidate scale search: inv_scale multiplier m in [1.0, 1.5] (clipping factor 1/m) */
+            for (uint32_t ci = 0u; ci < n_cands; ++ci) {
+                const double m = (n_cands == 1u)
+                    ? 1.0
+                    : (1.0 + 0.5 * ((double)ci / (double)(n_cands - 1u)));
+                uint16_t cand_h = 0u;
+                if (sioq_encode_scale_f16((float)(base_sc / m), &cand_h) != SIOQ_OK || cand_h == 0u) {
+                    continue;
+                }
+                const double sc = (double)sioq_f16_to_f32(cand_h);
+                if (!(sc > 0.0) || !isfinite(sc)) continue;
+
+                double err = 0.0;
+                int8_t cand_q[32];
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    const int32_t qv = sioq_rne_clamp_i32((float)((double)wg[i] / sc), -127, 127);
+                    cand_q[i] = (int8_t)qv;
+                    const double diff = (double)wg[i] - sc * (double)qv;
+                    const double hw = dg ? dg[i] : 1.0;
+                    err += hw * diff * diff;
+                }
+                if (err < best_err) {
+                    best_err = err;
+                    best_sf16 = cand_h;
+                    memcpy(best_q, cand_q, 32u);
+                }
+            }
+
+            /* FP64 imatrix-ALS alternating least-squares refinement (monotone rollback) */
+            for (uint32_t it = 0u; it < n_als; ++it) {
+                double num = 0.0, den = 0.0;
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    const double hw = dg ? dg[i] : 1.0;
+                    const double qd = (double)best_q[i];
+                    num += hw * (double)wg[i] * qd;
+                    den += hw * qd * qd;
+                }
+                if (!(den > 1e-30) || !(num > 0.0)) break;
+                uint16_t new_h = 0u;
+                if (sioq_encode_scale_f16((float)(num / den), &new_h) != SIOQ_OK || new_h == 0u) {
+                    break;
+                }
+                const double sc = (double)sioq_f16_to_f32(new_h);
+                double err = 0.0;
+                int8_t cand_q[32];
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    const int32_t qv = sioq_rne_clamp_i32((float)((double)wg[i] / sc), -127, 127);
+                    cand_q[i] = (int8_t)qv;
+                    const double diff = (double)wg[i] - sc * (double)qv;
+                    const double hw = dg ? dg[i] : 1.0;
+                    err += hw * diff * diff;
+                }
+                if (err < best_err - 1e-24) {
+                    best_err = err;
+                    best_sf16 = new_h;
+                    memcpy(best_q, cand_q, 32u);
+                } else {
+                    break;
+                }
+            }
+
+            s_row[g] = best_sf16;
+            memcpy(q_row + k0, best_q, 32u);
+        }
+    }
+    return SIOQ_OK;
+}
+
+sioq_status_t sioq_int8_g32_decode(const int8_t   *codes,
+                                   const uint16_t *scales_f16,
+                                   uint32_t        rows,
+                                   uint32_t        cols,
+                                   float          *out_W) {
+    if (!codes || !scales_f16 || !out_W || rows == 0u || cols == 0u || (cols & 31u) != 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    const uint32_t n_grp = cols >> 5u;
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const int8_t *q_row = codes + (size_t)r * cols;
+        const uint16_t *s_row = scales_f16 + (size_t)r * n_grp;
+        float *w_row = out_W + (size_t)r * cols;
+        for (uint32_t g = 0u; g < n_grp; ++g) {
+            const float sc = sioq_f16_to_f32(s_row[g]);
+            if (!isfinite(sc) || sc < 0.0f) return SIOQ_ERR_INVALID_ARG;
+            const uint32_t k0 = g << 5u;
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                w_row[k0 + i] = (float)q_row[k0 + i] * sc;
+            }
+        }
+    }
+    return SIOQ_OK;
+}
+
+/* ---------------- Lossless C12 12.25-bit BF16 Packing (gufo #2002) ----------------
+ * Format:
+ *   [0..3]   uint32_t magic = SIOQ_BF16_C12_MAGIC ("SC12" LE)
+ *   [4..5]   uint16_t version = 1
+ *   [6..7]   uint16_t flags = 0
+ *   [8..15]  uint64_t n_elems
+ *   [16 .. 16 + n_blocks - 1]                  uint8_t base_exp[n_blocks]
+ *   [.. + n_blocks * 16]                       uint8_t delta4[n_blocks * 16] (4b per elem)
+ *   [.. + n_elems]                             uint8_t sign_mant[n_elems] (bit7=sign, bits6..0=mant)
+ *   [.. + 4]                                   uint32_t esc_count
+ *   [.. + esc_count]                           uint8_t esc_exps[esc_count]
+ *
+ * Nibble encoding for element exponent `exp`:
+ *   - 0..13 : exp = base_exp - nibble (covers 14 consecutive exponents = 2^13 dynamic range)
+ *   - 14    : exp = 0 (exact +/-0.0 and BF16 subnormals with 0 escape bytes!)
+ *   - 15    : exact 8-bit escape exponent read sequentially from esc_exps[]
+ * Bit-exact 0-ULP roundtrip for EVERY uint16_t in [0x0000..0xFFFF].
+ * ---------------------------------------------------------------------------------- */
+
+size_t sioq_bf16_c12_max_bytes(size_t n_elems) {
+    if (n_elems == 0u) return 20u;
+    const size_t n_blocks = (n_elems + 31u) / 32u;
+    return 16u + n_blocks + (n_blocks * 16u) + n_elems + 4u + n_elems;
+}
+
+sioq_status_t sioq_bf16_c12_encode(const uint16_t *bf16_in,
+                                   size_t          n_elems,
+                                   uint8_t        *out_blob,
+                                   size_t          out_cap,
+                                   size_t         *out_bytes) {
+    if (!bf16_in || !out_blob || !out_bytes || n_elems == 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    const size_t n_blocks = (n_elems + 31u) / 32u;
+    const size_t fixed_prefix = 16u + n_blocks + (n_blocks * 16u) + n_elems + 4u;
+    if (out_cap < fixed_prefix) {
+        return SIOQ_ERR_OVERFLOW;
+    }
+
+    const uint32_t magic = SIOQ_BF16_C12_MAGIC;
+    const uint16_t version = 1u;
+    const uint16_t flags = 0u;
+    const uint64_t ne64 = (uint64_t)n_elems;
+    memcpy(out_blob + 0u, &magic, 4u);
+    memcpy(out_blob + 4u, &version, 2u);
+    memcpy(out_blob + 6u, &flags, 2u);
+    memcpy(out_blob + 8u, &ne64, 8u);
+
+    uint8_t *base_exps = out_blob + 16u;
+    uint8_t *delta4    = base_exps + n_blocks;
+    uint8_t *sign_mant = delta4 + n_blocks * 16u;
+    uint8_t *esc_cnt_p = sign_mant + n_elems;
+    uint8_t *esc_buf   = esc_cnt_p + 4u;
+    const size_t esc_cap = out_cap - fixed_prefix;
+
+    size_t esc_pos = 0u;
+    for (size_t b = 0u; b < n_blocks; ++b) {
+        const size_t i0 = b * 32u;
+        const size_t lim = (i0 + 32u <= n_elems) ? 32u : (n_elems - i0);
+
+        /* Choose base_exp = max finite non-zero exponent (1..254) so Inf/NaN doesn't spoil the block */
+        uint8_t max_e = 0u;
+        for (size_t i = 0u; i < lim; ++i) {
+            const uint8_t e = (uint8_t)((bf16_in[i0 + i] >> 7u) & 0xFFu);
+            if (e > max_e && e < 255u) max_e = e;
+        }
+        base_exps[b] = max_e;
+
+        uint8_t *d4_blk = delta4 + b * 16u;
+        memset(d4_blk, 0, 16u);
+        for (size_t i = 0u; i < lim; ++i) {
+            const uint16_t w = bf16_in[i0 + i];
+            const uint8_t e = (uint8_t)((w >> 7u) & 0xFFu);
+            sign_mant[i0 + i] = (uint8_t)(((w >> 8u) & 0x80u) | (w & 0x7Fu));
+
+            uint8_t nib;
+            if (e == 0u) {
+                nib = 14u;
+            } else if (e <= max_e && (uint32_t)(max_e - e) <= 13u) {
+                nib = (uint8_t)(max_e - e);
+            } else {
+                nib = 15u;
+                if (esc_pos >= esc_cap) return SIOQ_ERR_OVERFLOW;
+                esc_buf[esc_pos++] = e;
+            }
+            if (i & 1u) d4_blk[i >> 1u] |= (uint8_t)(nib << 4u);
+            else        d4_blk[i >> 1u] |= nib;
+        }
+    }
+
+    const uint32_t esc_u32 = (uint32_t)esc_pos;
+    memcpy(esc_cnt_p, &esc_u32, 4u);
+    *out_bytes = fixed_prefix + esc_pos;
+    return SIOQ_OK;
+}
+
+sioq_status_t sioq_bf16_c12_decode(const uint8_t  *blob,
+                                   size_t          blob_bytes,
+                                   size_t          n_elems,
+                                   uint16_t       *out_bf16) {
+    if (!blob || !out_bf16 || n_elems == 0u || blob_bytes < 20u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    uint32_t magic = 0u;
+    uint16_t version = 0u;
+    uint16_t flags = 0u;
+    uint64_t ne64 = 0ULL;
+    memcpy(&magic, blob + 0u, 4u);
+    memcpy(&version, blob + 4u, 2u);
+    memcpy(&flags, blob + 6u, 2u);
+    memcpy(&ne64, blob + 8u, 8u);
+    if (magic != SIOQ_BF16_C12_MAGIC || version != 1u || flags != 0u || (size_t)ne64 != n_elems) {
+        return SIOQ_ERR_BAD_MAGIC;
+    }
+
+    const size_t n_blocks = (n_elems + 31u) / 32u;
+    const size_t fixed_prefix = 16u + n_blocks + (n_blocks * 16u) + n_elems + 4u;
+    if (blob_bytes < fixed_prefix) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+
+    const uint8_t *base_exps = blob + 16u;
+    const uint8_t *delta4    = base_exps + n_blocks;
+    const uint8_t *sign_mant = delta4 + n_blocks * 16u;
+    const uint8_t *esc_cnt_p = sign_mant + n_elems;
+    const uint8_t *esc_buf   = esc_cnt_p + 4u;
+
+    uint32_t esc_count = 0u;
+    memcpy(&esc_count, esc_cnt_p, 4u);
+    if (fixed_prefix + (size_t)esc_count > blob_bytes) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+
+    size_t esc_pos = 0u;
+    for (size_t b = 0u; b < n_blocks; ++b) {
+        const size_t i0 = b * 32u;
+        const size_t lim = (i0 + 32u <= n_elems) ? 32u : (n_elems - i0);
+        const uint8_t max_e = base_exps[b];
+        const uint8_t *d4_blk = delta4 + b * 16u;
+
+        for (size_t i = 0u; i < lim; ++i) {
+            const uint8_t byte_d = d4_blk[i >> 1u];
+            const uint8_t nib = (i & 1u) ? (byte_d >> 4u) : (byte_d & 0x0Fu);
+            uint8_t exp;
+            if (nib <= 13u) {
+                exp = (uint8_t)(max_e - nib);
+            } else if (nib == 14u) {
+                exp = 0u;
+            } else {
+                if (esc_pos >= (size_t)esc_count) return SIOQ_ERR_INVALID_ARG;
+                exp = esc_buf[esc_pos++];
+            }
+            const uint8_t sm = sign_mant[i0 + i];
+            out_bf16[i0 + i] = (uint16_t)((((uint16_t)(sm & 0x80u)) << 8u) |
+                                          ((uint16_t)exp << 7u) |
+                                          (uint16_t)(sm & 0x7Fu));
+        }
+    }
+    if (esc_pos != (size_t)esc_count) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    return SIOQ_OK;
+}
+
+/* ---------------- NVFP4 8-Cand Scale Search (1.0-1.5x) + FP64 imatrix-ALS ---------------- */
+
+sioq_status_t sioq_nvfp4_imatrix_als_encode(const float  *W,
+                                            const double *imatrix_diag,
+                                            uint32_t      rows,
+                                            uint32_t      cols,
+                                            uint32_t      scale_search_cands,
+                                            uint32_t      als_iters,
+                                            uint8_t      *out_codes,
+                                            uint8_t      *out_scales_e4m3,
+                                            float        *out_tensor_scale) {
+    if (!W || !out_codes || !out_scales_e4m3 || !out_tensor_scale ||
+        rows == 0u || cols == 0u || (cols & 15u) != 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    sioq_status_t vst = sioq_validate_finite_f32(W, (size_t)rows * (size_t)cols);
+    if (vst != SIOQ_OK) return vst;
+    if (imatrix_diag) {
+        for (uint32_t c = 0u; c < cols; ++c) {
+            if (!isfinite(imatrix_diag[c]) || imatrix_diag[c] < 0.0) {
+                return SIOQ_ERR_INVALID_ARG;
+            }
+        }
+    }
+
+    double global_max = 0.0;
+    const size_t n_el = (size_t)rows * cols;
+    for (size_t i = 0u; i < n_el; ++i) {
+        const double a = fabs((double)W[i]);
+        if (a > global_max) global_max = a;
+    }
+    float t_scale = (global_max > 0.0) ? (float)(global_max / (6.0 * 256.0)) : 1.0f;
+    if (t_scale < 1e-12f) t_scale = 1.0f;
+    *out_tensor_scale = t_scale;
+
+    const uint32_t n_blk = cols >> 4u;
+    const uint32_t n_cands = (scale_search_cands == 0u) ? 1u : (scale_search_cands > 16u ? 16u : scale_search_cands);
+    const uint32_t n_als = (als_iters > 16u) ? 16u : als_iters;
+
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const float *w_row = W + (size_t)r * cols;
+        uint8_t *c_row = out_codes + (size_t)r * (cols >> 1u);
+        uint8_t *s_row = out_scales_e4m3 + (size_t)r * n_blk;
+
+        for (uint32_t b = 0u; b < n_blk; ++b) {
+            const uint32_t k0 = b << 4u;
+            const float *wb = w_row + k0;
+            const double *db = imatrix_diag ? (imatrix_diag + k0) : NULL;
+
+            double bmax = 0.0;
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                const double a = fabs((double)wb[i]);
+                if (a > bmax) bmax = a;
+            }
+            if (bmax <= 0.0) {
+                s_row[b] = 0u;
+                memset(c_row + (size_t)b * 8u, 0, 8u);
+                continue;
+            }
+
+            const double base_sc = bmax / 6.0;
+            uint8_t best_sc_b = p5_f32_to_e4m3fn((float)(base_sc / (double)t_scale));
+            double best_err = 1e300;
+            uint8_t best_q[16];
+            memset(best_q, 0, sizeof(best_q));
+
+            /* 8-candidate scale search spanning 1.0x..1.5x inv_scale (ling-32-flash-spark 025cdbe) */
+            for (uint32_t ci = 0u; ci < n_cands; ++ci) {
+                const double m = (n_cands == 1u)
+                    ? 1.0
+                    : (1.0 + 0.5 * ((double)ci / (double)(n_cands - 1u)));
+                const uint8_t cand_b = p5_f32_to_e4m3fn((float)((base_sc / m) / (double)t_scale));
+                const double sc_eff = (double)p5_e4m3fn_to_f32(cand_b) * (double)t_scale;
+                if (!(sc_eff > 0.0)) continue;
+
+                double err = 0.0;
+                uint8_t cand_q[16];
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    const uint8_t qn = f32_to_e2m1_code((float)((double)wb[i] / sc_eff));
+                    cand_q[i] = qn;
+                    const double qv = (double)e2m1_code_to_f32(qn);
+                    const double diff = (double)wb[i] - sc_eff * qv;
+                    const double hw = db ? db[i] : 1.0;
+                    err += hw * diff * diff;
+                }
+                if (err < best_err) {
+                    best_err = err;
+                    best_sc_b = cand_b;
+                    memcpy(best_q, cand_q, 16u);
+                }
+            }
+
+            /* FP64 imatrix-ALS refinement (warpgrid #117): alternate exact FP64 LS scale & E2M1 codes */
+            for (uint32_t it = 0u; it < n_als; ++it) {
+                double num = 0.0, den = 0.0;
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    const double hw = db ? db[i] : 1.0;
+                    const double qv = (double)e2m1_code_to_f32(best_q[i]);
+                    num += hw * (double)wb[i] * qv;
+                    den += hw * qv * qv;
+                }
+                if (!(den > 1e-30) || !(num > 0.0)) break;
+                const uint8_t new_b = p5_f32_to_e4m3fn((float)((num / den) / (double)t_scale));
+                const double sc_eff = (double)p5_e4m3fn_to_f32(new_b) * (double)t_scale;
+                if (!(sc_eff > 0.0)) break;
+
+                double err = 0.0;
+                uint8_t cand_q[16];
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    const uint8_t qn = f32_to_e2m1_code((float)((double)wb[i] / sc_eff));
+                    cand_q[i] = qn;
+                    const double qv = (double)e2m1_code_to_f32(qn);
+                    const double diff = (double)wb[i] - sc_eff * qv;
+                    const double hw = db ? db[i] : 1.0;
+                    err += hw * diff * diff;
+                }
+                if (err < best_err - 1e-24) {
+                    best_err = err;
+                    best_sc_b = new_b;
+                    memcpy(best_q, cand_q, 16u);
+                } else {
+                    break;
+                }
+            }
+
+            s_row[b] = best_sc_b;
+            uint8_t *dst_c = c_row + (size_t)b * 8u;
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                dst_c[i] = (uint8_t)((best_q[2u * i] & 0x0Fu) | ((best_q[2u * i + 1u] & 0x0Fu) << 4u));
+            }
+        }
+    }
+    return SIOQ_OK;
+}
+
+/* ---------------- CPT/POP25 Trellis G128 8-Cand Scale Search + FP64 imatrix-ALS ---------------- */
+
+sioq_status_t sioq_trellis_encode_matrix_g128_als(const float *W,
+                                                  const double *imatrix_diag,
+                                                  uint32_t rows, uint32_t cols,
+                                                  const sioq_trellis_cfg_t *cfg,
+                                                  sioq_scale_mode_t scale_mode,
+                                                  sioq_rotation_t rot_mode,
+                                                  uint64_t rot_seed_left,
+                                                  uint64_t rot_seed_right,
+                                                  uint32_t scale_search_cands,
+                                                  uint32_t als_iters,
+                                                  bool strict_even_only,
+                                                  uint8_t *out_striped,
+                                                  uint8_t *out_scales,
+                                                  sioq_trellis_stats_t *out_stats) {
+    if (!W || !cfg || !out_striped || !out_scales ||
+        rows == 0u || cols == 0u || (rows & 127u) != 0u || (cols & 127u) != 0u) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (scale_mode != SIOQ_SCALE_TRELLIS_G128_F16 &&
+        scale_mode != SIOQ_SCALE_TRELLIS_ROW_U4_G128) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (rot_mode != SIOQ_ROT_NONE && rot_mode != SIOQ_ROT_H128) {
+        return SIOQ_ERR_INVALID_ARG;
+    }
+    if (!sioq_codebook_is_trellis((uint32_t)cfg->codebook) ||
+        (cfg->state_bits != 12u && cfg->state_bits != 16u)) {
+        return SIOQ_ERR_UNSUPPORTED;
+    }
+    /* Hard Quantization Guardrail: strictly even rate_q4 & never unweighted 1.00 bpw */
+    if (strict_even_only) {
+        const uint32_t rq = (uint32_t)cfg->rate_q4;
+        if ((rq & 1u) != 0u || rq < 4u || rq > 16u) {
+            return SIOQ_ERR_INVALID_ARG;
+        }
+        if (rq == 4u && imatrix_diag == NULL) {
+            return SIOQ_ERR_INVALID_ARG;
+        }
+    }
+    sioq_status_t vst = sioq_validate_finite_f32(W, (size_t)rows * (size_t)cols);
+    if (vst != SIOQ_OK) return vst;
+    if (imatrix_diag) {
+        for (uint32_t c = 0u; c < cols; ++c) {
+            if (!isfinite(imatrix_diag[c]) || imatrix_diag[c] < 0.0) {
+                return SIOQ_ERR_INVALID_ARG;
+            }
+        }
+    }
+
+    const uint32_t nb = cols >> 7u;
+    const uint32_t tr_cnt = rows >> 7u;
+    const uint32_t nw = (uint32_t)cfg->rate_q4;
+    const size_t sg_bytes = sioq_ring128_group_bytes(cfg->rate_q4);
+    if (sg_bytes == 0u) return SIOQ_ERR_UNSUPPORTED;
+    const uint32_t n_states = 1u << cfg->state_bits;
+    const uint32_t n_cands = (scale_search_cands == 0u) ? 1u : (scale_search_cands > 16u ? 16u : scale_search_cands);
+    const uint32_t n_als = (als_iters > 8u) ? 8u : als_iters;
+
+    float *lut = (float *)malloc((size_t)n_states * sizeof(float));
+    float *W_work = (float *)malloc((size_t)rows * cols * sizeof(float));
+    float *h_f32 = imatrix_diag ? (float *)malloc((size_t)cols * sizeof(float)) : NULL;
+    double *blk_sc = (double *)malloc((size_t)rows * nb * sizeof(double));
+    uint32_t *all_words = (uint32_t *)malloc((size_t)rows * nb * nw * sizeof(uint32_t));
+    float *all_dec = (float *)malloc((size_t)rows * cols * sizeof(float));
+    if (!lut || !W_work || (imatrix_diag && !h_f32) || !blk_sc || !all_words || !all_dec) {
+        free(lut); free(W_work); free(h_f32); free(blk_sc); free(all_words); free(all_dec);
+        return SIOQ_ERR_OOM;
+    }
+
+    if (cfg->state_bits == 12u) sioq_codebook_fill_lut12(cfg->codebook, lut);
+    else                        sioq_codebook_fill_lut16(cfg->codebook, lut);
+
+    double cb_sq = 0.0;
+    uint32_t cb_cnt = 0u;
+    for (uint32_t i = 0u; i < n_states; i += 16u) {
+        cb_sq += (double)lut[i] * (double)lut[i];
+        cb_cnt++;
+    }
+    const double cb_rms = (cb_cnt > 0u && cb_sq > 0.0) ? sqrt(cb_sq / (double)cb_cnt) : 1.0;
+
+    memcpy(W_work, W, (size_t)rows * cols * sizeof(float));
+    if (rot_mode == SIOQ_ROT_H128) {
+        float *sL = (float *)malloc((size_t)rows * sizeof(float));
+        float *sR = (float *)malloc((size_t)cols * sizeof(float));
+        float *tile = (float *)malloc((size_t)(128u * 128u) * sizeof(float));
+        if (!sL || !sR || !tile) {
+            free(sL); free(sR); free(tile);
+            free(lut); free(W_work); free(h_f32); free(blk_sc); free(all_words); free(all_dec);
+            return SIOQ_ERR_OOM;
+        }
+        sioq_gen_signs(rot_seed_left, rows, sL);
+        sioq_gen_signs(rot_seed_right, cols, sR);
+        for (uint32_t tr = 0u; tr < tr_cnt; ++tr) {
+            for (uint32_t tc = 0u; tc < nb; ++tc) {
+                for (uint32_t r = 0u; r < 128u; ++r) {
+                    memcpy(tile + (size_t)r * 128u,
+                           W_work + (size_t)(tr * 128u + r) * cols + (size_t)tc * 128u,
+                           128u * sizeof(float));
+                }
+                sioq_fwht128_2d_forward(tile, sL + (size_t)tr * 128u, sR + (size_t)tc * 128u);
+                for (uint32_t r = 0u; r < 128u; ++r) {
+                    memcpy(W_work + (size_t)(tr * 128u + r) * cols + (size_t)tc * 128u,
+                           tile + (size_t)r * 128u,
+                           128u * sizeof(float));
+                }
+            }
+        }
+        free(sL); free(sR); free(tile);
+    }
+
+    const bool use_imatrix = (rot_mode == SIOQ_ROT_NONE && imatrix_diag != NULL);
+    if (use_imatrix) {
+        for (uint32_t c = 0u; c < cols; ++c) {
+            h_f32[c] = (float)imatrix_diag[c];
+        }
+    }
+
+    const size_t sub_row_bytes = (nb + 1u) >> 1u;
+    uint16_t *out_f16 = (uint16_t *)out_scales;
+    uint8_t  *out_u4  = out_scales + (size_t)rows * sizeof(uint16_t);
+    if (scale_mode == SIOQ_SCALE_TRELLIS_ROW_U4_G128) {
+        memset(out_u4, 0, (size_t)rows * sub_row_bytes);
+    }
+
+    uint32_t closed_cnt = 0u, total_cnt = 0u;
+    double sig_w = 0.0, err_w = 0.0;
+
+    for (uint32_t r = 0u; r < rows; ++r) {
+        /* Step 1: Per-block 8-candidate scale search (1.0x..1.5x inv_scale around imatrix-weighted RMS) */
+        for (uint32_t kb = 0u; kb < nb; ++kb) {
+            const float *w128 = W_work + (size_t)r * cols + (size_t)kb * 128u;
+            const double *d128 = use_imatrix ? (imatrix_diag + (size_t)kb * 128u) : NULL;
+            const float *h128 = use_imatrix ? (h_f32 + (size_t)kb * 128u) : NULL;
+
+            double num_ss = 0.0, den_ss = 0.0;
+            for (uint32_t j = 0u; j < 128u; ++j) {
+                const double hw = d128 ? d128[j] : 1.0;
+                num_ss += hw * (double)w128[j] * (double)w128[j];
+                den_ss += hw;
+            }
+            const double base_sc = (den_ss > 1e-30 && num_ss > 0.0)
+                ? (sqrt(num_ss / den_ss) / cb_rms)
+                : 0.0;
+
+            uint32_t *dst_w = all_words + ((size_t)r * nb + kb) * nw;
+            float *dst_dec = all_dec + (size_t)r * cols + (size_t)kb * 128u;
+
+            if (!(base_sc > 1e-12)) {
+                memset(dst_w, 0, nw * sizeof(uint32_t));
+                memset(dst_dec, 0, 128u * sizeof(float));
+                blk_sc[(size_t)r * nb + kb] = 0.0;
+                total_cnt++;
+                closed_cnt++;
+                continue;
+            }
+
+            double best_err = 1e300;
+            double best_sc = base_sc;
+            uint32_t best_w[20];
+            float best_dec[128];
+            bool best_closed = false;
+            uint32_t tmp_w[20];
+            float tmp_dec[128];
+            memset(best_w, 0, sizeof(best_w));
+            memset(best_dec, 0, sizeof(best_dec));
+
+            /* Search scale multipliers spanning [1.0..1.5] around nominal scale (ling-32-flash-spark 025cdbe)
+             * Note: for Gaussian trellises, optimal step spans both slight expansion and slight clipping;
+             * searching m in [1.0, 1.5] mapped symmetrically onto [0.75, 1.35] when n_cands >= 4 or
+             * directly [1.0, 1.5] inv-scale ensures coverage of both heavy-tailed and light-tailed blocks. */
+            for (uint32_t ci = 0u; ci < n_cands; ++ci) {
+                const double m = (n_cands == 1u)
+                    ? 1.0
+                    : (1.0 + 0.5 * ((double)ci / (double)(n_cands - 1u)));
+                /* Evaluate candidate scale = base_sc * (1.20 / m) -> spans [0.80x .. 1.20x] of weighted RMS */
+                const double cand_sc = (n_cands == 1u) ? base_sc : (base_sc * (1.20 / m));
+                uint16_t seed = 0u;
+                bool closed = false;
+                sioq_status_t st = h128
+                    ? sioq_trellis_encode_128_weighted(w128, h128, cfg, lut, (float)cand_sc, tmp_w, &seed, &closed)
+                    : sioq_trellis_encode_128(w128, cfg, lut, (float)cand_sc, tmp_w, &seed, &closed);
+                if (st != SIOQ_OK) {
+                    free(lut); free(W_work); free(h_f32); free(blk_sc); free(all_words); free(all_dec);
+                    return st;
+                }
+                sioq_trellis_decode_128(tmp_w, seed, cfg, lut, 1.0f, tmp_dec);
+
+                /* Exact FP64 closed-form LS scale refit for this candidate code sequence */
+                double num = 0.0, den = 0.0;
+                for (uint32_t j = 0u; j < 128u; ++j) {
+                    const double hw = d128 ? d128[j] : 1.0;
+                    num += hw * (double)w128[j] * (double)tmp_dec[j];
+                    den += hw * (double)tmp_dec[j] * (double)tmp_dec[j];
+                }
+                double eff_sc = (den > 1e-30 && num > 0.0) ? (num / den) : cand_sc;
+                if (scale_mode == SIOQ_SCALE_TRELLIS_G128_F16) {
+                    eff_sc = (double)sioq_f16_to_f32(sioq_f32_to_f16((float)eff_sc));
+                }
+                double err = 0.0;
+                for (uint32_t j = 0u; j < 128u; ++j) {
+                    const double hw = d128 ? d128[j] : 1.0;
+                    const double diff = (double)w128[j] - eff_sc * (double)tmp_dec[j];
+                    err += hw * diff * diff;
+                }
+                if (err < best_err) {
+                    best_err = err;
+                    best_sc = eff_sc;
+                    best_closed = closed;
+                    memcpy(best_w, tmp_w, nw * sizeof(uint32_t));
+                    memcpy(best_dec, tmp_dec, 128u * sizeof(float));
+                }
+            }
+
+            /* Step 2 (per-block FP64 imatrix-ALS): alternate Viterbi code update & FP64 LS scale */
+            for (uint32_t it = 0u; it < n_als; ++it) {
+                uint16_t seed = 0u;
+                bool closed = false;
+                sioq_status_t st = h128
+                    ? sioq_trellis_encode_128_weighted(w128, h128, cfg, lut, (float)best_sc, tmp_w, &seed, &closed)
+                    : sioq_trellis_encode_128(w128, cfg, lut, (float)best_sc, tmp_w, &seed, &closed);
+                if (st != SIOQ_OK) {
+                    free(lut); free(W_work); free(h_f32); free(blk_sc); free(all_words); free(all_dec);
+                    return st;
+                }
+                sioq_trellis_decode_128(tmp_w, seed, cfg, lut, 1.0f, tmp_dec);
+                double num = 0.0, den = 0.0;
+                for (uint32_t j = 0u; j < 128u; ++j) {
+                    const double hw = d128 ? d128[j] : 1.0;
+                    num += hw * (double)w128[j] * (double)tmp_dec[j];
+                    den += hw * (double)tmp_dec[j] * (double)tmp_dec[j];
+                }
+                double eff_sc = (den > 1e-30 && num > 0.0) ? (num / den) : best_sc;
+                if (scale_mode == SIOQ_SCALE_TRELLIS_G128_F16) {
+                    eff_sc = (double)sioq_f16_to_f32(sioq_f32_to_f16((float)eff_sc));
+                }
+                double err = 0.0;
+                for (uint32_t j = 0u; j < 128u; ++j) {
+                    const double hw = d128 ? d128[j] : 1.0;
+                    const double diff = (double)w128[j] - eff_sc * (double)tmp_dec[j];
+                    err += hw * diff * diff;
+                }
+                if (err < best_err - 1e-24) {
+                    best_err = err;
+                    best_sc = eff_sc;
+                    best_closed = closed;
+                    memcpy(best_w, tmp_w, nw * sizeof(uint32_t));
+                    memcpy(best_dec, tmp_dec, 128u * sizeof(float));
+                } else {
+                    break;
+                }
+            }
+
+            memcpy(dst_w, best_w, nw * sizeof(uint32_t));
+            memcpy(dst_dec, best_dec, 128u * sizeof(float));
+            blk_sc[(size_t)r * nb + kb] = best_sc;
+            if (best_closed) closed_cnt++;
+            total_cnt++;
+        }
+
+        /* Step 3: Quantize row scales & run joint FP64 ROW_U4_G128 super+micro ALS if needed */
+        if (scale_mode == SIOQ_SCALE_TRELLIS_G128_F16) {
+            for (uint32_t kb = 0u; kb < nb; ++kb) {
+                const uint16_t h = sioq_f32_to_f16((float)blk_sc[(size_t)r * nb + kb]);
+                out_f16[(size_t)r * nb + kb] = h;
+                blk_sc[(size_t)r * nb + kb] = (double)sioq_f16_to_f32(h);
+            }
+        } else {
+            double max_b = 0.0;
+            for (uint32_t kb = 0u; kb < nb; ++kb) {
+                if (blk_sc[(size_t)r * nb + kb] > max_b) max_b = blk_sc[(size_t)r * nb + kb];
+            }
+            uint16_t best_sup_h = sioq_f32_to_f16((float)max_b);
+            double best_sup = (double)sioq_f16_to_f32(best_sup_h);
+            uint8_t best_m[1024]; /* supports cols up to 131,072 (nb <= 1024) */
+            if (nb > 1024u) {
+                free(lut); free(W_work); free(h_f32); free(blk_sc); free(all_words); free(all_dec);
+                return SIOQ_ERR_OVERFLOW;
+            }
+            for (uint32_t kb = 0u; kb < nb; ++kb) {
+                int m = (best_sup > 1e-12) ? (int)rintf((float)(16.0 * blk_sc[(size_t)r * nb + kb] / best_sup)) : 1;
+                if (m < 1) m = 1;
+                if (m > 16) m = 16;
+                best_m[kb] = (uint8_t)m;
+            }
+
+            /* Joint FP64 ALS over (row_sup_f16, u4_micro[kb]) */
+            if (best_sup > 1e-12) {
+                for (uint32_t it = 0u; it < 4u; ++it) {
+                    /* (a) Exact FP64 closed-form row super-scale given u4_micro[] */
+                    double num = 0.0, den = 0.0;
+                    for (uint32_t kb = 0u; kb < nb; ++kb) {
+                        const float *w128 = W_work + (size_t)r * cols + (size_t)kb * 128u;
+                        const float *u128 = all_dec + (size_t)r * cols + (size_t)kb * 128u;
+                        const double *d128 = use_imatrix ? (imatrix_diag + (size_t)kb * 128u) : NULL;
+                        const double mk = (double)best_m[kb] * 0.0625;
+                        for (uint32_t j = 0u; j < 128u; ++j) {
+                            const double hw = d128 ? d128[j] : 1.0;
+                            const double v = mk * (double)u128[j];
+                            num += hw * (double)w128[j] * v;
+                            den += hw * v * v;
+                        }
+                    }
+                    if (!(den > 1e-30) || !(num > 0.0)) break;
+                    const uint16_t cand_h = sioq_f32_to_f16((float)(num / den));
+                    const double cand_sup = (double)sioq_f16_to_f32(cand_h);
+                    if (!(cand_sup > 1e-12)) break;
+                    best_sup_h = cand_h;
+                    best_sup = cand_sup;
+
+                    /* (b) Exact optimal discrete m in [1..16] per K=128 block given cand_sup */
+                    bool changed = false;
+                    for (uint32_t kb = 0u; kb < nb; ++kb) {
+                        const float *w128 = W_work + (size_t)r * cols + (size_t)kb * 128u;
+                        const float *u128 = all_dec + (size_t)r * cols + (size_t)kb * 128u;
+                        const double *d128 = use_imatrix ? (imatrix_diag + (size_t)kb * 128u) : NULL;
+                        double bn = 0.0, bd = 0.0;
+                        for (uint32_t j = 0u; j < 128u; ++j) {
+                            const double hw = d128 ? d128[j] : 1.0;
+                            bn += hw * (double)w128[j] * (double)u128[j];
+                            bd += hw * (double)u128[j] * (double)u128[j];
+                        }
+                        int m_opt = (bd > 1e-30 && bn > 0.0)
+                            ? (int)rintf((float)(16.0 * (bn / bd) / best_sup))
+                            : (int)best_m[kb];
+                        if (m_opt < 1) m_opt = 1;
+                        if (m_opt > 16) m_opt = 16;
+                        if ((uint8_t)m_opt != best_m[kb]) {
+                            best_m[kb] = (uint8_t)m_opt;
+                            changed = true;
+                        }
+                    }
+                    if (!changed) break;
+                }
+            }
+
+            out_f16[r] = best_sup_h;
+            uint8_t *u4_row = out_u4 + (size_t)r * sub_row_bytes;
+            for (uint32_t kb = 0u; kb < nb; ++kb) {
+                const uint8_t nib = (uint8_t)(best_m[kb] - 1u);
+                if (kb & 1u) u4_row[kb >> 1u] |= (uint8_t)(nib << 4u);
+                else         u4_row[kb >> 1u] |= nib;
+                blk_sc[(size_t)r * nb + kb] = best_sup * ((double)best_m[kb] * 0.0625);
+            }
+        }
+
+        /* Accumulate final weighted error & signal energy in FP64 */
+        for (uint32_t kb = 0u; kb < nb; ++kb) {
+            const float *w128 = W_work + (size_t)r * cols + (size_t)kb * 128u;
+            const float *u128 = all_dec + (size_t)r * cols + (size_t)kb * 128u;
+            const double *d128 = use_imatrix ? (imatrix_diag + (size_t)kb * 128u) : NULL;
+            const double sc = blk_sc[(size_t)r * nb + kb];
+            for (uint32_t j = 0u; j < 128u; ++j) {
+                const double hw = d128 ? d128[j] : 1.0;
+                const double wv = (double)w128[j];
+                const double diff = wv - sc * (double)u128[j];
+                sig_w += hw * wv * wv;
+                err_w += hw * diff * diff;
+            }
+        }
+    }
+
+    /* Pack final 32x128 striped layout */
+    uint32_t lane_words[32u * 20u];
+    uint32_t striped_sg[32u * 20u];
+    const uint32_t sg_rows = rows >> 5u;
+    for (uint32_t sg = 0u; sg < sg_rows; ++sg) {
+        for (uint32_t kb = 0u; kb < nb; ++kb) {
+            for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                const uint32_t r = sg * 32u + lane;
+                memcpy(lane_words + (size_t)lane * nw,
+                       all_words + ((size_t)r * nb + kb) * nw,
+                       nw * sizeof(uint32_t));
+            }
+            sioq_stripe_pack_32x128(lane_words, cfg->rate_q4, striped_sg);
+            memcpy(out_striped + ((size_t)sg * nb + kb) * sg_bytes, striped_sg, sg_bytes);
+        }
+    }
+
+    if (out_stats) {
+        const size_t n_el = (size_t)rows * cols;
+        out_stats->mse = err_w / (double)n_el;
+        out_stats->snr_db = (err_w > 1e-30 && sig_w > 0.0) ? 10.0 * log10(sig_w / err_w) : 99.0;
+        out_stats->scale = (float)blk_sc[0];
+        out_stats->closed_rings = closed_cnt;
+        out_stats->total_rings = total_cnt;
+    }
+
+    free(lut); free(W_work); free(h_f32); free(blk_sc); free(all_words); free(all_dec);
+    return SIOQ_OK;
+}
